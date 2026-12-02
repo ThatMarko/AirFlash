@@ -49,6 +49,21 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private long _soundGlowSequence;
     private long _soundGlowTransport;
     private bool _soundGlowSupported;
+    private bool _playerArtworkSupported, _followPlayerArtwork;
+    private long _artworkGeneration;
+    private NowPlaying? _lastArtwork;
+    public bool PlayerArtworkSupported { get { lock (_sync) return _playerArtworkSupported; } }
+    public bool FollowPlayerArtwork { get { lock (_sync) return _followPlayerArtwork; } }
+    public byte[]? CurrentArtworkJpeg { get { lock (_sync) return _lastArtwork is { HasSendableArtwork: true } track ? track.ArtworkJpeg : null; } }
+    public long? PlayerArtworkGeneration { get { lock (_sync) return _followPlayerArtwork && _playerArtworkSupported && _snapshot.State == PlaybackState.Streaming ? _artworkGeneration : null; } }
+    public string PlayerArtworkStatus
+    {
+        get
+        {
+            lock (_sync) return _lastArtwork is not { } track ? L.Get("Waiting for the current album cover.")
+                : L.Format(track.HasSendableArtwork ? "Current cover: {0}" : "No cover available: {0}", track.Title);
+        }
+    }
     private readonly SemaphoreSlim _soundGlowWriter = new(1, 1);
     public bool SoundGlowSupported { get { lock (_sync) return _soundGlowSupported; } }
     public event Action<JsonElement>? SoundGlowFeedback;
@@ -75,26 +90,44 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 settings = _settings;
             }
             return await StartLockedAsync(receiver, settings, null, "sound_glow_reset", intent: SessionStartIntent.Manual,
-                expectedIntent: attempt.Intent, canAdmit: () => !cancellation.IsCancellationRequested).ConfigureAwait(false);
+                resetSoundGlow: true, expectedIntent: attempt.Intent, canAdmit: () => !cancellation.IsCancellationRequested).ConfigureAwait(false);
         }
         finally { _serial.Release(); }
     }
 
-    public async Task SendSoundGlowTestAsync(string palette, CancellationToken cancellation = default)
+    public Task SendSoundGlowTestAsync(string palette, CancellationToken cancellation = default)
     {
         if (palette is not ("metadata_only" or "red" or "blue" or "green"))
             throw new ArgumentException("Unknown test palette.", nameof(palette));
+        return WriteSoundGlowAsync(palette, false, null, cancellation);
+    }
+    public Task SetFollowPlayerArtworkAsync(bool enabled, CancellationToken cancellation = default)
+        => WriteSoundGlowAsync("player_artwork", enabled, null, cancellation);
+
+    private async Task WriteSoundGlowAsync(string palette, bool follow, NowPlaying? sample, CancellationToken cancellation)
+    {
         using var operation = TryAdmitPassiveOperation();
-        if (operation is null) throw new InvalidOperationException(L.Get("Start streaming before testing Sound Glow."));
+        if (operation is null)
+        {
+            if (sample is not null) return;
+            throw new InvalidOperationException(L.Get("Start streaming before testing Sound Glow."));
+        }
         IEngineConnection connection;
         string session;
         CancellationToken lifetime;
         StreamingAttempt attempt;
         lock (_sync)
         {
+            if (sample is not null && !IsCurrentArtworkSample(sample)) return;
+            if (palette == "player_artwork" && !follow && sample is null &&
+                (!_playerArtworkSupported || _snapshot.State != PlaybackState.Streaming || _connection is null))
+            {
+                _followPlayerArtwork = false; _lastArtwork = null; ++_artworkGeneration;
+                return;
+            }
             if (!_transportStreaming || _snapshot.State != PlaybackState.Streaming || _connection is null || _sessionId is null || _lifetime is null)
                 throw new InvalidOperationException(L.Get("Start streaming before testing Sound Glow."));
-            if (!_soundGlowSupported)
+            if (!_soundGlowSupported || (palette == "player_artwork" && !_playerArtworkSupported))
                 throw new InvalidOperationException(L.Get("This audio engine does not support the Sound Glow experiment."));
             connection = _connection;
             session = _sessionId;
@@ -114,14 +147,34 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     || attempt != new StreamingAttempt(_generation, _automaticIntent, _remoteTransport)
                     || !ReferenceEquals(connection, _connection))
                     throw new InvalidOperationException(L.Get("Start streaming before testing Sound Glow."));
+                if (sample is not null && (!IsCurrentArtworkSample(sample) ||
+                    (_lastArtwork is { } last && (last.Title, last.Artist, last.Album, last.ArtworkJpeg) ==
+                    (sample.Title, sample.Artist, sample.Album, sample.ArtworkJpeg)))) return;
                 sequence = ++_soundGlowSequence;
                 _soundGlowTransport = attempt.Transport;
             }
-            await connection.SendAsync(session, "set_sound_glow", new { sequence, palette }, timeout.Token).ConfigureAwait(false);
-            log?.Invoke($"Sound Glow test requested: sequence={sequence}; palette={palette}");
+            object payload = new { sequence, palette };
+            if (palette == "player_artwork")
+            {
+                var track = sample is { HasSendableArtwork: true }
+                    ? new { title = sample.Title, artist = sample.Artist, album = sample.Album, jpeg = sample.ArtworkJpeg } : null;
+                payload = new { sequence, palette, track };
+            }
+            await connection.SendAsync(session, "set_sound_glow", payload, timeout.Token).ConfigureAwait(false);
+            lock (_sync)
+            {
+                if (_passiveDisposed || !_transportStreaming || attempt != new StreamingAttempt(_generation, _automaticIntent, _remoteTransport)
+                    || !ReferenceEquals(connection, _connection)) return;
+                if (sample is null) { _followPlayerArtwork = follow; ++_artworkGeneration; }
+                _lastArtwork = sample;
+            }
+            log?.Invoke($"Sound Glow requested: sequence={sequence}; palette={palette}");
         }
         finally { _soundGlowWriter.Release(); }
     }
+    private bool IsCurrentArtworkSample(NowPlaying sample) =>
+        _followPlayerArtwork && _playerArtworkSupported && _snapshot.State == PlaybackState.Streaming
+        && sample.ArtworkGeneration == _artworkGeneration && ReferenceEquals(_nowPlaying, sample);
     private readonly SemaphoreSlim _audioWriter = new(1, 1);
     private readonly SemaphoreSlim _diagnosticWriter = new(1, 1);
     private readonly SemaphoreSlim _nowPlayingWriter = new(1, 1);
@@ -402,7 +455,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     public event Action<SessionSnapshot>? Changed;
     public bool Muted => _muted;
-    private static ReceiverOptions ProfileOptions(Receiver receiver, Receiver member, AppSettings settings) => settings.ReadOptions(receiver.IsGroup && !receiver.IsSoftwareGroup ? receiver.Id : member.Id);
+    private static ReceiverOptions ProfileOptions(Receiver receiver, Receiver member, AppSettings settings) => settings.ReadOptions(receiver.OptionsIdForPeer(member));
     private static object PeerProfile(Receiver receiver, Receiver member, AppSettings settings, ReceiverProfile? negotiated = null, int? adaptiveTarget = null)
     {
         var options = ProfileOptions(receiver, member, settings);
@@ -418,17 +471,17 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     /// </summary>
     private static int? RememberedVolume(Receiver receiver, Receiver member, AppSettings settings)
     {
-        var options = settings.ReadOptions(receiver.IsSoftwareGroup ? member.Id : receiver.Id);
+        var options = ProfileOptions(receiver, member, settings);
         return options.LastVolume is > 0 and var volume ? volume : null;
     }
     private static int InitialLatency(Receiver receiver, Receiver member, AppSettings settings, ReceiverProfile? negotiated)
     {
-        var target = receiver.IsSoftwareGroup ? member : receiver;
-        if ((settings.ReadOptions(target.Id).LatencyMode ?? settings.LatencyMode) != LatencyPolicy.Mode)
-            return settings.Latency(target);
+        var settingsId = receiver.OptionsIdForPeer(member);
+        var options = settings.ReadOptions(settingsId);
+        if ((options.LatencyMode ?? settings.LatencyMode) != LatencyPolicy.Mode)
+            return settings.Latency(settingsId);
         if (negotiated is null)
         {
-            var options = ProfileOptions(receiver, member, settings);
             return LatencyPolicy.For(receiver, options.Codec == "auto" ? null : options.Codec, options.Timing is not ("ntp")).Initial;
         }
         return LatencyPolicy.For(receiver, negotiated.SelectedCodec, negotiated.SelectedTiming is "ptp" or "follow").Initial;
@@ -440,12 +493,12 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         {
             ["receiver"] = JsonSerializer.Serialize(new { mode = receiver.PlaybackGroupMode,
                 group = receiver.IsGroup && !receiver.IsSoftwareGroup ? receiver.StereoId : null,
-                peers = receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => new { m.Address, m.Port, leader = receiver.IsGroup && m.IsLeader }) }),
+                peers = receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => new { m.Address, m.Port, m.StereoId, leader = receiver.IsGroup && m.IsLeader }) }),
             ["capture"] = JsonSerializer.Serialize(new { settings.CaptureMode, endpoint = settings.EffectiveEndpoint,
                 path = application ? settings.CaptureApplicationPath : null, process = application ? settings.CaptureApplicationInstance?.ProcessId : null,
                 started = application ? settings.CaptureApplicationInstance?.StartedAt : null }),
             ["latency"] = settings.Latency(receiver).ToString(),
-            ["force_latency"] = JsonSerializer.Serialize(receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => settings.ForcesLatency(receiver.IsSoftwareGroup ? m.Id : receiver.Id))),
+            ["force_latency"] = JsonSerializer.Serialize(receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => settings.ForcesLatency(receiver.OptionsIdForPeer(m)))),
             ["sample_rate"] = settings.SampleRate(receiver),
             ["profiles"] = JsonSerializer.Serialize(receiver.Peers.OrderBy(m => m.Address, StringComparer.Ordinal).ThenBy(m => m.Port).Select(m => PeerProfile(receiver, m, settings)))
         };
@@ -607,7 +660,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             if (failure is not null) EndpointRecoveryFailed?.Invoke(failure);
         }
     }
-    private async Task<bool> StartLockedAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>>? requestPin, string reason, string[]? changedFields = null, SessionStartIntent intent = SessionStartIntent.Automatic, long? expectedIntent = null, Func<bool>? canAdmit = null)
+    private async Task<bool> StartLockedAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>>? requestPin, string reason, string[]? changedFields = null, SessionStartIntent intent = SessionStartIntent.Automatic, long? expectedIntent = null, Func<bool>? canAdmit = null, bool resetSoundGlow = false)
     {
         lock (_sync)
         {
@@ -634,6 +687,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 Publish(_generation, PlaybackState.Idle);
                 EnsureMuteReady(settings);
             }
+            if (resetSoundGlow) _followPlayerArtwork = false;
             if (intent == SessionStartIntent.Manual) _manualRecoveryRequired = false;
             _settings = settings.Clone(); _receiver = receiver;
             epoch = ++_generation;
@@ -794,9 +848,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             }).ToArray() };
 
         if (!previous.IsSoftwareGroup || !receiver.IsSoftwareGroup) return;
-        foreach (var member in receiver.Members)
+        foreach (var member in receiver.Peers)
         {
-            var old = previous.Members.FirstOrDefault(m => m.Address == member.Address && m.Port == member.Port);
+            var old = previous.Peers.FirstOrDefault(m => m.Address == member.Address && m.Port == member.Port);
             if (old is null || old.Id == member.Id) continue;
             if (_memberHosts.Remove(old.Id, out var host)) _memberHosts[member.Id] = host;
             if (_memberVolumes.Remove(old.Id, out var state)) _memberVolumes[member.Id] = state.Target is null ? state : state.Timeout();
@@ -978,12 +1032,12 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         if (operation is null) return;
         try
         {
+            NowPlaying? now;
             await _nowPlayingWriter.WaitAsync(cancellation).ConfigureAwait(false);
             try
             {
                 IEngineConnection connection;
                 string session;
-                NowPlaying? now;
                 long sampledAt;
                 lock (_sync)
                 {
@@ -1010,12 +1064,15 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     lock (_sync) { if (ReferenceEquals(connection, _connection)) _nowPlayingMayBeSet = false; }
             }
             finally { _nowPlayingWriter.Release(); }
+            if (now?.ArtworkGeneration is not null)
+                await WriteSoundGlowAsync("player_artwork", true, now, cancellation).ConfigureAwait(false);
         }
         catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException)
         {
             log?.Invoke(L.Format("Now Playing deferred to the next session: {0}", error.Message));
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+        catch (OperationCanceledException) { log?.Invoke("Now Playing update deferred."); }
     }
     /// <summary>The current streaming engine's redacted summary, or the last
     /// accepted historical capture when playback is inactive.</summary>
@@ -1170,7 +1227,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         }
     }
     private static bool UsesAdaptive(AppSettings settings, Receiver receiver) => !LatencyPolicy.Forced(settings, receiver)
-        && (receiver.IsSoftwareGroup ? receiver.Peers : [receiver]).All(r => (settings.ReadOptions(r.Id).LatencyMode ?? settings.LatencyMode) == LatencyPolicy.Mode);
+        && receiver.LatencySettingsIds.All(id => (settings.ReadOptions(id).LatencyMode ?? settings.LatencyMode) == LatencyPolicy.Mode);
     private async Task RunStreamAsync(Receiver receiver, long epoch, SessionStartIntent intent, CancellationToken cancellation)
     {
         var attempts = 0;
@@ -1225,12 +1282,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 lock (_sync) _adaptive.BeginAttempt(_settings.Latency(receiver));
                 try
                 {
-                    lock (_sync) { if (epoch == _generation) { _diagnostics = _diagnostics with { Transport = null, Warnings = [], Negotiated = [], ClockStatus = null }; _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear(); foreach (var pair in hosts) _memberHosts[pair.Key] = pair.Value; _volumeEdit?.Cancel(); _snapshot = _snapshot with { Metrics = null }; } }
+                    lock (_sync) { if (epoch == _generation) { _diagnostics = _diagnostics with { Transport = null, Warnings = [], Negotiated = [], ClockStatus = null }; _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear(); foreach (var member in receiver.Members) _memberHosts[member.Id] = member.IsGroup ? member.Id : hosts[member.Id]; _volumeEdit?.Cancel(); _snapshot = _snapshot with { Metrics = null }; } }
                     Publish(epoch, PlaybackState.Connecting, attempts > 0 ? L.Format("Reconnecting ({0}/{1})", attempts, settings.MaxReconnectAttempts) : L.Get("Connecting…"), isRetrying: attempts > 0);
                     var deadline = DateTime.UtcNow + _timing.Connect;
                     await connection.SendAsync(session, "hello", null, cancellation).ConfigureAwait(false);
                     var hello = await ReadEventAsync(connection, session, _timing.Connect, cancellation).ConfigureAwait(false);
-                    lock (_sync) { if (epoch == _generation) _soundGlowSupported = EngineHandshake.HasCapability(hello, "sound_glow_test"); }
+                    lock (_sync)
+                    {
+                        if (epoch == _generation)
+                        {
+                            _soundGlowSupported = EngineHandshake.HasCapability(hello, "sound_glow_test");
+                            _playerArtworkSupported = EngineHandshake.HasCapability(hello, "player_artwork");
+                        }
+                    }
                     _confirmedLeadSupported = EngineHandshake.HasCapability(hello, "adaptive_lead_v2");
                     lock (_sync)
                     {
@@ -1266,6 +1330,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         };
                         // Only send the field when the engine understands it, so an
                         // older engine keeps reading the receiver's own volume.
+                        if (receiver.GroupMode == "multi_room" && member.StereoId.Length > 0) peer["group_id"] = member.StereoId;
                         if (restoreVolume && RememberedVolume(receiver, member, settings) is { } volume) peer["volume"] = volume;
                         peers.Add(peer);
                     }
@@ -1380,6 +1445,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                 if (!_transportStreaming || _snapshot.State != PlaybackState.Streaming)
                                 {
                                     ++_remoteTransport;
+                                    _lastArtwork = null;
+                                    ++_artworkGeneration;
                                     _nativeSessionEpoch = null;
                                     _lastDiagnostic = null;
                                     if (_diagnosticReply is { } pending) pending.Reply.TrySetResult(pending.Fallback);
@@ -1423,7 +1490,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         else if (kind == "device_volume" && AcceptsVolumeReads() && receiver.IsSoftwareGroup)
                         {
-                            lock (_sync) { if (epoch != _generation) continue; var id = _memberHosts.FirstOrDefault(p => p.Value == item.Text("host")).Key; if (id is not null) _memberVolumes[id] = (_memberVolumes.GetValueOrDefault(id) ?? new()).Receive(item); }
+                            var scope = item.Text("volume_scope");
+                            if (string.IsNullOrEmpty(scope)) scope = item.Text("host");
+                            lock (_sync) { if (epoch != _generation) continue; var id = _memberHosts.FirstOrDefault(p => p.Value == scope).Key; if (id is not null) _memberVolumes[id] = (_memberVolumes.GetValueOrDefault(id) ?? new()).Receive(item); }
                             PublishCurrent(epoch);
                         }
                         else if (kind == "device_volume" && AcceptsVolumeReads() && item.Text("host") == volumeHost)
@@ -1761,7 +1830,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             _nowPlayingSupported = false;
             _nowPlayingMayBeSet = false;
             _diagnosticsSupported = false;
-            _soundGlowSupported = false;
+            ResetSoundGlowConnection();
             _nativeSessionEpoch = null;
             _lastDiagnostic = null;
         }
@@ -1775,8 +1844,14 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             _sessionId = null;
             _startSent = false;
             _sentStandby = null;
-            _soundGlowSupported = false;
+            ResetSoundGlowConnection();
         }
+    }
+    private void ResetSoundGlowConnection()
+    {
+        _soundGlowSupported = _playerArtworkSupported = false;
+        _lastArtwork = null;
+        ++_artworkGeneration;
     }
     private static async Task RequestStopAsync(IEngineConnection connection, string session)
     {

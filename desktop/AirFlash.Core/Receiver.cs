@@ -33,11 +33,18 @@ public sealed record Receiver(string Id, string Name, string Address, int Port =
     [JsonIgnore] public int GroupDisplayMemberCount => IsSoftwareGroup || Members.Length > 2 ? Members.Length : NativeMemberEndpointCount;
     public bool Complete => !IsGroup || (IsSoftwareGroup
         ? (IsMultiRoom ? Members.Length >= 2 : Members.Length == 2)
-            && Members.All(m => m.Online && !m.IsGroup && m.StereoId.Length == 0)
+            && Members.All(m => m.Online && (m.IsGroup ? IsMultiRoom && !m.IsSoftwareGroup && m.Complete : m.StereoId.Length == 0))
         : Members.Length == 2 && NativeMemberEndpointCount == 2);
-    internal bool HasDistinctSoftwareMembers => Members.All(m => !string.IsNullOrWhiteSpace(m.Address))
-        && Members.Select(m => PhysicalKey(m.DeviceId, m.Address)).Distinct().Count() == Members.Length
-        && Members.Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() == Members.Length;
+    internal bool HasDistinctSoftwareMembers
+    {
+        get
+        {
+            var peers = Peers.ToArray();
+            return peers.All(m => !string.IsNullOrWhiteSpace(m.Address))
+                && peers.Select(m => PhysicalKey(m.DeviceId, m.Address)).Distinct().Count() == peers.Length
+                && peers.Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() == peers.Length;
+        }
+    }
     /// <summary>TXT-only four-state label; missing features never become classic.</summary>
     public AirPlayCapability Support => AirPlayCapabilityClassifier.Classify(Features, SourceVersion);
     /// <summary>WAC's routing predicate: TXT bit 40 and <c>srcvers &gt;= 354.54.6</c>.</summary>
@@ -53,7 +60,14 @@ public sealed record Receiver(string Id, string Name, string Address, int Port =
     public string Detail => IsMultiRoom ? Members.Length > 0 ? L.Format("Multi-room · {0} speakers", Members.Length) : L.Get("Multi-room")
         : IsSoftwareGroup ? L.Get("Software stereo · experimental")
         : IsGroup ? L.Format("HomePod stereo · {0}/2", GroupDisplayMemberCount) : $"{BaseDetail} · {CapabilityDetail}";
-    [JsonIgnore] public IEnumerable<Receiver> Peers => IsGroup ? Members : [this];
+    [JsonIgnore] public IEnumerable<Receiver> Peers => IsMultiRoom ? Members.SelectMany(m => m.IsGroup ? m.Members.Select(p => p with { SyncOffsetMs = m.SyncOffsetMs }) : new[] { m }) : IsGroup ? Members : [this];
+    internal IEnumerable<string> LatencySettingsIds => IsSoftwareGroup ? Members.Select(member => member.Id) : [Id];
+    internal string OptionsIdForPeer(Receiver peer)
+    {
+        if (!IsSoftwareGroup) return Id;
+        if (IsMultiRoom && peer.StereoId.Length > 0) return $"stereo:{peer.StereoId}";
+        return peer.Id;
+    }
     public string TransportKey => string.Join(";", Peers.OrderBy(p => p.Address, StringComparer.Ordinal).ThenBy(p => p.Port).Select(p => $"{p.Address}:{p.Port}:{(IsGroup && p.IsLeader)}:{p.Channel}:{p.SyncOffsetMs}"));
     public static string PhysicalKey(string identity, string address) => string.IsNullOrWhiteSpace(identity) ? address : ReceiverIdentity.Normalize(identity);
     public static Receiver Offline(string id) => ReceiverIdentity.TryEndpoint(id, out var address, out var port)

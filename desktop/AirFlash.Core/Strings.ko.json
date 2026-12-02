@@ -1,4 +1,9 @@
 {
+  "Follow current album cover": "현재 앨범 표지 따라가기",
+  "Enable Sound Glow in the Home app. Album covers follow track changes even after closing Settings.": "홈 앱에서 Sound Glow를 켜세요. 설정을 닫아도 곡이 바뀌면 표지가 바뀝니다.",
+  "Waiting for the current album cover.": "현재 앨범 표지를 기다리는 중입니다.",
+  "No cover available: {0}": "표지가 없습니다: {0}",
+  "Current cover: {0}": "현재 표지: {0}",
   "No receivers found": "수신기를 찾을 수 없습니다",
   "Discovery paused. Showing previous results.": "검색이 일시 중지되었습니다. 이전 결과를 표시합니다.",
   "Check for updates": "업데이트 확인",
@@ -415,7 +420,7 @@
   "Playback: {0} · Requested palette: {1}": "재생: {0} · 요청 팔레트: {1}",
   "Start streaming before testing Sound Glow.": "Sound Glow를 테스트하기 전에 스트리밍을 시작하세요.",
   "Sound Glow": "Sound Glow",
-  "Test HomePod light effects with synthetic covers and metadata.": "합성 표지와 메타데이터로 HomePod 조명 효과를 테스트합니다.",
+  "Use player album covers or test colors with HomePod Sound Glow.": "HomePod Sound Glow에 재생 중인 앨범 표지 또는 테스트 색상을 보냅니다.",
   "Log": "로그",
   "Some discovery requests are paused because native DNS ownership cannot be safely released. Discovery resumes if ownership settles; restarting the app is the final recovery.": "네이티브 DNS 리소스를 안전하게 해제할 수 없어 일부 검색 요청이 일시 중지되었습니다. 리소스가 해제되면 검색이 다시 시작됩니다. 검색이 재개되지 않으면 AirFlash를 다시 시작하세요.",
   "Receiver discovery is waiting for earlier DNS queries to finish. It will retry automatically; restart AirFlash if it remains paused.": "수신기 검색이 이전 DNS 쿼리가 끝나기를 기다리고 있습니다. 자동으로 다시 시도합니다. 계속 일시 중지되어 있으면 AirFlash를 다시 시작하세요.",

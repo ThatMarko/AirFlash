@@ -449,6 +449,47 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public async Task PlayerArtworkIsOptInDeduplicatedAndScopedToTheStream()
+    {
+        var first = new FakeConnection(); var second = new FakeConnection();
+        await using var controller = TestSessionController.Create(new FakeFactory(first, second), new FakeAudio(), timing: Fast with { Read = SessionTiming.Default.Read });
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Null(controller.PlayerArtworkGeneration);
+        var song = new NowPlaying("Real title", "Artist", "", "", true, 10000, 1000);
+        await controller.SetFollowPlayerArtworkAsync(true);
+        var generation = controller.PlayerArtworkGeneration;
+        Assert.NotNull(generation);
+        var cover = song with { ArtworkJpeg = [0xff, 0xd8, 0xff, 0xd9], ArtworkGeneration = generation };
+        await controller.PublishNowPlayingAsync(cover);
+        await controller.PublishNowPlayingAsync(cover with { PositionMs = 4000 });
+        var sent = first.Commands.Where(c => c.Command == "set_sound_glow").ToArray();
+        Assert.Equal(2, sent.Length);
+        Assert.Equal(cover.ArtworkJpeg, sent[1].Parameters.GetProperty("track").GetProperty("jpeg").GetBytesFromBase64());
+        await controller.PublishNowPlayingAsync(song with { Title = "No artwork", ArtworkGeneration = generation });
+        Assert.Equal(JsonValueKind.Null, first.Commands.Last(c => c.Command == "set_sound_glow").Parameters.GetProperty("track").ValueKind);
+        first.EmitData(new { @event = "standby", reason = "silence" });
+        await Until(() => controller.Snapshot.State == PlaybackState.Standby);
+        first.EmitData(new { @event = "streaming" });
+        await Until(() => controller.PlayerArtworkGeneration.HasValue && controller.PlayerArtworkGeneration != generation);
+        int count = first.Commands.Count(c => c.Command == "set_sound_glow");
+        await controller.PublishNowPlayingAsync(cover);
+        Assert.Equal(count, first.Commands.Count(c => c.Command == "set_sound_glow"));
+        await controller.PublishNowPlayingAsync(cover with { ArtworkGeneration = controller.PlayerArtworkGeneration });
+        Assert.Equal(count + 1, first.Commands.Count(c => c.Command == "set_sound_glow"));
+        await controller.StopAsync();
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.NotEqual(generation, controller.PlayerArtworkGeneration);
+        await controller.PublishNowPlayingAsync(cover);
+        Assert.DoesNotContain(second.Commands, c => c.Command == "set_sound_glow");
+        await controller.SendSoundGlowTestAsync("blue");
+        Assert.False(controller.FollowPlayerArtwork);
+        await controller.PublishNowPlayingAsync(cover);
+        Assert.Single(second.Commands, c => c.Command == "set_sound_glow");
+    }
+
+    [Fact]
     public async Task StopCancelsBlockedSoundGlowAndQueuedRequests()
     {
         var process = new FakeConnection();
@@ -517,9 +558,11 @@ public sealed class SessionTests
         var settings = Settings(); settings.Options(receiver.Id).LastVolume = 37;
         await controller.StartAsync(receiver, settings);
         await SnapshotAsync(controller, snapshot => snapshot.State == PlaybackState.Streaming);
-        await controller.SendSoundGlowTestAsync("red");
+        await controller.SetFollowPlayerArtworkAsync(true);
+        Assert.True(controller.FollowPlayerArtwork);
 
         Assert.True(await controller.TryRestartForSoundGlowAsync());
+        Assert.False(controller.FollowPlayerArtwork);
         await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await SnapshotAsync(controller, snapshot => snapshot.State == PlaybackState.Streaming);
 
@@ -545,6 +588,7 @@ public sealed class SessionTests
         using var cancellation = new CancellationTokenSource();
         await controller.StartAsync(Pod(), Settings());
         await SnapshotAsync(controller, snapshot => snapshot.State == PlaybackState.Streaming);
+        await controller.SetFollowPlayerArtworkAsync(true);
         var reset = controller.TryRestartForSoundGlowAsync(cancellation.Token);
         Task? stop = null;
         try
@@ -555,6 +599,7 @@ public sealed class SessionTests
             releaseDispose.TrySetResult();
 
             Assert.False(await reset.WaitAsync(limit));
+            Assert.True(controller.FollowPlayerArtwork);
             if (stop is not null) await stop.WaitAsync(limit);
             Assert.Equal(1, factory.OpenCount);
             Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
@@ -1983,6 +2028,112 @@ public sealed class SessionTests
         Assert.Equal(-20, start.GetProperty("peers")[1].GetProperty("profile").Integer("sync_offset_ms"));
         Assert.Equal(35, start.GetProperty("peers")[2].GetProperty("profile").Integer("sync_offset_ms"));
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MultiRoomStartAndReconnectUseTheHomeTheaterSettings(bool forceLatency)
+    {
+        var connection = new FakeConnection { SupportsInitialVolume = true };
+        var retry = new FakeConnection { SupportsInitialVolume = true };
+        var settings = Settings();
+        settings.LatencyMode = LatencyPolicy.Mode;
+        settings.ForceReconnect = true;
+        var theater = settings.Options("stereo:home");
+        theater.LastVolume = 100;
+        theater.LatencyMode = "custom";
+        theater.CustomBufferMs = 375;
+        theater.ForceLatency = forceLatency;
+        settings.Options("a").LastVolume = 20;
+        settings.Options("b").LatencyMode = "buffered";
+        var left = Pod("a") with { StereoId = "home", IsLeader = true };
+        var right = Pod("b") with { StereoId = "home", Address = "127.0.0.2" };
+        var native = left with { Id = "stereo:home", Members = [left, right] };
+        var other = Pod("c") with { Address = "127.0.0.3", Model = "AirPort Express" };
+        if (forceLatency)
+        {
+            var airport = settings.Options(other.Id);
+            airport.LatencyMode = "custom";
+            airport.CustomBufferMs = 375;
+            airport.ForceLatency = true;
+        }
+        settings.SoftwareGroups.Add(new() { GroupMode = "multi_room", Members = [
+            new() { ReceiverId = native.Id, OffsetMs = -20 }, new() { ReceiverId = other.Id }
+        ] });
+        var receiver = SoftwareStereo.Resolve([native, other], settings).Single();
+        await using var controller = TestSessionController.Create(new FakeFactory(connection, retry), new FakeAudio(), timing: Fast);
+        await controller.StartAsync(receiver, settings);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        CheckStart(connection);
+        connection.EmitData(new { @event = "error", host = "127.0.0.2", channel = "events", code = "peer_closed", retryable = true, message = "member disconnected" });
+        await retry.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        CheckStart(retry);
+
+        if (forceLatency)
+        {
+            var conflicting = settings.Clone();
+            conflicting.Options(other.Id).CustomBufferMs = 425;
+            await Assert.ThrowsAsync<InvalidOperationException>(() => controller.StartAsync(receiver, conflicting));
+        }
+
+        void CheckStart(FakeConnection attempt)
+        {
+            var start = attempt.Commands.Single(c => c.Command == "start").Parameters;
+            Assert.Equal(forceLatency, start.TryGetProperty("force_latency", out _));
+            Assert.False(start.TryGetProperty("adaptive_latency", out _));
+            Assert.Equal(375, start.Integer("latency_ms"));
+            var peers = start.GetProperty("peers").EnumerateArray().ToDictionary(p => p.Text("receiver_id"));
+            Assert.Equal(3, peers.Count);
+            foreach (var id in new[] { "a", "b" })
+            {
+                Assert.Equal(100, peers[id].Integer("volume"));
+                Assert.Equal("home", peers[id].Text("group_id"));
+                var profile = peers[id].GetProperty("profile");
+                Assert.Equal(-20, profile.Integer("sync_offset_ms"));
+                Assert.Equal(375, profile.Integer("latency_ms"));
+            }
+            Assert.False(peers[other.Id].TryGetProperty("group_id", out _));
+            Assert.Equal(forceLatency ? 375 : 50, peers[other.Id].GetProperty("profile").Integer("latency_ms"));
+        }
+    }
+    [Fact]
+    public async Task MultiRoomPairVolumeUpdatesOnlyBothSpeakersInTheSelectedRoom()
+    {
+        var connection = new FakeConnection();
+        var settings = Settings();
+        Receiver Pair(string room, int start)
+        {
+            var peers = Enumerable.Range(start, 2).Select(i => Pod($"pod{i}") with
+                { Address = $"127.0.0.{i}", StereoId = room }).ToArray();
+            return peers[0] with { Id = $"stereo:{room}", Members = peers };
+        }
+        var bedroom = Pair("bedroom", 1);
+        var living = Pair("living", 3);
+        settings.SoftwareGroups.Add(new() { GroupMode = "multi_room", Members = [
+            new() { ReceiverId = bedroom.Id }, new() { ReceiverId = living.Id }
+        ] });
+        var group = SoftwareStereo.Resolve([bedroom, living], settings).Single();
+        await using var controller = TestSessionController.Create(new FakeFactory(connection), new FakeAudio(), timing: Fast with { Read = TimeSpan.FromSeconds(15) });
+        await controller.StartAsync(group, settings);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        foreach (var room in group.Members)
+            connection.EmitData(new { @event = "device_volume", host = room.Address, volume_scope = room.Id, volume = 40, sequence = 0, status = "confirmed", available = true });
+        await Until(() => controller.Snapshot.MemberVolumes?.ContainsKey(living.Id) == true);
+        foreach (var value in new[] { 0, 65 })
+        {
+            var count = connection.Commands.Count(c => c.Command == "set_device_volume");
+            var write = controller.SetDeviceVolumeAsync(bedroom.Id, value);
+            await Until(() => connection.Commands.Count(c => c.Command == "set_device_volume") == count + 1);
+            var command = connection.Commands.Last(c => c.Command == "set_device_volume").Parameters;
+            Assert.Equal(bedroom.Id, command.Text("host"));
+            Assert.Equal(value, command.Integer("volume"));
+            connection.EmitData(new { @event = "device_volume", host = bedroom.Address, volume_scope = bedroom.Id, volume = value, sequence = command.Integer("sequence"), status = "confirmed", available = true });
+            await write;
+            Assert.True(controller.Snapshot.MemberVolumes![bedroom.Id].Available);
+        }
+        Assert.Equal(65, controller.Snapshot.MemberVolumes![bedroom.Id].Actual);
+        Assert.Equal("confirmed", controller.Snapshot.MemberVolumes![bedroom.Id].Status);
+        Assert.Equal(40, controller.Snapshot.MemberVolumes![living.Id].Actual);
+    }
     [Fact]
     public async Task SoftwareGroupMemberVolumeTargetsOnlyItsHostAndGroupRemovalStopsPlayback()
     {
@@ -2127,7 +2278,7 @@ public sealed class SessionTests
                 case "set_gain": GainEntered?.TrySetResult(); if (GainGate is not null) await GainGate.Task.WaitAsync(cancellation); break;
             }
         }
-        public void EmitHello() => EmitData(new { @event = "hello", capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture", "now_playing", "diagnostics" }.Where(c => SupportsOwnershipGuard || c != "receiver_ownership_guard").Concat(ReceiverCapabilityResponse is null ? [] : new[] { "receiver_capabilities" }).Concat(SupportsSoundGlow ? ["sound_glow_test"] : Array.Empty<string>()).Concat(SupportsForcedLatency ? ["forced_latency"] : Array.Empty<string>()).Concat(SupportsAdaptiveLead ? ["adaptive_lead_v2"] : Array.Empty<string>()).Concat(SupportsInitialVolume ? ["initial_volume"] : Array.Empty<string>()).ToArray() });
+        public void EmitHello() => EmitData(new { @event = "hello", capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture", "now_playing", "diagnostics" }.Where(c => SupportsOwnershipGuard || c != "receiver_ownership_guard").Concat(ReceiverCapabilityResponse is null ? [] : new[] { "receiver_capabilities" }).Concat(SupportsSoundGlow ? ["sound_glow_test", "player_artwork"] : Array.Empty<string>()).Concat(SupportsForcedLatency ? ["forced_latency"] : Array.Empty<string>()).Concat(SupportsAdaptiveLead ? ["adaptive_lead_v2"] : Array.Empty<string>()).Concat(SupportsInitialVolume ? ["initial_volume"] : Array.Empty<string>()).ToArray() });
         public void ConfirmLead(int extra)
         {
             var command = Commands.Last(c => c.Command == "set_lead");

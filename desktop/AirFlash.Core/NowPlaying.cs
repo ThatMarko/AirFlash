@@ -7,6 +7,12 @@ namespace AirFlash.Core;
 public sealed record NowPlaying(string Title, string Artist, string Album, string Genre, bool Playing, long DurationMs, long PositionMs)
 {
     internal double PlaybackRate { get; init; } = 1;
+    public long? ArtworkGeneration { get; init; }
+    public byte[]? ArtworkJpeg { get; init; }
+    public const int MaxArtworkBytes = 24 * 1024;
+    // Leave room for Base64 and JSON-escaped track strings in the 64 KiB IPC frame.
+    public bool HasSendableArtwork => ArtworkJpeg is { Length: > 0 and <= MaxArtworkBytes }
+        && Title.Length <= 1024 && Artist.Length <= 1024 && Album.Length <= 1024 && !IsEmpty;
     /// <summary>Nothing displayable: no title, artist or album. Matches the engine's
     /// <c>metadata::NowPlaying::is_empty</c>, which sends nothing to the receiver for
     /// such a value so its display is kept.</summary>
@@ -122,6 +128,7 @@ public sealed class NowPlayingPump(INowPlayingSource source, Func<long>? clock =
     private bool ShouldPublish(NowPlaying sample, long now)
     {
         if (_lastPublished is not { } last) return true;
+        if (last.ArtworkGeneration != sample.ArtworkGeneration || last.ArtworkJpeg != sample.ArtworkJpeg) return true;
         if (last.Title != sample.Title || last.Artist != sample.Artist || last.Album != sample.Album || last.Genre != sample.Genre) return true;
         if (last.Playing != sample.Playing || last.PlaybackRate != sample.PlaybackRate) return true;
         if (Math.Abs(last.DurationMs - sample.DurationMs) > 0) return true;

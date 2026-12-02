@@ -18,18 +18,16 @@ public static class SoftwareStereo
                 ? g.Members.Select(m => Member(m.ReceiverId, "stereo", m.OffsetMs)).ToArray()
                 : [Member(g.LeftId, "left", g.LeftOffsetMs), Member(g.RightId, "right", g.RightOffsetMs)];
             // Q45: restoring a saved group goes through the same invariant as the
-            // editor, but the invariant is three-valued. TryAdd accepts members
+            // editor, but the invariant is three-valued. A group can include members
             // whose capability is Unknown (offline, no TXT, unparsable srcvers);
             // the contradiction is caught here, once both sides have evidence.
             // The saved group is never modified by resolution: it resolves to an
             // unusable group with no members, and the settings editor offers the
             // explicit split action.
-            var membership = new GroupMembership();
-            foreach (var member in members) membership.TryAdd(member, out _);
-            var homogeneous = !GroupMembership.HasProvenConflict(members);
+            var homogeneous = !GroupMembership.HasProvenConflict(members.SelectMany(m => m.Peers));
             var receiver = new Receiver(g.Id, g.Name, "")
             {
-                IsSoftwareGroup = true, GroupMode = g.GroupMode, Members = homogeneous ? membership.Members.ToArray() : []
+                IsSoftwareGroup = true, GroupMode = g.GroupMode, Members = homogeneous ? members : []
             };
             return receiver with { Online = receiver.Complete && receiver.HasDistinctSoftwareMembers };
         }).ToArray();
@@ -50,6 +48,8 @@ public static class SoftwareStereo
 
     private static Receiver? FindMember(string id, Receiver[] physical, Receiver[] roots)
     {
+        var nativePair = roots.FirstOrDefault(r => r.IsGroup && r.Id == id);
+        if (nativePair is not null) return nativePair;
         var found = physical.FirstOrDefault(r => r.Id == id || r.Aliases.Contains(id, StringComparer.Ordinal));
         if (found is not null && roots.Any(r => r.IsGroup && r.Members.Any(m => m.Id == found.Id)))
             found = found with { StereoId = found.StereoId.Length > 0 ? found.StereoId : "native" };
@@ -75,5 +75,5 @@ public static class SoftwareStereo
         return true;
     }
 
-    public static IReadOnlyList<Receiver> Candidates(IEnumerable<Receiver> catalog) => catalog.Where(r => !r.IsGroup && r.StereoId.Length == 0).ToArray();
+    public static IReadOnlyList<Receiver> Candidates(IEnumerable<Receiver> catalog, bool multiRoom = false) => catalog.Where(r => r.IsGroup ? multiRoom && !r.IsSoftwareGroup && r.Online && r.Complete : r.StereoId.Length == 0).ToArray();
 }
