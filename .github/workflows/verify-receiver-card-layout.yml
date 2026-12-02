@@ -1,0 +1,56 @@
+name: Verify receiver card scrollbar layout
+on:
+  push:
+    branches: [codex/verify-receiver-card-layout-v071]
+permissions:
+  contents: read
+jobs:
+  scrolling:
+    if: github.repository == 'ThatMarko/AirFlash'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        layout: [original, candidate]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 87a4e5cdd7b47c7e27c4947c8b2fe90cbe43d175
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.402
+      - name: Exercise the synthetic scrolling fixtures
+        shell: pwsh
+        env:
+          LAYOUT: ${{ matrix.layout }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne '87a4e5cdd7b47c7e27c4947c8b2fe90cbe43d175') { throw 'Unexpected source' }
+          if ($env:LAYOUT -eq 'original') {
+            git restore --source=b2eb2a0b618126f7ccea05278ab0a2bb8260cb1f -- desktop/AirFlash.App/Ui/ControlPanel.xaml
+            if ($LASTEXITCODE) { throw 'Could not restore original layout' }
+          }
+          New-Item -Force -ItemType Directory artifacts/scroll-result | Out-Null
+          $out = (Join-Path $PWD 'artifacts/scroll-result/result.json')
+          Set-Location desktop
+          dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
+          if ($LASTEXITCODE) { throw 'Could not build desktop' }
+          $app = Get-ChildItem AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe | Select-Object -First 1
+          if (!$app) { throw 'Could not find source-built app' }
+          $p = Start-Process -FilePath $app.FullName -ArgumentList @('--ui-smoke','--ui-scroll-smoke','--output',$out) -WindowStyle Hidden -PassThru
+          if (!$p.WaitForExit(180000)) { $p.Kill(); throw 'Scrolling smoke timed out' }
+          $result = Get-Content -LiteralPath $out -Raw | ConvertFrom-Json
+          if ($env:LAYOUT -eq 'original') {
+            if ($p.ExitCode -eq 0 -or $result.ok -or $result.error -notmatch 'receiver cards leave a gutter beside the visible scrollbar') { throw "Missing expected layout regression: $($result.error)" }
+          } else {
+            if ($p.ExitCode -ne 0 -or !$result.ok -or !($result.checks -match 'receiver cards leave a gutter beside the visible scrollbar') -or !($result.checks -match 'receiver playback and volume controls clear the scrollbar') -or !($result.checks -match 'a fitting receiver list releases the scrollbar gutter')) { throw "Missing candidate layout assertions: $($result.error)" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scrolling-${{ matrix.layout }}
+          path: artifacts/scroll-result/
+
