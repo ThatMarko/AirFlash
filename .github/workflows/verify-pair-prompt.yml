@@ -1,0 +1,45 @@
+name: Verify the pairing dialog after engine exit
+on:
+  push:
+    branches: [codex/verify-pair-prompt-v071]
+permissions:
+  contents: read
+jobs:
+  pairing:
+    if: github.repository == 'ThatMarko/AirFlash'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 341d858e8fcd789e6ee62464c4d6f5f2bfc17958
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.402
+      - name: Exercise actual PIN and password dialogs with simulated engine exit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne '341d858e8fcd789e6ee62464c4d6f5f2bfc17958') { throw 'Wrong source head' }
+          New-Item -Force -ItemType Directory artifacts/pair-prompt-proof | Out-Null
+          $report = Join-Path $PWD 'artifacts/pair-prompt-proof/result.json'
+          Set-Location desktop
+          dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
+          if ($LASTEXITCODE) { throw 'Desktop build failed' }
+          $app = @(Get-ChildItem AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe)
+          if ($app.Count -ne 1) { throw 'Expected one source-built apphost' }
+          $p = Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke','--ui-pairing-smoke','--output',$report) -WindowStyle Hidden -PassThru
+          if (!$p.WaitForExit(120000)) { $p.Kill(); throw 'Pairing smoke timed out' }
+          $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+          if ($p.ExitCode -ne 0 -or !$result.ok) { throw "Pairing smoke failed: $($result.error)" }
+          foreach ($kind in @('PIN', 'password')) {
+            if ($result.checks -cnotcontains "Engine exit closes the $kind dialog before publishing the failure") { throw "Missing $kind dialog assertion" }
+          }
+          Write-Host "$($result.checks.Count) checks passed"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: modal-pairing-proof
+          path: artifacts/pair-prompt-proof/
+
