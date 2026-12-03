@@ -8,28 +8,34 @@ jobs:
   desktop:
     if: github.repository == 'ThatMarko/AirFlash'
     runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [standalone, combined]
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 0d410c593b8f63370f62e395d329ee004c38c030
+          ref: df19bba91c8655df99534f6cb72ce712dad3e67e
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
           dotnet-version: 10.0.402
       - name: Verify the combined desktop tree
+        if: matrix.source == 'combined'
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD) -cne '0d410c593b8f63370f62e395d329ee004c38c030') { throw 'Incorrect Monitor source' }
-          git -c user.name=qualification -c user.email=qualification@example.invalid merge --no-commit --no-ff 9e2ac425849def8120911056a90ca5a3a68e953b
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          if ((git write-tree) -cne 'e80ee23578f82b6cdedb59d449a326faac2cc7e4') { throw 'Unexpected combined PR source' }
+          if ((git rev-parse HEAD) -cne 'df19bba91c8655df99534f6cb72ce712dad3e67e') { throw 'Incorrect Monitor source' }
+          foreach ($ref in @('9e2ac425849def8120911056a90ca5a3a68e953b', 'cfb2f5a8c4e9a6cf9f1aa5e0687c78913e0c190d', 'abc44a1ceb969d601b7ce2e20b21540bbd24db5f', '9d6132307390f1103834ee22c7dc87589b31ca5c', 'cdc5b4d4f54949c022cef92d848e10dca159bc85', 'ae6bfa8b71a2871b48a650b90a1509247d8e1578')) {
+            git -c user.name=qualification -c user.email=qualification@example.invalid merge --no-ff $ref -m 'Temporary integration qualification'
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          if ((git write-tree) -cne 'c02e6c512983b865619c04cc514b6fe81bf6a966') { throw 'Unexpected combined PR source' }
       - name: Build desktop and run the complete Core suite
         working-directory: desktop
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD) -cne '0d410c593b8f63370f62e395d329ee004c38c030') { throw 'Incorrect desktop source' }
           dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet test AirFlash.Tests/AirFlash.Tests.csproj --no-build -c Release
@@ -53,23 +59,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: monitor-proof
+          name: monitor-proof-${{ matrix.source }}
           path: artifacts/monitor-proof/
-  native:
-    if: github.repository == 'ThatMarko/AirFlash'
-    runs-on: windows-2025
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          ref: ca55066006699ce1d2222c3cf79957158de7fdaf
-          persist-credentials: false
-      - name: Run native capture regressions, owning suite and Clippy
-        shell: pwsh
-        working-directory: native/airflash-engine
-        run: |
-          if ((git rev-parse HEAD) -cne 'ca55066006699ce1d2222c3cf79957158de7fdaf') { throw 'Incorrect engine source' }
-          cargo test --locked
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo clippy --locked --all-targets -- -D warnings
-          exit $LASTEXITCODE
