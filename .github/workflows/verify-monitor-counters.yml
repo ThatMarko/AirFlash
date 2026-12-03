@@ -1,4 +1,4 @@
-name: Verify Monitor counter reporting
+name: Verify open PRs on a disposable Windows desktop
 on:
   push:
     branches: [codex/verify-monitor-counters-v071]
@@ -16,22 +16,18 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: bccf3cdad204bc4a2544b2f39b66b056f3017f2e
+          ref: ${{ matrix.source == 'combined' && '05c8806bd6db84259c1889b0774ec3ac970202f2' || 'c9dc6c04254f37cb6a9da46ff893568ee992138d' }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
           dotnet-version: 10.0.402
-      - name: Verify the combined desktop tree
-        if: matrix.source == 'combined'
+      - name: Check the precise source
         shell: pwsh
         run: |
-          if ((git rev-parse HEAD) -cne 'bccf3cdad204bc4a2544b2f39b66b056f3017f2e') { throw 'Incorrect Monitor source' }
-          foreach ($ref in @('9e2ac425849def8120911056a90ca5a3a68e953b', 'cfb2f5a8c4e9a6cf9f1aa5e0687c78913e0c190d', 'abc44a1ceb969d601b7ce2e20b21540bbd24db5f', '9d6132307390f1103834ee22c7dc87589b31ca5c', 'cdc5b4d4f54949c022cef92d848e10dca159bc85', '6a6b28f5a741299c0c885e665482335ba5f20f15', 'df19bba91c8655df99534f6cb72ce712dad3e67e', '555b21d93fc983d97029cd2d0eaeeac62b6d9e7a', '867ef36f3c0d75091b3b0ef6ffbd89589051df39', '633631684f8cfd825a685c3f147ca6087d744219', 'a928730b5836dda8d89ef16e2602f225ce037163', 'ca55066006699ce1d2222c3cf79957158de7fdaf')) {
-            git -c user.name=qualification -c user.email=qualification@example.invalid merge --no-ff $ref -m 'Temporary integration qualification'
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-          if ((git write-tree) -cne '137fd23eab34dc545ccff2fac23f6e8972fbc11a') { throw 'Unexpected combined PR source' }
+          if ('${{ matrix.source }}' -eq 'combined') {
+            if ((git rev-parse HEAD) -cne '05c8806bd6db84259c1889b0774ec3ac970202f2' -or (git write-tree) -cne '787e0ae4bf4d4a6fd66ca3a10378fa3ea7b22eec') { throw 'Unexpected combined source' }
+          } elseif ((git rev-parse HEAD) -cne 'c9dc6c04254f37cb6a9da46ff893568ee992138d') { throw 'Unexpected Monitor source' }
       - name: Build desktop and run the complete Core suite
         working-directory: desktop
         shell: pwsh
@@ -41,7 +37,6 @@ jobs:
           dotnet test AirFlash.Tests/AirFlash.Tests.csproj --no-build -c Release
           exit $LASTEXITCODE
       - name: Exercise the localized Monitor, copy failures and JSONL sample refresh
-        if: matrix.source == 'combined'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -57,8 +52,24 @@ jobs:
             if ($result.checks -cnotcontains 'Live Monitor bindings and copied diagnostics contain the received counter change') { throw 'Missing serialized UI assertion' }
             Write-Host "$culture completed $($result.checks.Count) checks"
           }
+      - name: Exercise playback admission, mute recovery, pairing and scrolling together
+        if: matrix.source == 'combined'
+        shell: pwsh
+        run: |
+          $app = @(Get-ChildItem desktop/AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe)
+          if ($app.Count -ne 1) { throw 'Expected one apphost' }
+          foreach ($mode in @('automatic-admission','mute-recovery','pairing','scroll')) {
+            $dir = Join-Path $PWD "artifacts/monitor-proof/$mode"
+            $null = New-Item -ItemType Directory -Force -Path $dir
+            $report = Join-Path $dir 'result.json'
+            $p = Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke',"--ui-$mode-smoke",'--ui-language','en-US','--output',$report) -WindowStyle Hidden -PassThru
+            if (!$p.WaitForExit(220000)) { $p.Kill(); throw "$mode smoke timed out" }
+            $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+            if ($p.ExitCode -ne 0 -or !$result.ok -or $result.checks.Count -lt 5) { throw "$mode smoke failed: $($result.error)" }
+            Write-Host "$mode completed $($result.checks.Count) checks"
+          }
       - uses: actions/upload-artifact@v4
-        if: always() && matrix.source == 'combined'
+        if: always()
         with:
           name: monitor-proof-${{ matrix.source }}
           path: artifacts/monitor-proof/
