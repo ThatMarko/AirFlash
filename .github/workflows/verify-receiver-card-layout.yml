@@ -16,8 +16,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 87a4e5cdd7b47c7e27c4947c8b2fe90cbe43d175
-          fetch-depth: 2
+          ref: 2a61f4bbd710398397950f8a4a5deaae63500b91
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
@@ -28,7 +28,7 @@ jobs:
           LAYOUT: ${{ matrix.layout }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ((git rev-parse HEAD) -cne '87a4e5cdd7b47c7e27c4947c8b2fe90cbe43d175') { throw 'Unexpected source' }
+          if ((git rev-parse HEAD) -cne '2a61f4bbd710398397950f8a4a5deaae63500b91') { throw 'Unexpected source' }
           if ($env:LAYOUT -eq 'original') {
             git restore --source=b2eb2a0b618126f7ccea05278ab0a2bb8260cb1f -- desktop/AirFlash.App/Ui/ControlPanel.xaml
             if ($LASTEXITCODE) { throw 'Could not restore original layout' }
