@@ -1773,7 +1773,7 @@ fn run_live(
             if !standby.should_resume(live.last_audio(), at) {
                 live.discard_stale();
                 if Instant::now() >= next_metrics {
-                    emit(json!({"event":"capture_metrics","metrics":live.metrics()}));
+                    emit(json!({"event":"capture_metrics","metrics":live.capture_metrics_report()}));
                     next_metrics = Instant::now() + Duration::from_secs(1);
                 }
                 thread::sleep(Duration::from_millis(20));
@@ -2782,8 +2782,7 @@ fn send_packets(
                     emit(clock_status(timer, &hosts, "streaming"));
                 }
                 if let Some(source) = &live {
-                    sample_capture(source, &mut capture_baseline, &mut telemetry);
-                    emit(json!({"event":"capture_metrics","metrics":source.metrics()}));
+                    emit(capture_metrics_report(source, &mut capture_baseline, &mut telemetry));
                 }
                 let snapshot = transport_metrics(
                     members,
@@ -2929,8 +2928,7 @@ fn send_packets(
         Ok(())
     };
     if let Some(source) = &live {
-        sample_capture(source, &mut capture_baseline, &mut telemetry);
-        emit(json!({"event":"capture_metrics","metrics":source.metrics()}));
+        emit(capture_metrics_report(source, &mut capture_baseline, &mut telemetry));
     }
     for member in members.iter() {
         for notice in member.health.notices() {
@@ -3358,12 +3356,13 @@ fn emit_capture_warnings(source: &crate::live::Loopback, emit: &impl Fn(Json)) {
     }
 }
 
-fn sample_capture(
+fn capture_metrics_report(
     source: &crate::live::Loopback,
     baseline: &mut Option<crate::live::Metrics>,
     telemetry: &mut crate::telemetry::SessionTelemetry,
-) {
-    let metrics = source.metrics();
+) -> Json {
+    let snapshot = source.capture_metrics_report();
+    let metrics = &snapshot.metrics;
     if let Some(previous) = baseline {
         telemetry.input_drops += metrics
             .dropped_frames
@@ -3396,7 +3395,9 @@ fn sample_capture(
             }
         }
     }
-    *baseline = Some(metrics);
+    let report = json!({"event":"capture_metrics","metrics":snapshot});
+    *baseline = Some(snapshot.metrics);
+    report
 }
 
 fn transport_metrics(
