@@ -1,0 +1,67 @@
+name: Verify Monitor counter reporting
+on:
+  push:
+    branches: [codex/verify-monitor-counters-v071]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    if: github.repository == 'ThatMarko/AirFlash'
+    runs-on: windows-2025
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 0d410c593b8f63370f62e395d329ee004c38c030
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.402
+      - name: Build desktop and run the complete Core suite
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -cne '0d410c593b8f63370f62e395d329ee004c38c030') { throw 'Incorrect desktop source' }
+          dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet test AirFlash.Tests/AirFlash.Tests.csproj --no-build -c Release
+          exit $LASTEXITCODE
+      - name: Exercise the localized Monitor, copy failures and JSONL sample refresh
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path artifacts/monitor-proof -Force | Out-Null
+          $app = @(Get-ChildItem desktop/AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe)
+          if ($app.Count -ne 1) { throw 'Expected one apphost' }
+          foreach ($culture in @('en-US', 'zh-CN')) {
+            $report = Join-Path $PWD "artifacts/monitor-proof/$culture.json"
+            $p = Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke','--ui-monitor-counters-smoke','--ui-language',$culture,'--output',$report) -WindowStyle Hidden -PassThru
+            if (!$p.WaitForExit(120000)) { $p.Kill(); throw "Monitor smoke timed out for $culture" }
+            $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+            if ($p.ExitCode -ne 0 -or !$result.ok) { throw "Monitor smoke failed for $culture. $($result.error)" }
+            if ($result.checks -cnotcontains 'Live Monitor bindings and copied diagnostics contain the received counter change') { throw 'Missing serialized UI assertion' }
+            Write-Host "$culture completed $($result.checks.Count) checks"
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: monitor-proof
+          path: artifacts/monitor-proof/
+  native:
+    if: github.repository == 'ThatMarko/AirFlash'
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 6479c5bc66060ed536c73832f6a9f7249d179c92
+          persist-credentials: false
+      - name: Run native capture regressions, owning suite and Clippy
+        shell: pwsh
+        working-directory: native/airflash-engine
+        run: |
+          if ((git rev-parse HEAD) -cne '6479c5bc66060ed536c73832f6a9f7249d179c92') { throw 'Incorrect engine source' }
+          cargo test --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --locked --all-targets -- -D warnings
+          exit $LASTEXITCODE
