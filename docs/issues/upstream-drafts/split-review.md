@@ -25,6 +25,18 @@ Three existing PRs received corrections during the audit. [Receiver scrolling #8
 
 The timing-fixture change (#71) and the one-file capture-format fix (#80) are small entry points for review. The mute recovery (#87) and DNS ownership (#89) changes have the largest test and implementation diffs, and warrant separate review time. Panel notice changes and disk diagnostic export are still fork work. The disk export draws on both counter history (#90) and request correlation (#95).
 
+## Reproduced failures on three open PRs
+
+On December 3, 2026, all 25 submitted heads passed upstream CI and the combined tree still matched `dcb05a95`. The following additional cases failed on the individual PR heads. Hold these three for correction. The other 22 had no new blocker identified in this audit.
+
+| PR and audited head | Reproduction and result | Acceptance for the correction |
+| --- | --- | --- |
+| [#87 · Mute recovery](https://github.com/Ding-Kyoma/AirFlash/pull/87) · `abc44a1` | In a Core fixture, **Keep current** encountered a journal write failure. After storage recovered, **Restore saved** returned successfully with the endpoint still in the opposite state. The case failed for both saved mute values. Both existing exact-restore controls passed. | Every enabled choice must perform the action named by its label. If a decision is already final and only its journal write can be retried, present that retry explicitly. |
+| [#88 · Automatic playback admission](https://github.com/Ding-Kyoma/AirFlash/pull/88) · `9d61323` | During manual playback with auto-connect disabled, Apply started saving a change to enable auto-connect. Stop completed while the save was held. When the save finished, the next automatic check sent a second start and returned to Streaming. Reversing the order correctly allowed the later Apply to restart playback. The prior five scenarios still passed. [Hosted Windows comparison and reports](https://github.com/ThatMarko/AirFlash/actions/runs/47203995521) | Preserve the saved setting and respect the newer Stop. Keep the reverse-order control. |
+| [#89 · DNS resolution](https://github.com/Ding-Kyoma/AirFlash/pull/89) · `cdc5b4d` | A fake clock and the eight-helper limit served only 40 of 48 names after 24 batches. Every admitted lookup succeeded before its deadline. Due refreshes repeatedly won the slots. A second fixture restarted discovery in a failure subscriber and the next subscriber still received the old browse error. The existing capacity and resolve-notification controls passed. | Give waiting first lookups and refreshes fair access under the bound. Check the browse generation before each failure notification. |
+
+The mute and DNS probes ran headlessly with synthetic services. The Stop comparison ran with a mock receiver on hosted Windows. These results describe the submitted source. They do not establish a cause for any field report.
+
 ## November qualification of the first three submissions
 
 As of November 25, 2026, all three PRs are ready for review against upstream `7b4d4ee`. Each PR's GitHub test merge has the same tree as its branch head. The changes touch five distinct paths in total. All six merge orders produced the same Git tree.
