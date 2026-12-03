@@ -1,0 +1,50 @@
+name: Verify interrupted mute recovery on Windows
+on:
+  push:
+    branches: [codex/verify-interrupted-mute-v071]
+permissions:
+  contents: read
+jobs:
+  mute:
+    if: github.repository == 'ThatMarko/AirFlash'
+    runs-on: windows-2025
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [en-US, zh-CN]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: abc44a1ceb969d601b7ce2e20b21540bbd24db5f
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.402
+      - name: Run isolated mute recovery dialog and endpoint fixtures
+        shell: pwsh
+        env:
+          UI_LANGUAGE: ${{ matrix.language }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne 'abc44a1ceb969d601b7ce2e20b21540bbd24db5f') { throw 'Unexpected source' }
+          New-Item -Force -ItemType Directory artifacts/mute-smoke | Out-Null
+          $out = Join-Path $PWD 'artifacts/mute-smoke/result.json'
+          Set-Location desktop
+          dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
+          if ($LASTEXITCODE) { throw 'Could not build desktop' }
+          $app = Get-ChildItem AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe | Select-Object -First 1
+          if (!$app) { throw 'Could not find source-built app' }
+          $p = Start-Process -FilePath $app.FullName -ArgumentList @('--ui-smoke','--ui-mute-recovery-smoke','--ui-language',$env:UI_LANGUAGE,'--output',$out) -WindowStyle Hidden -PassThru
+          if (!$p.WaitForExit(180000)) { $p.Kill(); throw 'Mute recovery window timed out' }
+          $result = Get-Content -LiteralPath $out -Raw | ConvertFrom-Json
+          if ($p.ExitCode -ne 0 -or !$result.ok) { throw "Mute smoke failed: $($result.error)" }
+          foreach ($name in @('RestoreSavedMuteButton','KeepCurrentMuteButton')) {
+            if ($result.checks -cnotcontains "the explicit $name choice settles the record and reopens admission") { throw "Missing recovery choice proof for $name" }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mute-recovery-${{ matrix.language }}
+          path: artifacts/mute-smoke/result.json
+
