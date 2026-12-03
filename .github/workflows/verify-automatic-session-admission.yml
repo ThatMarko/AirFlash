@@ -55,3 +55,49 @@ jobs:
         with:
           name: admission-${{ matrix.source }}
           path: artifacts/admission/result.json
+
+  stop-order-audit:
+    if: github.repository == 'ThatMarko/AirFlash'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [before-apply, during-save]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.402
+      - name: Verify the application matches the submitted source
+        shell: pwsh
+        run: |
+          git diff --exit-code 9d6132307390f1103834ee22c7dc87589b31ca5c HEAD -- . ':(exclude).github/workflows/verify-automatic-session-admission.yml' ':(exclude)desktop/AirFlash.App/Verification/UiAutomaticAdmission.cs'
+          if ($LASTEXITCODE) { throw 'Application differs from PR #88.' }
+      - name: Exercise Stop and Apply with a gated settings save
+        shell: pwsh
+        env:
+          AIRFLASH_AUDIT_STOP_ORDER: ${{ matrix.order }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = New-Item -ItemType Directory -Force artifacts/stop-order
+          $report = Join-Path $dir.FullName 'result.json'
+          Set-Location desktop
+          dotnet build AirFlash.App/AirFlash.App.csproj -c Release -p:RestoreLockedMode=true
+          if ($LASTEXITCODE) {throw 'Desktop build failed'}
+          $app = @(Get-ChildItem AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe)
+          if ($app.Count -ne 1) {throw 'Expected one apphost'}
+          $p = Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke', '--ui-automatic-admission-smoke', '--output', $report) -PassThru -WindowStyle Hidden
+          if (!$p.WaitForExit(120000)) { $p.Kill(); throw 'Stop-order test timed out' }
+          $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+          if ($p.ExitCode -ne 0 -or !$result.ok) {throw $result.error}
+          $expectedStarts = if ($env:AIRFLASH_AUDIT_STOP_ORDER -eq 'before-apply') { 2 } else { 1 }
+          if ($result.checks -cnotcontains "Stop $env:AIRFLASH_AUDIT_STOP_ORDER preserved the newer intent; engine starts=$expectedStarts.") {throw 'Missing stop-order assertion'}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stop-order-${{ matrix.order }}
+          path: artifacts/stop-order/result.json
