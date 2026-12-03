@@ -5,27 +5,60 @@ on:
 permissions:
   contents: read
 jobs:
-  native:
+  desktop:
     if: github.repository == 'ThatMarko/AirFlash'
     runs-on: windows-2025
-    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [standalone, combined]
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ca55066006699ce1d2222c3cf79957158de7fdaf
+          ref: bccf3cdad204bc4a2544b2f39b66b056f3017f2e
           fetch-depth: 0
           persist-credentials: false
-      - name: Run native capture regressions, owning suite and Clippy
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.402
+      - name: Verify the combined desktop tree
+        if: matrix.source == 'combined'
         shell: pwsh
-        working-directory: native/airflash-engine
         run: |
-          if ((git rev-parse HEAD) -cne 'ca55066006699ce1d2222c3cf79957158de7fdaf') { throw 'Incorrect engine source' }
-          git -c user.name=qualification -c user.email=qualification@example.invalid merge --no-commit --no-ff ed022685688b569bd85d5b6fb7c2afb51882a800
+          if ((git rev-parse HEAD) -cne 'bccf3cdad204bc4a2544b2f39b66b056f3017f2e') { throw 'Incorrect Monitor source' }
+          foreach ($ref in @('9e2ac425849def8120911056a90ca5a3a68e953b', 'cfb2f5a8c4e9a6cf9f1aa5e0687c78913e0c190d', 'abc44a1ceb969d601b7ce2e20b21540bbd24db5f', '9d6132307390f1103834ee22c7dc87589b31ca5c', 'cdc5b4d4f54949c022cef92d848e10dca159bc85', '6a6b28f5a741299c0c885e665482335ba5f20f15', 'df19bba91c8655df99534f6cb72ce712dad3e67e', '555b21d93fc983d97029cd2d0eaeeac62b6d9e7a', '867ef36f3c0d75091b3b0ef6ffbd89589051df39', '633631684f8cfd825a685c3f147ca6087d744219', 'a928730b5836dda8d89ef16e2602f225ce037163', 'ca55066006699ce1d2222c3cf79957158de7fdaf')) {
+            git -c user.name=qualification -c user.email=qualification@example.invalid merge --no-ff $ref -m 'Temporary integration qualification'
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+          if ((git write-tree) -cne '137fd23eab34dc545ccff2fac23f6e8972fbc11a') { throw 'Unexpected combined PR source' }
+      - name: Build desktop and run the complete Core suite
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          if ((git write-tree) -cne '8e62c1a41e1d5a10ddc02ab1a67bcef5ab161210') { throw 'Incorrect fixture integration' }
-          cargo test --locked --lib session::tests::confirmed_ours_resumes_after_clock_recovery_but_a_teardown_still_yields -- --exact
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo test --locked
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          cargo clippy --locked --all-targets -- -D warnings
+          dotnet test AirFlash.Tests/AirFlash.Tests.csproj --no-build -c Release
           exit $LASTEXITCODE
+      - name: Exercise the localized Monitor, copy failures and JSONL sample refresh
+        if: matrix.source == 'combined'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Path artifacts/monitor-proof -Force | Out-Null
+          $app = @(Get-ChildItem desktop/AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe)
+          if ($app.Count -ne 1) { throw 'Expected one apphost' }
+          foreach ($culture in @('en-US', 'zh-CN')) {
+            $report = Join-Path $PWD "artifacts/monitor-proof/$culture.json"
+            $p = Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke','--ui-monitor-counters-smoke','--ui-language',$culture,'--output',$report) -WindowStyle Hidden -PassThru
+            if (!$p.WaitForExit(120000)) { $p.Kill(); throw "Monitor smoke timed out for $culture" }
+            $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+            if ($p.ExitCode -ne 0 -or !$result.ok) { throw "Monitor smoke failed for $culture. $($result.error)" }
+            if ($result.checks -cnotcontains 'Live Monitor bindings and copied diagnostics contain the received counter change') { throw 'Missing serialized UI assertion' }
+            Write-Host "$culture completed $($result.checks.Count) checks"
+          }
+      - uses: actions/upload-artifact@v4
+        if: always() && matrix.source == 'combined'
+        with:
+          name: monitor-proof-${{ matrix.source }}
+          path: artifacts/monitor-proof/
