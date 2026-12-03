@@ -4107,8 +4107,16 @@ mod tests {
                 } else {
                     Vec::new()
                 };
+                let mut close_header = "";
+                if request.first.starts_with("GET /test-peer-end ") {
+                    connection
+                        .write(b"TEARDOWN rtsp://127.0.0.1/test RTSP/1.0\r\nCSeq: 4242\r\n\r\n")
+                        .unwrap();
+                } else if request.first.starts_with("GET /test-advisory-close ") {
+                    close_header = "Connection: close\r\n";
+                }
                 let response = format!(
-                    "RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
+                    "RTSP/1.0 200 OK\r\nCSeq: {}\r\n{close_header}Content-Length: {}\r\n\r\n",
                     request.headers["cseq"],
                     body.len()
                 );
@@ -4181,6 +4189,86 @@ mod tests {
         };
         (member, worker, methods)
     }
+    #[test]
+    fn group_stop_preserves_normal_fade_and_teardown() {
+        verify_group_shutdown("/test-ordinary", "streaming", true, true);
+    }
+
+    #[test]
+    fn group_stop_preserves_fade_after_advisory_close() {
+        verify_group_shutdown("/test-advisory-close", "streaming", true, true);
+    }
+
+    #[test]
+    fn group_stop_skips_final_media_and_teardown_after_parsed_peer_end() {
+        verify_group_shutdown("/test-peer-end", "streaming", false, false);
+    }
+
+    #[test]
+    fn group_stop_rechecks_peer_end_after_final_media() {
+        verify_group_shutdown("/test-peer-end", "transport_metrics", true, false);
+    }
+
+    fn verify_group_shutdown(path: &str, inject_at: &str, expect_fade: bool, expect_teardown: bool) {
+        let (mut members, receivers): (Vec<_>, Vec<_>) = (0..2)
+            .map(|_| {
+                let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+                receiver.set_nonblocking(true).unwrap();
+                let address = receiver.local_addr().unwrap();
+                let (mut member, worker, requests) = local_member_with(address, None);
+                member.media.connect_audio(address).unwrap();
+                (member, (receiver, worker, requests))
+            })
+            .unzip();
+        // Use the second association. A per-connection shutdown guard alone
+        // would still send the first member a stale TEARDOWN.
+        let control = members[1].conn.clone();
+        let cancel = Cancellation::default();
+        let source = crate::live::tests::source();
+        let events = std::sync::Mutex::new(Vec::new());
+        let result = send_packets(
+            &summary_options("", "native_stereo", 0),
+            &cancel,
+            &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            crate::volume::Control::default(),
+            Some(&source),
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            None,
+            &mut preemption::TakeoverCounters::default(),
+            &[],
+            None,
+            &|event| {
+                if event["event"] == inject_at {
+                    let mut connection = control.lock().unwrap();
+                    connection.request("GET", path, &[], &[]).unwrap();
+                    if path == "/test-advisory-close" {
+                        // Isolate the advisory header from a separately failed
+                        // feedback worker, which has its own ownership policy.
+                        assert!(connection.take_close_requested());
+                    }
+                }
+                if event["event"] == "streaming" {
+                    cancel.cancel();
+                }
+                events.lock().unwrap().push(event);
+            },
+        );
+        assert!(matches!(result, Ok(StreamEnd::Finished)), "{result:?}");
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.iter().any(|e| e["event"] == "timeline_drained" && e["faded"] == true), expect_fade);
+        assert_eq!(events.iter().filter(|e| e["event"] == "session_summary").count(), 1);
+        drop(control);
+        drop(members);
+        for (receiver, worker, requests) in receivers {
+            worker.join().unwrap();
+            assert_eq!(receiver.recv(&mut [0; 2048]).is_ok(), expect_fade);
+            assert_eq!(requests.lock().unwrap().iter().filter(|method| *method == "TEARDOWN").count(), usize::from(expect_teardown));
+        }
+    }
+
     #[test]
     fn feedback_eof_without_teardown_keeps_the_group_playing() {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
