@@ -2987,7 +2987,6 @@ fn send_packets(
     );
     let path = (!options.report_session_id.is_empty()).then(crate::telemetry::summary_path);
     emit_session_summary(&summary, path.as_deref(), emit);
-    drop(metadata_worker);
     drop(glow_worker);
     drop(volume_workers);
     for m in members.iter_mut() {
