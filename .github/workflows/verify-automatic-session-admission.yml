@@ -1,0 +1,57 @@
+name: Verify automatic admission on Windows
+on:
+  push:
+    branches: [codex/verify-automatic-session-admission]
+permissions:
+  contents: read
+jobs:
+  admission:
+    if: github.repository == 'ThatMarko/AirFlash'
+    runs-on: windows-2025
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [original, candidate]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 9d6132307390f1103834ee22c7dc87589b31ca5c
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
+        with:
+          dotnet-version: 10.0.402
+      - name: Check gated save followed by Pair, Stop, discovery, settings or another request
+        shell: pwsh
+        env:
+          SOURCE: ${{ matrix.source }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ((git rev-parse HEAD) -cne '9d6132307390f1103834ee22c7dc87589b31ca5c') { throw 'Unexpected candidate' }
+          if ($env:SOURCE -eq 'original') {
+            git restore --source=b2eb2a0b618126f7ccea05278ab0a2bb8260cb1f -- desktop/AirFlash.App/ViewModels/AppViewModel.cs desktop/AirFlash.Core/SessionController.cs
+            if ($LASTEXITCODE) { throw 'Unable to select upstream runtime' }
+          }
+          New-Item -Force -ItemType Directory artifacts/admission | Out-Null
+          $out = Join-Path $PWD 'artifacts/admission/result.json'
+          Set-Location desktop
+          dotnet build AirFlash.App/AirFlash.App.csproj -c Release -p:RestoreLockedMode=true
+          if ($LASTEXITCODE) { throw 'Desktop build failed' }
+          $app = Get-ChildItem AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe | Select-Object -First 1
+          $p = Start-Process -FilePath $app.FullName -ArgumentList @('--ui-smoke','--ui-automatic-admission-smoke','--output',$out) -WindowStyle Hidden -PassThru
+          if (!$p.WaitForExit(120000)) { $p.Kill(); throw 'Synthetic admission test timed out' }
+          $result = Get-Content -LiteralPath $out -Raw | ConvertFrom-Json
+          if ($env:SOURCE -eq 'original') {
+            if ($p.ExitCode -eq 0 -or $result.ok -or $result.error -notmatch 'Automatic admission after pair: (Connecting|Streaming), saved receiver candidate') { throw "Missing expected upstream regression: $($result.error)" }
+          } else {
+            if ($p.ExitCode -ne 0 -or !$result.ok) { throw "Candidate failed: $($result.error)" }
+            foreach ($change in @('pair','stop','absent','disabled','duplicate')) {
+              if ($result.checks -cnotcontains "Delayed automatic admission after $change preserves the requested session and saved settings") { throw "Missing assertion for $change" }
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: admission-${{ matrix.source }}
+          path: artifacts/admission/result.json
