@@ -1,6 +1,23 @@
 # Focused fork branches
 
-## Independent upstream pull requests
+## Upstream submissions · December 3, 2026
+
+Fork main includes upstream `b2eb2a0` and the 0.7.1 artwork and native stereo changes. The integrated source at `b30f5a3` passed the Windows build, Core tests, mock desktop checks and package validation. [Fork CI](https://github.com/ThatMarko/AirFlash/actions/runs/46825883303) · [Integration validation](https://github.com/ThatMarko/AirFlash/actions/runs/46825883318)
+
+| Area | Submitted changes |
+| --- | --- |
+| Settings, password storage and build prerequisites | Merged [#61](https://github.com/Ding-Kyoma/AirFlash/pull/61), [#62](https://github.com/Ding-Kyoma/AirFlash/pull/62) and [#63](https://github.com/Ding-Kyoma/AirFlash/pull/63). |
+| CI and release tooling | Merged [discovery failure reports #70](https://github.com/Ding-Kyoma/AirFlash/pull/70). Submitted [session timing fixtures #71](https://github.com/Ding-Kyoma/AirFlash/pull/71), [cleanup validation #75](https://github.com/Ding-Kyoma/AirFlash/pull/75), [release versions and artifact names #79](https://github.com/Ding-Kyoma/AirFlash/pull/79) and [verifier timeouts #85](https://github.com/Ding-Kyoma/AirFlash/pull/85). |
+| Capture and clocks | [One capture sample per report #72](https://github.com/Ding-Kyoma/AirFlash/pull/72), [explicit PTP selection #73](https://github.com/Ding-Kyoma/AirFlash/pull/73), [same-rate capture format changes #80](https://github.com/Ding-Kyoma/AirFlash/pull/80) and [sender-mode Announce data #83](https://github.com/Ding-Kyoma/AirFlash/pull/83). |
+| Receiver selection | [Manual endpoint routing #74](https://github.com/Ding-Kyoma/AirFlash/pull/74), [distinct hosts for native stereo #84](https://github.com/Ding-Kyoma/AirFlash/pull/84) and [automatic candidate fallback #86](https://github.com/Ding-Kyoma/AirFlash/pull/86). |
+| Process protocol and reporting | [Dropped receiver commands #76](https://github.com/Ding-Kyoma/AirFlash/pull/76), [IPC rejections during hello and catalog queries #78](https://github.com/Ding-Kyoma/AirFlash/pull/78) and [pairing prompt lifetime #81](https://github.com/Ding-Kyoma/AirFlash/pull/81). |
+| Desktop controls | [Settings list scrollbars #77](https://github.com/Ding-Kyoma/AirFlash/pull/77), [receiver card scrollbar #82](https://github.com/Ding-Kyoma/AirFlash/pull/82) and [interrupted local endpoint mute #87](https://github.com/Ding-Kyoma/AirFlash/pull/87). |
+
+All 105 pairwise merges of #71 through #85 were clean against upstream `b2eb2a0`. Forward, reverse and interleaved merge orders produced the same Git tree, `586a33c2`. Rust tests, Clippy, the native build, the managed build and Core tests passed on that combined tree. [Combined Windows run](https://github.com/ThatMarko/AirFlash/actions/runs/47056100832)
+
+The historical comparisons below include work that crosses several current PRs. #80 addresses same-rate endpoint rebinds within capture continuity. #83 addresses sender-mode diagnostics within clock negotiation. #84 addresses host distinctness within topology validation. #86 addresses candidate ranking within session admission. Remaining review areas include DNS operation lifetime and notice attribution, delayed session ownership and automatic admission, media controls and metadata, PTP subscription handling and receiver teardown, capture continuity, diagnostic history and Monitor, and localization after the final UI changes. Verify each residual against the current series before submission.
+
+## November qualification of the first three submissions
 
 As of November 25, 2026, all three PRs are ready for review against upstream `7b4d4ee`. Each PR's GitHub test merge has the same tree as its branch head. The changes touch five distinct paths in total. All six merge orders produced the same Git tree.
 
