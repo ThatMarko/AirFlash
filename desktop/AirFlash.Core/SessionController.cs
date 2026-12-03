@@ -114,12 +114,12 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private readonly SemaphoreSlim _audioWriter = new(1, 1);
     private readonly SemaphoreSlim _diagnosticWriter = new(1, 1);
     private sealed record DiagnosticRequest(string Id, ICorrelatedEngineConnection Connection, string Session, long Owner,
-        TaskCompletionSource<JsonElement?> Reply);
+        DiagnosticCapture Fallback, TaskCompletionSource<DiagnosticCapture> Reply);
     private DiagnosticRequest? _diagnosticReply;
     private long? _diagnosticEpoch;
     private bool _diagnosticsSupported;
     private bool _diagnosticStreaming;
-    private JsonElement? _lastDiagnostic;
+    private DiagnosticCapture? _lastDiagnostic;
     private NowPlaying? _nowPlaying;
     private readonly object _sync = new();
     private readonly SessionTiming _timing = timing ?? SessionTiming.Default;
@@ -685,35 +685,40 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         catch (OperationCanceledException) { log?.Invoke("Player artwork update deferred."); }
     }
     public async Task<JsonElement?> DiagnosticSnapshotAsync(CancellationToken cancellation = default)
+        => (await CaptureDiagnosticsAsync(cancellation).ConfigureAwait(false)).Summary;
+
+    public async Task<DiagnosticCapture> CaptureDiagnosticsAsync(CancellationToken cancellation = default)
     {
         await _diagnosticWriter.WaitAsync(cancellation).ConfigureAwait(false);
         DiagnosticRequest? request = null;
+        DiagnosticCapture fallback = new(null, null);
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             timeout.CancelAfter(TimeSpan.FromSeconds(5));
             lock (_sync)
             {
-                if (!_snapshot.IsActive) return _lastDiagnostic;
+                if (!_snapshot.IsActive && _lastDiagnostic is { } cached) return cached;
+                fallback = new(null, FreezeCounterHistoryLocked());
                 if (!_diagnosticStreaming || !_diagnosticsSupported || _connection is not ICorrelatedEngineConnection connection
                     || _sessionId is not { } session || !_transportStreaming || _snapshot.State != PlaybackState.Streaming)
-                    return null;
-                request = _diagnosticReply = new(Guid.NewGuid().ToString("N"), connection, session, _generation,
+                    return fallback;
+                request = _diagnosticReply = new(Guid.NewGuid().ToString("N"), connection, session, _generation, fallback,
                     new(TaskCreationOptions.RunContinuationsAsynchronously));
             }
             await request.Connection.SendCorrelatedAsync(request.Id, request.Session, "diag_summary", null, timeout.Token).ConfigureAwait(false);
             var reply = await request.Reply.Task.WaitAsync(timeout.Token).ConfigureAwait(false);
             lock (_sync)
             {
-                if (reply is not { } item || timeout.IsCancellationRequested || !DiagnosticRequestCurrentLocked(request)
-                    || !DiagnosticEpochMatchesLocked(item)) return null;
-                _lastDiagnostic = item;
-                return item;
+                if (reply.Summary is not { } item || timeout.IsCancellationRequested || !DiagnosticRequestCurrentLocked(request)
+                    || !DiagnosticEpochMatchesLocked(item)) return fallback;
+                _lastDiagnostic = reply;
+                return reply;
             }
         }
         catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException or InvalidOperationException)
         {
-            return null;
+            return fallback;
         }
         finally
         {
@@ -721,6 +726,18 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             _diagnosticWriter.Release();
         }
     }
+
+    private IReadOnlyList<PlaybackCounterDelta>? FreezeCounterHistoryLocked() =>
+        _diagnostics.CounterDeltaHistory is not { } history ? null : Array.AsReadOnly(history.Select(report => report with
+        {
+            Counters = report.Counters is null ? null : new System.Collections.ObjectModel.ReadOnlyDictionary<string, ulong>(
+                new Dictionary<string, ulong>(report.Counters)),
+            Members = report.Members is null ? null : Array.AsReadOnly(report.Members.Select(member => member with
+            {
+                Counters = new System.Collections.ObjectModel.ReadOnlyDictionary<string, ulong>(
+                    new Dictionary<string, ulong>(member.Counters))
+            }).ToArray())
+        }).ToArray());
 
     private bool DiagnosticRequestCurrentLocked(DiagnosticRequest request) =>
         ReferenceEquals(_diagnosticReply, request) && _generation == request.Owner
@@ -737,7 +754,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
 
     private void EndDiagnosticRequestLocked()
     {
-        _diagnosticReply?.Reply.TrySetResult(null);
+        if (_diagnosticReply is { } request) request.Reply.TrySetResult(request.Fallback);
         _diagnosticReply = null;
         _diagnosticEpoch = null;
     }
@@ -958,7 +975,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             {
                                 if (_diagnosticReply is { } pending && DiagnosticRequestCurrentLocked(pending)
                                     && item.Text("id") == pending.Id)
-                                    pending.Reply.TrySetResult(DiagnosticEpochMatchesLocked(item) ? item.Clone() : null);
+                                    pending.Reply.TrySetResult(DiagnosticEpochMatchesLocked(item)
+                                        ? new(item.Clone(), FreezeCounterHistoryLocked()) : pending.Fallback);
                             }
                         }
                         if (kind == "streaming" || kind == "transport_metrics" && startedAt != 0)

@@ -326,6 +326,52 @@ public sealed class SessionTests
         Assert.Equal(result.Value.GetRawText(), (await controller.DiagnosticSnapshotAsync())!.Value.GetRawText());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExportFreezesCounterHistoryAtReceiptOrAtRequestIfTheWriteFails(bool failSend)
+    {
+        var process = new FakeConnection();
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.BeforeSend = async (command, cancellation) =>
+        {
+            if (command.Command != "diag_summary") return;
+            sent.TrySetResult();
+            await release.Task.WaitAsync(cancellation);
+            if (failSend) throw new IOException("Synthetic export failure");
+        };
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(),
+            timing: Fast with { Read = TimeSpan.FromSeconds(10) }, sessionRecords: _ => { });
+        try
+        {
+            await controller.StartAsync(Pod(), Settings());
+            await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            void Emit(ulong value) => process.Emit("capture_metrics", metrics: new { padded_frames = value });
+            Emit(0); Emit(1);
+            await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 1);
+
+            var request = DiagnosticExport.CaptureAsync(controller);
+            await sent.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Emit(3);
+            process.EmitData(new { @event = "diag_summary", id = process.DiagnosticIds.Single(), session = new { session_epoch = 1, marker = 1 } });
+            Emit(7);
+            await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 3);
+            release.TrySetResult();
+            var captured = await request.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.Equal(!failSend, captured.Summary is not null);
+            Assert.Equal(failSend ? new ulong[] { 1 } : [1, 2],
+                captured.CounterHistory!.Select(item => item.Counters!["padded_frames"]));
+            var bundle = DiagnosticExport.Compose("synthetic", "synthetic", captured.Summary, captured.CounterHistory);
+            Assert.DoesNotContain("127.0.0.1", bundle);
+            await controller.StopAsync();
+            var cached = await DiagnosticExport.CaptureAsync(controller);
+            if (failSend) Assert.Null(cached.Summary);
+            else Assert.Same(captured, cached);
+        }
+        finally { release.TrySetResult(); }
+    }
+
     [Fact]
     public async Task ReconnectingToAnEngineWithTheSameEpochCannotReuseTheOldSummary()
     {
