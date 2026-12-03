@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ matrix.source == 'combined' && '05c8806bd6db84259c1889b0774ec3ac970202f2' || 'c9dc6c04254f37cb6a9da46ff893568ee992138d' }}
+          ref: ${{ matrix.source == 'combined' && '5e06e90b0f538e96a5ed3870216e9327c693c57a' || '863bba79a9f0ab9536698107f0573be66c8a50b1' }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
@@ -26,8 +26,8 @@ jobs:
         shell: pwsh
         run: |
           if ('${{ matrix.source }}' -eq 'combined') {
-            if ((git rev-parse HEAD) -cne '05c8806bd6db84259c1889b0774ec3ac970202f2' -or (git write-tree) -cne '787e0ae4bf4d4a6fd66ca3a10378fa3ea7b22eec') { throw 'Unexpected combined source' }
-          } elseif ((git rev-parse HEAD) -cne 'c9dc6c04254f37cb6a9da46ff893568ee992138d') { throw 'Unexpected Monitor source' }
+            if ((git rev-parse HEAD) -cne '5e06e90b0f538e96a5ed3870216e9327c693c57a' -or (git write-tree) -cne 'ce905cef298433628fbb39dac213f77f0f64effd') { throw 'Unexpected combined source' }
+          } elseif ((git rev-parse HEAD) -cne '863bba79a9f0ab9536698107f0573be66c8a50b1') { throw 'Unexpected Monitor source' }
       - name: Build desktop and run the complete Core suite
         working-directory: desktop
         shell: pwsh
