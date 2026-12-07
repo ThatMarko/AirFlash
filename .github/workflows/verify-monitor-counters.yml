@@ -1,5 +1,6 @@
 name: Verify the 0.7.2 desktop corrections
 on:
+  workflow_dispatch:
   push:
     branches: [codex/verify-monitor-counters-v071]
 permissions:
