@@ -1,4 +1,4 @@
-name: Verify open PRs on a disposable Windows desktop
+name: Verify the 0.7.2 desktop corrections
 on:
   push:
     branches: [codex/verify-monitor-counters-v071]
@@ -11,65 +11,63 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        source: [standalone, combined]
+        include:
+          - source: mute
+            commit: 3b0ddbc5b8cee0c8a3ceb847de3faf2c92431e21
+          - source: combined
+            commit: 15e579fae7a0496b364483b4dbd072d6d9a407a0
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ matrix.source == 'combined' && '4df907915e068fd2e3c100f03bcb1c07324e97d3' || '2a47268d01a0a21d9dc5eb86b5c23087e9b4b932' }}
-          fetch-depth: 0
+          ref: ${{ matrix.commit }}
           persist-credentials: false
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
           dotnet-version: 10.0.402
-      - name: Check the precise source
-        shell: pwsh
-        run: |
-          if ('${{ matrix.source }}' -eq 'combined') {
-            if ((git rev-parse HEAD) -cne '4df907915e068fd2e3c100f03bcb1c07324e97d3' -or (git write-tree) -cne 'dcb05a952e5ce85f800983cf1c1e50c95e02726d') { throw 'Unexpected combined source' }
-          } elseif ((git rev-parse HEAD) -cne '2a47268d01a0a21d9dc5eb86b5c23087e9b4b932') { throw 'Unexpected Monitor source' }
-      - name: Build desktop and run the complete Core suite
+      - name: Build exact source and run the complete Core suite
         working-directory: desktop
         shell: pwsh
+        env:
+          EXPECTED_COMMIT: ${{ matrix.commit }}
         run: |
+          if ((git rev-parse HEAD) -cne $env:EXPECTED_COMMIT) { throw 'Unexpected source' }
           dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet test AirFlash.Tests/AirFlash.Tests.csproj --no-build -c Release
           exit $LASTEXITCODE
-      - name: Exercise the localized Monitor, copy failures and JSONL sample refresh
+      - name: Exercise recovery choices and session ordering with synthetic services
         shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Path artifacts/monitor-proof -Force | Out-Null
-          $app = @(Get-ChildItem desktop/AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe)
-          if ($app.Count -ne 1) { throw 'Expected one apphost' }
-          foreach ($culture in @('en-US', 'zh-CN')) {
-            $report = Join-Path $PWD "artifacts/monitor-proof/$culture.json"
-            $p = Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke','--ui-monitor-counters-smoke','--ui-language',$culture,'--output',$report) -WindowStyle Hidden -PassThru
-            if (!$p.WaitForExit(120000)) { $p.Kill(); throw "Monitor smoke timed out for $culture" }
-            $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-            if ($p.ExitCode -ne 0 -or !$result.ok) { throw "Monitor smoke failed for $culture. $($result.error)" }
-            if ($result.checks -cnotcontains 'Live Monitor bindings and copied diagnostics contain the received counter change') { throw 'Missing serialized UI assertion' }
-            Write-Host "$culture completed $($result.checks.Count) checks"
-          }
-      - name: Exercise playback admission, mute recovery, pairing and scrolling together
-        if: matrix.source == 'combined'
-        shell: pwsh
+        env:
+          SOURCE: ${{ matrix.source }}
         run: |
           $app = @(Get-ChildItem desktop/AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe)
-          if ($app.Count -ne 1) { throw 'Expected one apphost' }
-          foreach ($mode in @('automatic-admission','mute-recovery','pairing','scroll')) {
-            $dir = Join-Path $PWD "artifacts/monitor-proof/$mode"
+          if ($app.Count -ne 1) { throw 'Expected one source-built apphost' }
+          function Test-Smoke($mode, $language, $expected) {
+            $dir = Join-Path $PWD "artifacts/desktop/$mode-$language"
             $null = New-Item -ItemType Directory -Force -Path $dir
             $report = Join-Path $dir 'result.json'
-            $p = Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke',"--ui-$mode-smoke",'--ui-language','en-US','--output',$report) -WindowStyle Hidden -PassThru
-            if (!$p.WaitForExit(220000)) { $p.Kill(); throw "$mode smoke timed out" }
-            $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-            if ($p.ExitCode -ne 0 -or !$result.ok -or $result.checks.Count -lt 5) { throw "$mode smoke failed: $($result.error)" }
-            Write-Host "$mode completed $($result.checks.Count) checks"
+            $p = Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke',"--ui-$mode-smoke",'--ui-language',$language,'--output',$report) -WindowStyle Hidden -PassThru
+            try {
+              if (!$p.WaitForExit(180000)) { $p.Kill(); throw "$mode timed out" }
+              $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+              if ($p.ExitCode -ne 0 -or $result.ok -ne $true -or $result.checks.Count -lt 5) { throw "$mode $language failed: $($result.error)" }
+              foreach ($check in $expected) {
+                if ($result.checks -cnotcontains $check) { throw "Missing assertion: $check" }
+              }
+              Write-Host "$mode $language passed $($result.checks.Count) checks"
+            } finally { $p.Dispose() }
           }
-      - uses: actions/upload-artifact@v4
+          foreach ($language in @('en-US','zh-CN')) {
+            Test-Smoke 'mute-recovery' $language @('the explicit RestoreSavedMuteButton choice settles the record and reopens admission','the explicit KeepCurrentMuteButton choice settles the record and reopens admission')
+          }
+          if ($env:SOURCE -eq 'combined') {
+            Test-Smoke 'automatic-admission' 'en-US' @('Stop before-apply preserved the newer intent; engine starts=2.','Stop during-save preserved the newer intent; engine starts=1.')
+            Test-Smoke 'pairing' 'en-US' @()
+            Test-Smoke 'scroll' 'en-US' @()
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: monitor-proof-${{ matrix.source }}
-          path: artifacts/monitor-proof/
+          name: desktop-corrections-${{ matrix.source }}
+          path: artifacts/desktop/
