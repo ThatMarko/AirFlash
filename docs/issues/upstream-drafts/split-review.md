@@ -1,5 +1,21 @@
 # Focused fork branches
 
+## Follow-up fixes on upstream 0.7.2 · December 7, 2026
+
+Upstream merged all 25 focused submissions (#71–#95) on December 4. Three regressions from the December 3 audit were still reproducible on upstream main at `891cc207`. The fixes below are on the fork and can be submitted independently. [Upstream base](https://github.com/Ding-Kyoma/AirFlash/commit/891cc2074f68ca3488302044ef3ea91d76f2b515)
+
+| Follow-up | What changed | Verification on the standalone branch |
+| --- | --- | --- |
+| [Mute recovery · 3b0ddbc](https://github.com/ThatMarko/AirFlash/commit/3b0ddbc5b8cee0c8a3ceb847de3faf2c92431e21) | Choosing **Restore saved** after a failed **Keep current** writes the saved mute bit. If the endpoint disappears, recovery remains pending across a restart. | Seven new cases failed on unchanged upstream. All 112 mute recovery tests and all 1,019 Core tests passed on the branch. |
+| [Automatic playback · c03e785](https://github.com/ThatMarko/AirFlash/tree/c03e78522e99a9ab6e5204ea1181b2916f4a4085) | Stop during an Apply save keeps playback stopped. Enabling auto-connect after Stop still permits playback. The pairing fixture now waits for the separate playback engine that opens after a successful PIN. | Hosted Windows reproduced the extra start on upstream and passed both orders with the fix. The four Core admission cases passed five consecutive runs. All 1,012 Core tests passed on the final head. [Hosted comparison](https://github.com/ThatMarko/AirFlash/actions/runs/47570340992) |
+| [DNS discovery · c03bc1e](https://github.com/ThatMarko/AirFlash/tree/c03bc1e5a99dd18d9a3d13dc979253b4550aabea) | Overdue first lookups, retries and refreshes share helper slots in due order. A restart or a replacement browse prevents later subscribers from seeing the old error. | Seven new cases failed on upstream and two current-attempt controls passed. All 1,021 Core tests passed on the branch. A long queue can still produce a prolonged-wait notice. |
+
+Each branch starts from the same upstream base. All six merge orders produced tree `7e46a1b6`. The three branches together change eight runtime and test files. Fork main retains its earlier integration history. [Combined source](https://github.com/ThatMarko/AirFlash/tree/15e579fae7a0496b364483b4dbd072d6d9a407a0)
+
+On hosted Windows, the combined source passed all 1,028 Core tests, 47 mute recovery checks in each of English and Simplified Chinese, 12 automatic admission checks, 144 pairing checks and 271 scrolling checks. The native tests, Clippy and Release build passed. All six synthetic DNS helpers exited and the parent reported zero native owners. These fixtures used simulated services. [Desktop reports](https://github.com/ThatMarko/AirFlash/actions/runs/47901640499) · [Native and DNS reports](https://github.com/ThatMarko/AirFlash/actions/runs/47901151768)
+
+The unofficial Windows preview, `0.7.3-rc.1`, packages combined commit `15e579f`. The portable executable passed its embedded-engine check and the installer passed its lifecycle checks on a disposable Windows runner. The hosted desktop checks above used a separate build of the same source. [Package and manifest](https://github.com/ThatMarko/AirFlash/actions/runs/47901682488)
+
 ## Upstream submissions · December 3, 2026
 
 Fork main includes upstream `b2eb2a0` and the 0.7.1 artwork and native stereo changes. The integrated source at `b30f5a3` passed the Windows build, Core tests, mock desktop checks and package validation. [Fork CI](https://github.com/ThatMarko/AirFlash/actions/runs/46825883303) · [Integration validation](https://github.com/ThatMarko/AirFlash/actions/runs/46825883318)
@@ -17,7 +33,7 @@ Fork main includes upstream `b2eb2a0` and the 0.7.1 artwork and native stereo ch
 | Receiver timing and teardown | [Stop final traffic when a receiver ends the session #91](https://github.com/Ding-Kyoma/AirFlash/pull/91) and [Match PTP grants to current subscriptions #92](https://github.com/Ding-Kyoma/AirFlash/pull/92). |
 | Metadata | [Finish pending metadata before teardown #93](https://github.com/Ding-Kyoma/AirFlash/pull/93) and [Forget closed media sources #94](https://github.com/Ding-Kyoma/AirFlash/pull/94). |
 
-Further upstream submissions are paused. The 25 open PRs (#71–#95) target the original repository’s `main`. Each stands on its own. Nineteen branches start at `b2eb2a0`. The other six start one upstream commit earlier, before a CI workflow change. Each GitHub test merge was compared with the corresponding local merge. Fork planning files were checked in both the final diffs and the outgoing commits.
+On December 3, the 25 PRs (#71–#95) were open against upstream main. Each was submitted independently. Nineteen branches start at `b2eb2a0`. The other six start one upstream commit earlier, before a CI workflow change. Each GitHub test merge was compared with the corresponding local merge. Fork planning files were checked in both the final diffs and the outgoing commits.
 
 All 300 possible pairs merged cleanly in both orders. Combining all 25 in forward, reverse and even-odd order produced the same tree, `dcb05a95`. On hosted Windows, that combined tree passed 1,012 Core tests and mock desktop checks for Monitor in English and Chinese, automatic admission, mute recovery, pairing and scrolling. Rust tests, Clippy, the native build and discovery validation passed on the same native code. The final desktop revision added a Monitor copy assertion and clarified a source comment. [Combined desktop validation](https://github.com/ThatMarko/AirFlash/actions/runs/47067275289) · [Native and discovery validation](https://github.com/ThatMarko/AirFlash/actions/runs/47066585678)
 
@@ -25,9 +41,9 @@ Three existing PRs received corrections during the audit. [Receiver scrolling #8
 
 The timing-fixture change (#71) and the one-file capture-format fix (#80) are small entry points for review. The mute recovery (#87) and DNS ownership (#89) changes have the largest test and implementation diffs, and warrant separate review time. Panel notice changes and disk diagnostic export are still fork work. The disk export draws on both counter history (#90) and request correlation (#95).
 
-## Reproduced failures on three open PRs
+## Failures reproduced before the December 4 merges
 
-On December 3, 2026, all 25 submitted heads passed upstream CI and the combined tree still matched `dcb05a95`. The following additional cases failed on the individual PR heads. Hold these three for correction. The other 22 had no new blocker identified in this audit.
+On December 3, 2026, all 25 submitted heads passed upstream CI and the combined tree still matched `dcb05a95`. The following additional cases failed on the individual PR heads. The audit identified these three for correction. It found no further blocker in the other 22.
 
 | PR and audited head | Reproduction and result | Acceptance for the correction |
 | --- | --- | --- |
