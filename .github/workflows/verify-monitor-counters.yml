@@ -1,60 +1,74 @@
-name: Verify saved playback counter history
+name: Verify combined 0.7.2 desktop fixes
 on:
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  monitor:
+  desktop:
     if: github.repository == 'ThatMarko/AirFlash'
     runs-on: windows-2025
-    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {source: original, language: en-US}
-          - {source: corrected, language: en-US}
-          - {source: corrected, language: zh-CN}
+          - source: combined
+            commit: d80a889fed9c7b5b83865942eba047d38724cd03
+    timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: 1eff0d6a2dfcaed33456e272eba1b710c207ae46
-          fetch-depth: 0
+          ref: ${{ matrix.commit }}
           persist-credentials: false
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
           dotnet-version: 10.0.402
-      - name: Save the Monitor report and verify counter attribution
+      - name: Build exact source and run the complete Core suite
+        working-directory: desktop
+        shell: pwsh
+        env:
+          EXPECTED_COMMIT: ${{ matrix.commit }}
+        run: |
+          if ((git rev-parse HEAD) -cne $env:EXPECTED_COMMIT) { throw 'Unexpected source' }
+          dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet test AirFlash.Tests/AirFlash.Tests.csproj --no-build -c Release
+          exit $LASTEXITCODE
+      - name: Exercise recovery choices and session ordering with synthetic services
         shell: pwsh
         env:
           SOURCE: ${{ matrix.source }}
-          LANGUAGE: ${{ matrix.language }}
         run: |
-          if ((git rev-parse HEAD) -cne '1eff0d6a2dfcaed33456e272eba1b710c207ae46') { throw 'Unexpected head' }
-          if ($env:SOURCE -eq 'original') {
-            git restore --source=891cc2074f68ca3488302044ef3ea91d76f2b515 -- desktop/AirFlash.App/ViewModels/AppViewModel.cs desktop/AirFlash.Core desktop/AirFlash.Tests
-            if ($LASTEXITCODE) { throw 'Unable to restore original runtime' }
-          }
-          $null=New-Item -ItemType Directory -Path artifacts/export -Force
-          $report=Join-Path $PWD 'artifacts/export/result.json'
-          Set-Location desktop
-          dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $app=@(Get-ChildItem AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe)
+          $app = @(Get-ChildItem desktop/AirFlash.App/bin/Release -Recurse -Filter AirFlash.exe)
           if ($app.Count -ne 1) { throw 'Expected one source-built apphost' }
-          $p=Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke','--ui-monitor-counters-smoke','--ui-language',$env:LANGUAGE,'--output',$report) -WindowStyle Hidden -PassThru
-          try {
-            if (!$p.WaitForExit(120000)) { $p.Kill(); throw 'Monitor test timed out' }
-            $result=Get-Content -Raw -LiteralPath $report | ConvertFrom-Json
-            if ($env:SOURCE -eq 'original') {
-              if ($p.ExitCode -eq 0 -or $result.ok -or $result.error -notmatch 'Saved diagnostics are missing playback counter history') { throw "Unexpected control result: $($result.error)" }
-            } else {
-              if ($p.ExitCode -ne 0 -or !$result.ok) { throw "Monitor failure: $($result.error)" }
-              if ($result.checks -cnotcontains "Export preserves the anonymous member's counter change without either receiver host") { throw 'Missing saved-file assertion' }
-            }
-          } finally { $p.Dispose() }
+          function Test-Smoke($mode, $language, $expected) {
+            $dir = Join-Path $PWD "artifacts/desktop/$mode-$language"
+            $null = New-Item -ItemType Directory -Force -Path $dir
+            $report = Join-Path $dir 'result.json'
+            $p = Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke',"--ui-$mode-smoke",'--ui-language',$language,'--output',$report) -WindowStyle Hidden -PassThru
+            try {
+              if (!$p.WaitForExit(180000)) { $p.Kill(); throw "$mode timed out" }
+              $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+              if ($p.ExitCode -ne 0 -or $result.ok -ne $true -or $result.checks.Count -lt 5) { throw "$mode $language failed: $($result.error)" }
+              foreach ($check in $expected) {
+                if ($result.checks -cnotcontains $check) { throw "Missing assertion: $check" }
+              }
+              Write-Host "$mode $language passed $($result.checks.Count) checks"
+            } finally { $p.Dispose() }
+          }
+          foreach ($language in @('en-US','zh-CN')) {
+            Test-Smoke 'mute-recovery' $language @('the explicit RestoreSavedMuteButton choice settles the record and reopens admission','the explicit KeepCurrentMuteButton choice settles the record and reopens admission')
+          }
+          foreach ($language in @('en-US','zh-CN')) {
+            Test-Smoke 'notice' $language @('dismissed notification remains readable in error details','a different notice reopens the banner without disturbing playback')
+            Test-Smoke 'monitor-counters' $language @("Export preserves the anonymous member's counter change without either receiver host")
+          }
+          if ($env:SOURCE -eq 'combined') {
+            Test-Smoke 'automatic-admission' 'en-US' @('Stop before-apply preserved the newer intent; engine starts=2.','Stop during-save preserved the newer intent; engine starts=1.')
+            Test-Smoke 'pairing' 'en-US' @()
+            Test-Smoke 'scroll' 'en-US' @()
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: export-${{ matrix.source }}-${{ matrix.language }}
-          path: artifacts/export/
+          name: desktop-corrections-${{ matrix.source }}
+          path: artifacts/desktop/
