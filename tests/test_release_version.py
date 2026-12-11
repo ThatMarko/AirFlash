@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -247,3 +248,38 @@ def test_exhausted_application_range_never_pushes(tmp_path, previous):
     result = reserve(tmp_path, refs=[f"{HEAD}\trefs/tags/reserved/{previous}"])
     assert "range exhausted" in result["error"]
     assert result["pushes"] == []
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Requires a Windows version resource")
+@pytest.mark.parametrize("channel,suffix", [("stable", ""), ("preview", "-rc.1")])
+def test_verifier_opens_the_channel_specific_installer(tmp_path, channel, suffix):
+    shutil.copyfile(sys.executable, tmp_path / "AirFlash.exe")
+    # Exercise the real verifier up to OpenDatabase, without installing anything.
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $env:PACKAGE 'AirFlash.exe'))
+$version = '{0}.{1}.{2}' -f $info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart
+$expected = Join-Path $env:PACKAGE ("AirFlash-$version" + $env:SUFFIX + '.msi')
+Set-Content -LiteralPath $expected 'synthetic MSI'
+function New-Object([string]$ComObject) {
+    if ($ComObject -ne 'WindowsInstaller.Installer') { throw 'Unexpected COM request.' }
+    $installer = [pscustomobject]@{}
+    $installer | Add-Member ScriptMethod OpenDatabase {
+        param($Path, $Mode)
+        if ($Path -ne $expected -or $Mode -ne 0) { throw 'Unexpected installer or access mode.' }
+        throw 'Observed expected installer.'
+    }
+    return $installer
+}
+try { & $env:VERIFIER -Version $version -ReleaseChannel $env:CHANNEL -Directory $env:PACKAGE }
+catch { if ($_.Exception.Message -like '*Observed expected installer.*') { exit 0 }; throw }
+exit 1
+"""
+    subprocess.run(
+        [PWSH, "-NoProfile", "-NonInteractive", "-Command", script],
+        env={
+            **os.environ, "PACKAGE": str(tmp_path), "CHANNEL": channel, "SUFFIX": suffix,
+            "VERIFIER": str(SCRIPT.with_name("verify-release.ps1")),
+        },
+        check=True, timeout=15, capture_output=True,
+    )

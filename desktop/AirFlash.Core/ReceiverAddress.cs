@@ -12,14 +12,17 @@ internal sealed class NetworkFailure(string message) : IOException(message);
 internal static class ReceiverAddress
 {
     /// <summary>The first IPv4 address for <paramref name="host"/>. IPv4 literals are
-    /// returned as given; a failed lookup or a host without an IPv4 address throws
+    /// normalized before IPC. A failed lookup or a host without a usable IPv4 address throws
     /// <see cref="NetworkFailure"/>.</summary>
     public static async Task<string> ResolveIPv4Async(string host, CancellationToken cancellation)
     {
-        if (IPAddress.TryParse(host, out var literal) && literal.AddressFamily == AddressFamily.InterNetwork) return host;
+        cancellation.ThrowIfCancellationRequested();
+        if (IPAddress.TryParse(host, out var literal))
+            return literal.AddressFamily == AddressFamily.InterNetwork && !literal.Equals(IPAddress.Any) ? literal.ToString()
+                : throw new NetworkFailure(L.Format("Cannot resolve IPv4 address: {0}", host));
         IPAddress[] addresses;
         try { addresses = await Dns.GetHostAddressesAsync(host, cancellation).ConfigureAwait(false); }
         catch (SocketException error) { throw new NetworkFailure(L.Format("Cannot resolve IPv4 address: {0} ({1})", host, error.Message)); }
-        return addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork)?.ToString() ?? throw new NetworkFailure(L.Format("Cannot resolve IPv4 address: {0}", host));
+        return addresses.FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !a.Equals(IPAddress.Any))?.ToString() ?? throw new NetworkFailure(L.Format("Cannot resolve IPv4 address: {0}", host));
     }
 }

@@ -58,17 +58,24 @@ public static class DiagnosticExport
                     var counters = SelectCounters(report.Counters, report.Source == "capture_metrics"
                         ? ["underrun_packets", "padded_frames", "fully_padded_packets", "dropped_frames"]
                         : ["sender_late_recoveries", "skipped_packets"]);
-                    // Keep evidence bounded independently from group admission.
-                    // Only ordinal numbers and known counters enter the saved history.
+                    // IDs can increase as members leave and rejoin. Bound the number in each report.
                     var members = report.Source == "transport_metrics" ? report.Members?
-                        .Where(member => member.Member is >= 1 and <= PlaybackCounterHistory.MemberCapacity)
-                        .DistinctBy(member => member.Member).Take(PlaybackCounterHistory.MemberCapacity)
-                        .Select(member => new MemberCounterDelta(member.Member, SelectCounters(member.Counters,
+                        .Where(member => member.Member > 0)
+                        .Select(member => new { member = member.Member, counters = SelectCounters(member.Counters,
                             ["retransmit_requests", "retransmits_sent", "retransmit_expired", "retransmit_missing",
-                                "retransmit_queue_drops", "media_send_errors", "sync_send_errors"])))
-                        .Where(member => member.Counters.Count > 0).ToArray() : null;
+                                "retransmit_queue_drops", "media_send_errors", "sync_send_errors"]) })
+                        .Where(entry => entry.counters.Count > 0)
+                        .DistinctBy(entry => entry.member).Take(PlaybackCounterHistory.MemberCapacity).ToArray() : null;
                     if (counters.Count == 0 && (members is null || members.Length == 0)) continue;
-                    JsonSerializer.Serialize(writer, report with { Counters = counters, Members = members }, AppSettings.JsonOptions);
+                    JsonSerializer.Serialize(writer, new
+                    {
+                        received_at = report.ReceivedAt,
+                        attempt = report.Attempt,
+                        session_epoch = report.SessionEpoch,
+                        source = report.Source,
+                        counters,
+                        members
+                    });
                 }
                 writer.WriteEndArray();
             }

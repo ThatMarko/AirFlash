@@ -27,7 +27,7 @@ public sealed record Receiver(string Id, string Name, string Address, int Port =
     public string[] Aliases { get; init; } = [];
     public bool IsGroup => IsSoftwareGroup || Members.Length > 0 || Id.StartsWith("stereo:", StringComparison.Ordinal);
     // The engine requires distinct peer hosts even when two services advertise different ports.
-    private int NativeMemberEndpointCount => Members.Where(m => m.Online && !m.IsGroup && m.Address.Length > 0)
+    private int NativeMemberEndpointCount => Members.Where(m => m.Online && !m.IsGroup && !string.IsNullOrWhiteSpace(m.Address))
         .Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count();
     // Keep excess announcements visible even when they share an address.
     [JsonIgnore] public int GroupDisplayMemberCount => IsSoftwareGroup || Members.Length > 2 ? Members.Length : NativeMemberEndpointCount;

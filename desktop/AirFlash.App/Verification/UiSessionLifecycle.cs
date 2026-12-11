@@ -34,6 +34,7 @@ internal static class UiSessionLifecycle
         await IdentitySettingsContinuationAsync(checks, true);
         await LatencyHintUsesPanelDraftAsync(checks);
         await AutomaticOwnershipAsync(checks);
+        await StopAcrossAutomaticApplyAsync(checks);
         await AutomaticEligibilityAsync(checks);
         await AutomaticSaveFailureAsync(checks);
         await RejectedPlayRetainsPendingGainAsync(checks);
@@ -486,6 +487,47 @@ internal static class UiSessionLifecycle
         Check(!fixture.App.CanEditGlobalLatency && fixture.App.GlobalLatencyHint.Length > 0 && fixture.App.Settings.LatencyMode == "custom",
             "the effective receiver latency hint uses the current panel global mode before its pending flush", checks);
     }
+    private static async Task StopAcrossAutomaticApplyAsync(List<string> checks)
+    {
+        foreach (var order in new[] { "before Apply", "while queued", "during save" })
+        {
+            var receiver = Pod("stop-apply");
+            var settings = Settings(); SeedAliases(settings, receiver);
+            await using var fixture = await Fixture.CreateAsync(settings, [receiver]);
+            var app = fixture.App;
+            await app.ToggleAsync(receiver);
+            await StateAsync(fixture, PlaybackState.Streaming);
+            if (order == "before Apply") await app.StopAsync().WaitAsync(Limit);
+            var baseline = app.Settings.Clone();
+            var draft = baseline.Clone(); draft.AutoConnectOnDiscover = true;
+            var gate = fixture.Store.Hold();
+            Task flush = Task.CompletedTask;
+            Task<SettingsApplyResult> apply;
+            try
+            {
+                if (order == "while queued")
+                {
+                    app.MasterVolume = 37;
+                    flush = app.FlushVolumeAsync();
+                    await gate.Entered.Task.WaitAsync(Limit);
+                }
+                apply = app.ApplyAsync(baseline, draft);
+                await gate.Entered.Task.WaitAsync(Limit);
+                Check(!apply.IsCompleted, "Apply is pending at the selected save gate: " + order, checks);
+                if (order != "before Apply") await app.StopAsync().WaitAsync(Limit);
+            }
+            finally { gate.Release.TrySetResult(); }
+            await flush.WaitAsync(Limit);
+            var saved = await apply.WaitAsync(Limit);
+            Check(saved.AudioError is null && fixture.Store.Saved.AutoConnectOnDiscover,
+                "The auto-connect preference is saved: " + order, checks);
+            await app.TryAutoConnectAsync().WaitAsync(Limit);
+            var restart = order == "before Apply";
+            await StateAsync(fixture, restart ? PlaybackState.Streaming : PlaybackState.Idle);
+            Check(fixture.Engine.OpenCount == (restart ? 2 : 1), "Stop retains its ordering against Apply: " + order, checks);
+        }
+    }
+
     private static async Task AutomaticOwnershipAsync(List<string> checks)
     {
         foreach (var scenario in new[] { "pairing", "streaming", "user stop", "same id" })

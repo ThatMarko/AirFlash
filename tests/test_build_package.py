@@ -183,7 +183,7 @@ class Fixture:
             self.root.mkdir()
         self.scripts = tmp_path / "copied scripts"
         self.scripts.mkdir()
-        for name in ("build-package.ps1", "verify-release.ps1"):
+        for name in ("build-package.ps1", "package-version.ps1", "verify-release.ps1"):
             shutil.copyfile(SOURCE / "scripts" / name, self.scripts / name)
         (self.scripts / "build-native.ps1").write_text(NATIVE, encoding="utf-8")
         (self.scripts / "build-installer.ps1").write_text(INSTALLER, encoding="utf-8")

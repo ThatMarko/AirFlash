@@ -37,15 +37,15 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
     private TimeSpan _nextAdapterCheck;
     private long _epoch;
     private long _resolveSequence;
-    private long _restartSequence;
-    private long _appliedRestartSequence;
+    private bool _checkingAdapter;
+    private long _publicationSequence;
     private readonly DiscoveryHistory _history = new();
     private DiscoveryDemand _demand;
     private bool _started;
     private bool _disposed;
     private bool _capacityReported;
     private bool _concurrencyReported;
-    private bool _running;
+    private bool? _running;
     private Work? _deferredNativeWork;
     public event Action<IReadOnlyList<Receiver>>? Changed;
     public event Action<string>? Failed;
@@ -86,7 +86,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
 
     public DiscoveryDiagnosticsSnapshot SnapshotDiagnostics()
     {
-        lock (_sync) return new(_epoch, _demand, _started && !_disposed, _running && !_disposed,
+        lock (_sync) return new(_epoch, _demand, _started && !_disposed, _running is true && !_disposed,
             _started && !_disposed ? _observedInterfaceAvailability : null,
             _advertised.Count, _records.Count, _pending.Values.Count(owner => !owner.HasResult), _owners.Count,
             _history.Recorded, _history.Overwritten, _history.Snapshot()) { Disposed = _disposed };
@@ -100,16 +100,19 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
     public void SetInterface(string id)
     {
         ArgumentNullException.ThrowIfNull(id);
+        long epoch;
         lock (_sync)
         {
             if (_disposed || _interfaceId == id) return;
             _interfaceId = id;
             _observedInterfaceAvailability = null;
-            ++_epoch; ++_restartSequence;
+            epoch = ++_epoch;
+            _interfaceIndex = null;
+            _checkingAdapter = _started;
             foreach (var name in _records.Keys.ToArray()) RemoveRecordLocked(name, DiscoveryTraceReason.InterfaceChanged);
         }
         Publish();
-        Restart(DiscoveryTraceReason.InterfaceChanged);
+        Restart(DiscoveryTraceReason.InterfaceChanged, epoch);
     }
 
     public void Start()
@@ -120,6 +123,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         {
             lock (_sync) { if (!_disposed) TraceLocked(DiscoveryTraceEvent.Unavailable, DiscoveryTraceReason.DnsUnavailable); }
             Report(L.Get("Windows DNS-SD is unavailable. You can add a receiver manually and collect startup diagnostics."));
+            PublishRunning();
             return;
         }
         lock (_sync)
@@ -147,7 +151,9 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         lock (_sync)
         {
             if (_disposed || !_started) return;
-            _started = false; ++_epoch; ++_restartSequence; timer = _timer; _timer = null;
+            _started = false; ++_epoch;
+            _interfaceIndex = null; _checkingAdapter = false;
+            timer = _timer; _timer = null;
             foreach (var owner in _owners.Values) RetireLocked(owner, work);
             _pending.Clear(); _advertised.Clear(); _concurrencyReported = false;
             foreach (var browser in _browsers.Values) browser.Owner = null;
@@ -165,24 +171,35 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
     private void NetworkChanged(object? sender, EventArgs args) => Restart(DiscoveryTraceReason.NetworkAddressChanged);
     private void NetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs args) => Restart(DiscoveryTraceReason.NetworkAvailabilityChanged);
 
-    private void Restart(DiscoveryTraceReason reason)
+    private void Restart(DiscoveryTraceReason reason, long? expectedEpoch = null)
     {
-        string selected; long sequence;
+        string selected; long epoch;
         lock (_sync)
         {
-            if (_disposed || !_started) return;
-            selected = _interfaceId; sequence = ++_restartSequence;
+            if (_disposed || !_started || expectedEpoch is { } expected && expected != _epoch) return;
+            selected = _interfaceId;
+            epoch = ++_epoch;
+            _interfaceIndex = null;
+            _checkingAdapter = true;
             _observedInterfaceAvailability = null;
         }
-        uint? index; string? error = null;
-        try { index = DiscoveryInterface.ResolveIndex(selected, _adapters()); }
-        catch (NetworkInformationException exception) { error = exception.Message; index = null; }
+        var (index, error) = ReadInterface(selected);
+        CompleteRestart(epoch, index, error, reason);
+    }
+
+    private (uint? Index, string? Error) ReadInterface(string selected)
+    {
+        try { return (DiscoveryInterface.ResolveIndex(selected, _adapters()), null); }
+        catch (NetworkInformationException exception) { return (null, exception.Message); }
+    }
+
+    private void CompleteRestart(long epoch, uint? index, string? error, DiscoveryTraceReason reason)
+    {
         var work = new Work();
         lock (_sync)
         {
-            if (_disposed || !_started || sequence != _restartSequence || selected != _interfaceId) return;
-            ++_epoch; _interfaceIndex = index; _nextAdapterCheck = Now + _policy.RefreshInterval;
-            _appliedRestartSequence = sequence;
+            if (_disposed || !_started || epoch != _epoch) return;
+            _checkingAdapter = false; _interfaceIndex = index; _nextAdapterCheck = Now + _policy.RefreshInterval;
             _observedInterfaceAvailability = error is null ? index.HasValue : null;
             foreach (var owner in _owners.Values) RetireLocked(owner, work);
             _pending.Clear(); _advertised.Clear(); _concurrencyReported = false;
@@ -194,8 +211,8 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             {
                 browser.Owner = null; browser.Failures = 0; browser.NextAttempt = Now;
             }
-            if (error is not null) work.Errors.Add(new(error));
-            if (index is null) work.Errors.Add(new(L.Get("The selected network interface is unavailable. Discovery is paused.")));
+            if (error is not null) work.AddError(new(error));
+            if (index is null) work.AddError(new(L.Get("The selected network interface is unavailable. Discovery is paused.")));
             else ScheduleLocked(Now, work);
         }
         Run(work);
@@ -203,38 +220,42 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
 
     internal void Tick()
     {
-        string selected; uint? previous; long epoch; long restartSequence; TimeSpan nextAdapterCheck; bool checkAdapter;
+        string selected; uint? previous; long epoch; bool checkAdapter;
         lock (_sync)
         {
-            if (_disposed || !_started) return;
+            if (_disposed || !_started || _checkingAdapter) return;
             selected = _interfaceId; previous = _interfaceIndex; epoch = _epoch;
             checkAdapter = Now >= _nextAdapterCheck;
             if (checkAdapter)
             {
-                _nextAdapterCheck = Now + _policy.RefreshInterval;
+                _checkingAdapter = true;
                 _observedInterfaceAvailability = null;
             }
-            restartSequence = _restartSequence;
-            nextAdapterCheck = _nextAdapterCheck;
         }
         if (checkAdapter)
         {
-            try
+            var (current, error) = ReadInterface(selected);
+            var changed = current != previous || error is not null;
+            lock (_sync)
             {
-                var current = DiscoveryInterface.ResolveIndex(selected, _adapters());
-                lock (_sync)
+                if (_disposed || !_started || epoch != _epoch) return;
+                if (changed)
                 {
-                    if (_disposed || epoch != _epoch || selected != _interfaceId) return;
-                    // Restart advances the epoch only after its lookup finishes.
-                    if (current == previous && restartSequence == _restartSequence
-                        && restartSequence == _appliedRestartSequence && nextAdapterCheck == _nextAdapterCheck)
-                        _observedInterfaceAvailability = current.HasValue;
+                    epoch = ++_epoch;
+                    _interfaceIndex = null;
                 }
-                if (current != previous) { Restart(DiscoveryTraceReason.AdapterChanged); return; }
+                else
+                {
+                    _checkingAdapter = false;
+                    _observedInterfaceAvailability = current.HasValue;
+                    _nextAdapterCheck = Now + _policy.RefreshInterval;
+                }
             }
-            catch (NetworkInformationException exception)
+            if (changed)
             {
-                Report(exception.Message); Restart(DiscoveryTraceReason.AdapterLookupFailed); return;
+                CompleteRestart(epoch, current, error,
+                    error is null ? DiscoveryTraceReason.AdapterChanged : DiscoveryTraceReason.AdapterLookupFailed);
+                return;
             }
         }
         var work = new Work();
@@ -252,7 +273,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             foreach (var owner in _pending.Values.Where(owner => !owner.HasResult && owner.Deadline <= now).ToArray())
             {
                 FailResolveLocked(owner, now, work, DiscoveryTraceReason.ResolveTimeout);
-                work.Errors.Add(ResolveFailureLocked(owner, now, DiscoveryFailureReason.ResolveTimeout));
+                work.AddError(ResolveFailureLocked(owner, now, DiscoveryFailureReason.ResolveTimeout), owner);
             }
             ScheduleLocked(now, work);
         }
@@ -261,7 +282,9 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
 
     private void ScheduleLocked(TimeSpan now, Work work)
     {
-        if (_disposed || !_started || _interfaceIndex is not uint index) return;
+        // A callback or maintenance tick may reenter while adapter enumeration or
+        // the selection's empty-catalog notification is still in progress.
+        if (_disposed || !_started || _checkingAdapter || _interfaceIndex is not uint index) return;
         foreach (var browser in _browsers.Values)
         {
             if (browser.Owner is not null || browser.NextAttempt > now) continue;
@@ -274,13 +297,15 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                     if (owner is not null && weak.TryGetTarget(out var target)) target.Browse(owner, status, announcements);
                 });
                 owner = new(operation, browser.Type, browser.Type, _epoch, false);
-                RegisterLocked(owner); browser.Owner = owner; work.Starts.Add(owner); _capacityReported = false;
+                RegisterLocked(owner); browser.LastToken = operation.Token; browser.Owner = owner; work.Starts.Add(owner); _capacityReported = false;
             }
             catch (DnsServiceCapacityException) { CapacityLocked(work); }
         }
-        foreach (var advertisement in _advertised.Values)
+        // Keep the original due time while a name waits for a helper slot.
+        // First lookups, retries and refreshes then take turns in deadline order.
+        var due = _advertised.Values.Where(ad => ad.NextAttempt <= now && ad.Expires > now && !_pending.ContainsKey(ad.Name));
+        foreach (var advertisement in due.OrderBy(ad => ad.NextAttempt))
         {
-            if (_pending.ContainsKey(advertisement.Name) || advertisement.NextAttempt > now || advertisement.Expires <= now) continue;
             if (!HasCapacityLocked(advertisement.Name, work)) continue;
             var weak = new WeakReference<WindowsDiscovery>(this); Owner? owner = null;
             try
@@ -294,6 +319,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                     Deadline = now + _policy.ResolveTimeout,
                     ResolveSequence = ++_resolveSequence
                 };
+                advertisement.LastToken = operation.Token;
                 RegisterLocked(owner); _pending[advertisement.Name] = owner; work.Starts.Add(owner); _capacityReported = false;
                 advertisement.ConcurrencyDeferredSince = null; _concurrencyReported = false;
             }
@@ -305,7 +331,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                 if (!_concurrencyReported && now - advertisement.ConcurrencyDeferredSince.Value >= _policy.ResolveTimeout)
                 {
                     _concurrencyReported = true;
-                    work.Errors.Add(new(L.Get("Receiver discovery is waiting for earlier DNS queries to finish. It will retry automatically; restart AirFlash if it remains paused.")));
+                    work.AddError(new(L.Get("Receiver discovery is waiting for earlier DNS queries to finish. It will retry automatically; restart AirFlash if it remains paused.")));
                 }
             }
             catch (DnsServiceCapacityException) { CapacityLocked(work); }
@@ -323,7 +349,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
     {
         if (_capacityReported) return;
         _capacityReported = true;
-        work.Errors.Add(new(L.Get("Some discovery requests are paused because native DNS ownership cannot be safely released. Discovery resumes if ownership settles; restarting the app is the final recovery.")));
+        work.AddError(new(L.Get("Some discovery requests are paused because native DNS ownership cannot be safely released. Discovery resumes if ownership settles; restarting the app is the final recovery.")));
     }
 
     private void RegisterLocked(Owner owner)
@@ -355,7 +381,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             if (status != 0)
             {
                 FailBrowseLocked(owner, now, work);
-                work.Errors.Add(new(L.Format("Receiver discovery failed: {0}. You can add a receiver manually.", new Win32Exception((int)status).Message)));
+                work.AddError(new(L.Format("Receiver discovery failed: {0}. You can add a receiver manually.", new Win32Exception((int)status).Message)), owner);
             }
             else
             {
@@ -398,14 +424,14 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             else if (!owner.HasResult && owner.Deadline <= now)
             {
                 FailResolveLocked(owner, now, work, DiscoveryTraceReason.ResolveTimeout);
-                work.Errors.Add(ResolveFailureLocked(owner, now, DiscoveryFailureReason.ResolveTimeout));
+                work.AddError(ResolveFailureLocked(owner, now, DiscoveryFailureReason.ResolveTimeout), owner);
             }
             else if (status != 0 || record is null || record.Port is <= 0 or > 65535
                 || string.IsNullOrWhiteSpace(record.Address) || !record.Instance.Equals(owner.Name, StringComparison.OrdinalIgnoreCase)
                 || !record.ServiceType.Equals(owner.Type, StringComparison.OrdinalIgnoreCase))
             {
                 FailResolveLocked(owner, now, work);
-                work.Errors.Add(ResolveFailureLocked(owner, now, DiscoveryFailureReason.ResolveFailed));
+                work.AddError(ResolveFailureLocked(owner, now, DiscoveryFailureReason.ResolveFailed), owner);
             }
             else
             {
@@ -530,8 +556,9 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
 
     private void CallbackFailed(long token, string message)
     {
-        lock (_sync) { if (_disposed || !_owners.ContainsKey(token)) return; }
-        Report(L.Format("Receiver discovery: {0}", message));
+        Owner? owner;
+        lock (_sync) { if (_disposed || !_owners.TryGetValue(token, out owner)) return; }
+        Report(L.Format("Receiver discovery: {0}", message), owner);
     }
 
     private void Run(Work work)
@@ -557,7 +584,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         }
         else DispatchNative(work);
         foreach (var message in work.Logs) Log(message);
-        foreach (var error in work.Errors) Report(error);
+        foreach (var error in work.Errors) Report(error.Failure, error.Owner);
         foreach (var resolution in work.Resolutions) PublishResolution(resolution);
         if (work.Publish) Publish();
         PublishRunning();
@@ -593,12 +620,14 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                 bool running;
                 lock (_sync)
                 {
+                    if (_disposed && _running is not true) return;
                     running = !_disposed && _started && _interfaceIndex is not null
-                        && _browsers.Values.Any(browser => browser.Owner is { Retired: false });
+                        && _browsers.Values.Any(browser => browser.Owner is { Retired: false, StartAccepted: true });
                     if (running == _running) return;
                     _running = running;
                 }
-                InvokeObservers(RunningChanged, running, "running");
+                bool Current() { lock (_sync) return _running == running; }
+                InvokeObservers(RunningChanged, running, "running", Current);
             }
         }
         finally { DrainDeferredNative(); }
@@ -633,7 +662,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             try { status = owner.Operation.Start(); }
             catch (Exception error) when (IsOperationFailure(error))
             {
-                StartFailed(owner); Report(L.Format("Receiver discovery failed: {0}. You can add a receiver manually.", error.Message)); continue;
+                StartFailed(owner); Report(L.Format("Receiver discovery failed: {0}. You can add a receiver manually.", error.Message), owner); continue;
             }
             var followup = new Work();
             lock (_sync)
@@ -645,13 +674,14 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                 {
                     RetireLocked(owner, followup);
                     if (status != PendingStatus && owner.UnexpectedSettlement && !_disposed && owner.Epoch == _epoch)
-                        followup.Errors.Add(new(L.Format("DNS request did not remain pending: {0}. Discovery will retry with backoff.", status)));
+                        followup.AddError(new(L.Format("DNS request did not remain pending: {0}. Discovery will retry with backoff.", status)), owner);
                 }
-                else if (status != PendingStatus)
+                else if (status == PendingStatus) owner.StartAccepted = true;
+                else
                 {
                     if (owner.Resolve) FailResolveLocked(owner, Now, followup, DiscoveryTraceReason.QueryStartFailed);
                     else FailBrowseLocked(owner, Now, followup, DiscoveryTraceReason.QueryStartFailed);
-                    followup.Errors.Add(new(L.Format("DNS request did not remain pending: {0}. Discovery will retry with backoff.", status)));
+                    followup.AddError(new(L.Format("DNS request did not remain pending: {0}. Discovery will retry with backoff.", status)), owner);
                 }
             }
             Run(followup);
@@ -673,9 +703,9 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
     private static bool IsOperationFailure(Exception error) => error is Win32Exception or InvalidOperationException
         or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException;
 
-    private void Report(string message) => Report(new DiscoveryFailure(message));
+    private void Report(string message, Owner? owner = null) => Report(new DiscoveryFailure(message), owner);
 
-    private void Report(DiscoveryFailure failure)
+    private void Report(DiscoveryFailure failure, Owner? owner)
     {
         try
         {
@@ -683,16 +713,17 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             {
                 lock (_sync) { if (_disposed) return; }
                 Log(failure.Message);
-                // Either event can reenter discovery and invalidate this attempt.
+                // A logger or earlier subscriber can restart discovery or admit another
+                // request for this service before the remaining observers run.
                 bool Current()
                 {
                     lock (_sync)
                     {
-                        if (_disposed) return false;
-                        if (failure.Attempt is not { } attempt) return true;
-                        return attempt.Epoch == _epoch && (!_records.TryGetValue(attempt.Instance, out var cached)
-                            || cached.ResolveSequence <= attempt.Sequence
-                            || !cached.Record.ServiceType.Equals(attempt.ServiceType, StringComparison.OrdinalIgnoreCase));
+                        if (_disposed || owner is not null && owner.Epoch != _epoch) return false;
+                        if (owner is null) return true;
+                        return owner.Resolve
+                            ? _advertised.TryGetValue(owner.Name, out var ad) && ad.LastToken == owner.Operation.Token
+                            : _browsers[owner.Type].LastToken == owner.Operation.Token;
                     }
                 }
                 InvokeObservers(Failed, failure.Message, "failure", Current);
@@ -708,13 +739,13 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         {
             lock (_publication)
             {
-                lock (_sync)
+                bool Current()
                 {
-                    if (_disposed || resolution.Epoch != _epoch || !_records.TryGetValue(resolution.Instance, out var cached)
-                        || cached.ResolveSequence != resolution.Sequence || cached.Expires <= Now
-                        || !cached.Record.ServiceType.Equals(resolution.ServiceType, StringComparison.OrdinalIgnoreCase)) return;
+                    lock (_sync) return !_disposed && resolution.Epoch == _epoch && _records.TryGetValue(resolution.Instance, out var cached)
+                        && cached.ResolveSequence == resolution.Sequence && cached.Expires > Now
+                        && cached.Record.ServiceType.Equals(resolution.ServiceType, StringComparison.OrdinalIgnoreCase);
                 }
-                InvokeObservers(ResolveSucceeded, resolution, "resolve success");
+                InvokeObservers(ResolveSucceeded, resolution, "resolve success", Current);
             }
         }
         finally { DrainDeferredNative(); }
@@ -726,16 +757,20 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         {
             lock (_publication)
             {
-                IReadOnlyList<Receiver> receivers; string[] messages;
+                IReadOnlyList<Receiver> receivers; string[] messages; long epoch, sequence;
                 lock (_sync)
                 {
                     if (_disposed) return;
+                    epoch = _epoch; sequence = ++_publicationSequence;
                     var diagnostics = new HashSet<string>(StringComparer.Ordinal);
                     receivers = ReceiverAggregator.Build(_records.Values.Select(record => record.Record), message => diagnostics.Add(message));
                     messages = diagnostics.Except(_diagnostics).ToArray(); _diagnostics = diagnostics;
                 }
                 foreach (var message in messages) Log(message);
-                InvokeObservers(Changed, receivers, "catalog");
+                // A subscriber can synchronously publish a newer catalog or retire
+                // this epoch. Never deliver the outer snapshot after that publication.
+                bool Current() { lock (_sync) return !_disposed && epoch == _epoch && sequence == _publicationSequence; }
+                InvokeObservers(Changed, receivers, "catalog", Current);
             }
         }
         finally { DrainDeferredNative(); }
@@ -784,7 +819,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             lock (_sync)
             {
                 if (_disposed) return;
-                _disposed = true; ++_epoch; ++_restartSequence; timer = _timer; _timer = null;
+                _disposed = true; ++_epoch; timer = _timer; _timer = null;
                 foreach (var owner in _owners.Values) RetireLocked(owner, work);
                 _pending.Clear(); _advertised.Clear(); _records.Clear();
                 TraceLocked(DiscoveryTraceEvent.Disposed);
@@ -805,12 +840,14 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         public string Type { get; } = type;
         public TimeSpan Expires { get; set; } = expires;
         public TimeSpan NextAttempt { get; set; } = nextAttempt;
+        public long LastToken { get; set; }
         public TimeSpan? ConcurrencyDeferredSince { get; set; }
         public int Failures { get; set; }
     }
     private sealed record CachedRecord(ServiceRecord Record, TimeSpan Expires, long ResolveSequence, bool ResumeGrace = false);
     private sealed class Browser(string type)
     {
+        public long LastToken { get; set; }
         public string Type { get; } = type;
         public Owner? Owner { get; set; }
         public TimeSpan NextAttempt { get; set; }
@@ -827,6 +864,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         public long ResolveSequence { get; init; }
         public bool Retired { get; set; }
         public bool HasResult { get; set; }
+        public bool StartAccepted { get; set; }
         public bool UnexpectedSettlement { get; set; }
         public bool CancelRequested { get; set; }
         public Action? SettledHandler { get; set; }
@@ -838,7 +876,8 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         public List<Owner> Starts { get; } = [];
         public List<IDnsServiceOperation> Cancels { get; } = [];
         public List<string> Logs { get; } = [];
-        public List<DiscoveryFailure> Errors { get; } = [];
+        public List<(DiscoveryFailure Failure, Owner? Owner)> Errors { get; } = [];
+        public void AddError(DiscoveryFailure failure, Owner? owner = null) => Errors.Add((failure, owner));
         public List<DiscoveryResolveAttempt> Resolutions { get; } = [];
         public bool Publish { get; set; }
     }

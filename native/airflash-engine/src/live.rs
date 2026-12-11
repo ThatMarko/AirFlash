@@ -974,6 +974,7 @@ impl RebindBudget {
 /// What the capture loop saw since the previous iteration. `Idle` means the
 /// endpoint simply had nothing ready yet and must not move any timer: the loop
 /// polls far faster than a renderer produces packets.
+#[derive(Clone, Copy)]
 enum ProbeInput {
     Idle,
     Audible,
@@ -1902,26 +1903,24 @@ pub(crate) mod tests {
     use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 
     #[test]
-    fn capture_wait_drains_queued_audio_after_a_signal_or_timeout() {
+    fn capture_wait_drains_readable_frames_after_a_signal_or_timeout() {
         for (waited, frames, amplitude) in [
             (WAIT_OBJECT_0, FRAMES, 0.01),
             (WAIT_TIMEOUT, FRAMES, 0.01),
+            (WAIT_TIMEOUT, FRAMES / 2, 0.01),
             (WAIT_TIMEOUT, FRAMES, 0.0),
             (WAIT_TIMEOUT, 0, 0.0),
         ] {
             let source = source();
             let stop = AtomicBool::new(false);
-            let mut pending_frames = frames;
-            let mut drains = 0;
+            let mut pending = Some(frames);
             let failure = drain_after_capture_wait(waited, &stop, false, || {
-                drains += 1;
-                enqueue(&source, std::mem::take(&mut pending_frames), amplitude);
+                enqueue(&source, pending.take().unwrap(), amplitude);
                 Ok(())
             })
             .unwrap();
             assert!(failure.is_none());
-            assert_eq!(drains, 1);
-            assert_eq!(pending_frames, 0);
+            assert!(pending.is_none());
             let (_, marker) = source.packet(1.0).unwrap();
             assert_eq!(marker.is_some(), amplitude > 0.0);
             assert_eq!(
@@ -1932,32 +1931,37 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn capture_wait_skips_drain_for_stop_or_an_exited_process_on_timeout() {
-        let stop = AtomicBool::new(false);
-        assert!(
-            drain_after_capture_wait(WAIT_TIMEOUT, &stop, true, || panic!("process exited"))
-                .unwrap()
-                .is_none()
-        );
-        stop.store(true, Ordering::Release);
-        assert!(
-            drain_after_capture_wait(WAIT_OBJECT_0, &stop, false, || panic!("capture stopped"))
-                .unwrap()
-                .is_none()
-        );
+    fn capture_wait_respects_stop_and_pending_process_replacement() {
+        for (waited, stopped, exited, should_drain) in [
+            (WAIT_TIMEOUT, false, true, false),
+            (WAIT_OBJECT_0, true, false, false),
+            (WAIT_TIMEOUT, true, false, false),
+            // A signaled binding can still have final audio when its process exits.
+            (WAIT_OBJECT_0, false, true, true),
+        ] {
+            let stop = AtomicBool::new(stopped);
+            let mut drained = false;
+            let result = drain_after_capture_wait(waited, &stop, exited, || {
+                drained = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(result.is_none());
+            assert_eq!(drained, should_drain);
+        }
     }
 
     #[test]
-    fn capture_wait_distinguishes_wait_failure_from_endpoint_invalidation() {
+    fn capture_wait_distinguishes_failed_waits_from_recoverable_reads() {
         let stop = AtomicBool::new(false);
         let waited = unsafe { WaitForMultipleObjects(&[HANDLE::default()], false, 0) };
-        assert_eq!(waited, WAIT_FAILED);
-        let failure = drain_after_capture_wait(waited, &stop, false, || panic!("wait failed"))
+        let failure = drain_after_capture_wait(waited, &stop, false, || panic!("invalid handle"))
             .err()
             .expect("a failed wait must end capture");
+        assert_eq!(waited, WAIT_FAILED);
         assert_eq!(failure.to_string(), "waiting for capture events");
         let error = failure.downcast_ref::<windows::core::Error>().unwrap();
-        assert_eq!(error.code().0 as u32, 0x8007_0006); // HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE)
+        assert_eq!(error.code().0 as u32, 0x8007_0006); // ERROR_INVALID_HANDLE
 
         let read_failure = drain_after_capture_wait(WAIT_TIMEOUT, &stop, false, || {
             Err(ReadFailure::windows(windows::core::Error::from_hresult(
@@ -2055,14 +2059,17 @@ pub(crate) mod tests {
         let mut probe = probe();
         // A stream that never produced audio is never probed, however long the
         // endpoint sits idle: a fresh loopback has no stale tail to replay.
-        for seconds in [0, 5, 30, 90] {
+        for seconds in [0, 5, 30, 45] {
             assert!(!probe.observe(start + Duration::from_secs(seconds), ProbeInput::Missing));
         }
-        // Idle polls between packets must not move either timer.
-        assert!(!probe.observe(start + Duration::from_secs(91), ProbeInput::Idle));
-        // Thirty seconds of contiguous audio arm the probe; 29 is not enough.
+        // A break after 29 seconds leaves the probe unarmed even after a full missing window.
+        assert!(!probe.observe(start + Duration::from_secs(50), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(79), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(80), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(90), ProbeInput::Missing));
+        // Idle polls between packets must not reset the 30-second arming window.
         assert!(!probe.observe(start + Duration::from_secs(100), ProbeInput::Audible));
-        assert!(!probe.observe(start + Duration::from_secs(129), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(129), ProbeInput::Idle));
         assert!(!probe.observe(start + Duration::from_secs(130), ProbeInput::Audible));
         // Ten seconds of contiguous silence are required, not ten seconds since
         // the last audible packet.
@@ -2072,27 +2079,56 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn captured_digital_silence_does_not_trigger_a_rebind_probe() {
+    fn delivered_silence_keeps_the_binding_until_packets_actually_stop() {
         let start = Instant::now();
         let mut probe = probe();
-        probe.observe(start, ProbeInput::Audible);
-        probe.observe(start + SILENT_PROBE_REARM, ProbeInput::Audible);
-        for seconds in 31..125 {
-            assert!(!probe.observe(
-                start + Duration::from_secs(seconds),
-                ProbeInput::from_capture(true, false, Duration::ZERO)
-            ));
-        }
-
+        let audible = ProbeInput::from_capture(true, true, Duration::ZERO);
+        let silence = ProbeInput::from_capture(true, false, Duration::ZERO);
+        let idle = ProbeInput::from_capture(false, false, NO_PACKET_SILENCE_AFTER);
         let missing = ProbeInput::from_capture(
             false,
             false,
             NO_PACKET_SILENCE_AFTER + Duration::from_millis(1),
         );
-        let missing_since = start + Duration::from_secs(125);
-        assert!(!probe.observe(missing_since, missing));
-        let missing = ProbeInput::from_capture(false, false, SILENT_PROBE_WINDOW);
-        assert!(probe.observe(missing_since + SILENT_PROBE_WINDOW, missing));
+
+        assert!(!probe.observe(start, audible));
+        assert!(!probe.observe(start + SILENT_PROBE_REARM, audible));
+        assert!(!probe.observe(start + Duration::from_secs(31), missing));
+        for seconds in 32..=80 {
+            assert!(!probe.observe(start + Duration::from_secs(seconds), silence));
+        }
+        let last_packet = start + Duration::from_secs(80);
+        assert!(!probe.observe(last_packet + NO_PACKET_SILENCE_AFTER, idle));
+        let first_missing = last_packet + NO_PACKET_SILENCE_AFTER + Duration::from_millis(1);
+        assert!(!probe.observe(first_missing, missing));
+        assert!(!probe.observe(
+            last_packet + NO_PACKET_SILENCE_AFTER + SILENT_PROBE_WINDOW,
+            missing
+        ));
+        assert!(probe.observe(first_missing + SILENT_PROBE_WINDOW, missing));
+    }
+
+    #[test]
+    fn a_rebind_during_a_short_audible_burst_preserves_the_existing_cooldown() {
+        let start = Instant::now();
+        let mut probe = probe();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        probe.observe(at(0), ProbeInput::Audible);
+        probe.observe(at(30), ProbeInput::Audible);
+        assert!(!probe.observe(at(31), ProbeInput::Missing));
+        assert!(probe.observe(at(41), ProbeInput::Missing));
+
+        probe.observe(at(42), ProbeInput::Audible);
+        // The endpoint is invalidated. Reopening takes over 30 seconds, and
+        // the replacement delivers one nonzero packet before falling idle.
+        probe.interrupt();
+        probe.observe(at(73), ProbeInput::Audible);
+        let empty_poll = ProbeInput::from_capture(false, false, Duration::from_millis(50));
+        probe.observe(at(73) + Duration::from_millis(50), empty_poll);
+        assert!(!probe.observe(at(74), ProbeInput::Missing));
+        assert!(!probe.observe(at(84), ProbeInput::Missing));
+        assert!(!probe.observe(at(100), ProbeInput::Missing));
+        assert!(probe.observe(at(101), ProbeInput::Missing));
     }
 
     #[test]
@@ -2141,6 +2177,8 @@ pub(crate) mod tests {
         assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Missing));
         // Audio really returns for half a minute: the ladder restarts at a minute.
         assert!(!probe.observe(start + Duration::from_secs(200), ProbeInput::Audible));
+        let empty_poll = ProbeInput::from_capture(false, false, Duration::from_millis(50));
+        assert!(!probe.observe(start + Duration::from_millis(200_050), empty_poll));
         assert!(!probe.observe(start + Duration::from_secs(230), ProbeInput::Audible));
         assert!(!probe.observe(start + Duration::from_secs(231), ProbeInput::Missing));
         assert!(probe.observe(start + Duration::from_secs(241), ProbeInput::Missing));

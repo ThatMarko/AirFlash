@@ -401,6 +401,95 @@ public sealed class DiscoveryLifecycleTests
     }
 
     [Fact]
+    public void NewRetryInSameEpochSupersedesTheTimeoutBeforeNotification()
+    {
+        Action? retry = null;
+        var timeout = L.Format("Receiver resolution timed out: {0}. Discovery will retry with backoff.", Name);
+        using var fixture = new Fixture(message => { if (message == timeout) retry?.Invoke(); });
+        var notifications = new List<DiscoveryFailure>();
+        fixture.Discovery.FailureReported += notifications.Add;
+        retry = () => fixture.TickAfter(TimeSpan.FromSeconds(1));
+        fixture.StartAndAnnounce();
+        fixture.TickAfter(TimeSpan.FromSeconds(5));
+        Assert.Equal(2, fixture.Dns.Resolves.Count);
+        Assert.Empty(fixture.Failures);
+        Assert.Empty(notifications);
+    }
+
+    [Theory]
+    [InlineData("current", false)]
+    [InlineData("logger-restarts", false)]
+    [InlineData("subscriber-restarts", false)]
+    [InlineData("subscriber-admits-retry", false)]
+    [InlineData("current", true)]
+    [InlineData("logger-restarts", true)]
+    [InlineData("subscriber-restarts", true)]
+    public void BrowseFailureReachesOnlyObserversOfTheCurrentAttempt(string transition, bool callbackException)
+    {
+        Action? restart = null;
+        using var fixture = new Fixture(_ =>
+        {
+            if (transition == "logger-restarts") restart?.Invoke();
+        });
+        fixture.Discovery.Start();
+        var browser = fixture.Dns.Browses.Single(operation => operation.Name == Airplay);
+        restart = () => { fixture.Discovery.Stop(); fixture.Discovery.Start(); };
+        var first = new List<string>();
+        var later = new List<string>();
+        fixture.Discovery.Failed += message =>
+        {
+            first.Add(message);
+            if (transition == "subscriber-restarts") restart();
+            if (transition == "subscriber-admits-retry") fixture.TickAfter(TimeSpan.FromSeconds(1));
+        };
+        fixture.Discovery.Failed += later.Add;
+        var typed = new List<DiscoveryFailure>();
+        fixture.Discovery.FailureReported += typed.Add;
+
+        const string detail = "Synthetic callback exception.";
+        if (callbackException) browser.EmitCallbackFailure(detail);
+        else browser.Announced(5);
+        if (transition == "logger-restarts") Assert.Empty(first);
+        else if (callbackException) Assert.Equal(L.Format("Receiver discovery: {0}", detail), Assert.Single(first));
+        else Assert.Single(first);
+        if (transition == "current") Assert.Equal(first, later);
+        else Assert.Empty(later);
+        Assert.Equal(later, typed.Select(notification => notification.Message));
+        if (transition != "current") Assert.NotSame(browser, fixture.Dns.Browses.Last(operation => operation.Name == Airplay));
+    }
+
+    [Fact]
+    public void RemovedReceiverIsNotRepublishedToLaterSubscribers()
+    {
+        using var fixture = new Fixture();
+        fixture.StartAndAnnounce();
+        var browse = fixture.Dns.Browses[0];
+        var counts = new List<int>();
+        fixture.Discovery.Changed += receivers =>
+        {
+            if (receivers.Count > 0) browse.Announced(0, new DnsAnnouncement(Name, 0));
+        };
+        fixture.Discovery.Changed += receivers => counts.Add(receivers.Count);
+        fixture.Dns.Resolves[0].Resolved(0, Record("192.0.2.1"));
+        Assert.Equal(new[] { 0 }, counts);
+    }
+
+    [Fact]
+    public void RemovedReceiverDoesNotReportSuccessToLaterSubscribers()
+    {
+        using var fixture = new Fixture();
+        fixture.StartAndAnnounce();
+        var observed = new List<DiscoveryResolveAttempt>();
+        fixture.Discovery.ResolveSucceeded += _ => fixture.Announce(0);
+        fixture.Discovery.ResolveSucceeded += observed.Add;
+        fixture.Dns.Resolves[0].Resolved(0, Record("192.0.2.1"));
+
+        Assert.Single(fixture.Traces(DiscoveryTraceEvent.ResolveSucceeded));
+        Assert.Empty(fixture.Catalog);
+        Assert.Empty(observed);
+    }
+
+    [Fact]
     public void PtrExpiryRemovesCatalogAndCancelsPendingRefresh()
     {
         using var fixture = new Fixture();
@@ -1308,7 +1397,8 @@ public sealed class DiscoveryLifecycleTests
         public Task DeferredCancellation { get; private set; } = Task.CompletedTask;
         public event Action? Settled;
         public event Action<string>? CancellationFailed;
-        public event Action<string>? CallbackFailed { add { } remove { } }
+        public event Action<string>? CallbackFailed;
+        public void EmitCallbackFailure(string message) => CallbackFailed?.Invoke(message);
         public int CancellationFailureSubscriberCount => CancellationFailed?.GetInvocationList().Length ?? 0;
         public void EmitCancellationFailure(string message) => CancellationFailed?.Invoke(message);
         public uint Start()

@@ -436,7 +436,7 @@ struct Member {
     compat: crate::profile::CompatProfile,
     peer: Peer,
     conn: std::sync::Arc<std::sync::Mutex<Connection>>,
-    pending_teardown: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    receiver_ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
     events: Option<EventWorker>,
     feedback: Option<FeedbackWorker>,
     health: Health,
@@ -733,7 +733,7 @@ impl Member {
         let mut member = Self {
             compat,
             peer: peer.clone(),
-            pending_teardown: conn.pending_teardown(),
+            receiver_ended: conn.receiver_ended(),
             conn: std::sync::Arc::new(std::sync::Mutex::new(conn)),
             events: None,
             feedback: None,
@@ -1367,9 +1367,8 @@ impl Member {
     }
 
     fn ownership_loss_pending(&self) -> bool {
-        // Read the pending flag first. The feedback worker latches Health
-        // before clearing the flag while holding the connection lock.
-        self.pending_teardown.load(Ordering::Acquire) || self.health.ownership_uncertain()
+        // Avoid the control lock while a worker is waiting for a response.
+        self.receiver_ended.load(Ordering::Acquire) || self.health.ownership_uncertain()
     }
 }
 impl Drop for Member {
@@ -2218,10 +2217,12 @@ fn close_group(members: &mut [Member]) {
             &member.health,
         );
     }
-    let uncertain = group_ownership_uncertain(members);
+    let mut uncertain = group_ownership_uncertain(members);
     for member in members.iter_mut() {
         member.preempted |= uncertain;
         member.close();
+        // Even the reply wait during close can parse a request ending the group.
+        uncertain |= member.receiver_ended.load(Ordering::Acquire);
     }
 }
 
@@ -3007,9 +3008,9 @@ fn send_packets(
     let path = (!options.report_session_id.is_empty()).then(crate::telemetry::summary_path);
     emit_session_summary(&summary, path.as_deref(), emit);
     // Join the workers that share the control connection before TEARDOWN.
+    drop(metadata_worker);
     drop(glow_worker);
     drop(volume_workers);
-    drop(metadata_worker);
     close_group(members);
     drained?;
     outcome
@@ -4169,7 +4170,13 @@ mod tests {
                     Vec::new()
                 };
                 let mut close_header = "";
-                if request.method() == Some("SET_PARAMETER") {
+                if request.first.starts_with("GET /test-peer-end ") {
+                    connection
+                        .write(b"TEARDOWN rtsp://127.0.0.1/test RTSP/1.0\r\nCSeq: 4242\r\n\r\n")
+                        .unwrap();
+                } else if request.first.starts_with("GET /test-advisory-close ") {
+                    close_header = "Connection: close\r\n";
+                } else if request.method() == Some("SET_PARAMETER") {
                     match queued_signal {
                         Some(preemption::Signal::UnexpectedTeardown) => {
                             connection
@@ -4231,7 +4238,7 @@ mod tests {
                 profile: crate::profile::Profile::default(),
                 volume: None,
             },
-            pending_teardown: conn.pending_teardown(),
+            receiver_ended: conn.receiver_ended(),
             conn: std::sync::Arc::new(std::sync::Mutex::new(conn)),
             events: None,
             feedback: None,
@@ -4257,6 +4264,114 @@ mod tests {
         };
         (member, worker, methods)
     }
+    #[test]
+    fn group_stop_preserves_normal_fade_and_teardown() {
+        verify_group_shutdown("/test-ordinary", "streaming", true, true);
+    }
+
+    #[test]
+    fn group_stop_preserves_fade_after_advisory_close() {
+        verify_group_shutdown("/test-advisory-close", "streaming", true, true);
+    }
+
+    #[test]
+    fn group_stop_skips_final_media_and_teardown_after_parsed_peer_end() {
+        verify_group_shutdown("/test-peer-end", "streaming", false, false);
+    }
+
+    #[test]
+    fn group_stop_rechecks_peer_end_after_final_media() {
+        verify_group_shutdown("/test-peer-end", "transport_metrics", true, false);
+    }
+
+    fn verify_group_shutdown(
+        path: &str,
+        inject_at: &str,
+        expect_fade: bool,
+        expect_teardown: bool,
+    ) {
+        let (mut members, receivers): (Vec<_>, Vec<_>) = (0..2)
+            .map(|_| {
+                let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+                receiver.set_nonblocking(true).unwrap();
+                let address = receiver.local_addr().unwrap();
+                let (mut member, worker, requests) = local_member_with(address, None);
+                member.media.connect_audio(address).unwrap();
+                (member, (receiver, worker, requests))
+            })
+            .unzip();
+        // Use the second association. A per-connection shutdown guard alone
+        // would still send the first member a stale TEARDOWN.
+        let control = members[1].conn.clone();
+        let cancel = Cancellation::default();
+        let source = crate::live::tests::source();
+        let events = std::sync::Mutex::new(Vec::new());
+        let result = send_packets(
+            &summary_options("", "native_stereo", 0),
+            &cancel,
+            &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            crate::volume::Control::default(),
+            Some(&source),
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            None,
+            &[],
+            None,
+            &|event| {
+                if event["event"] == inject_at {
+                    let mut connection = control.lock().unwrap();
+                    connection.request("GET", path, &[], &[]).unwrap();
+                    if path == "/test-peer-end" {
+                        // Draining a request must not reset the final-write guard.
+                        let messages = connection.take_unsolicited();
+                        assert_eq!(messages.len(), 1);
+                        assert_eq!(messages[0].method(), Some("TEARDOWN"));
+                    } else if path == "/test-advisory-close" {
+                        // Isolate the advisory header from a separately failed
+                        // feedback worker, which has its own ownership policy.
+                        assert!(connection.take_close_requested());
+                    }
+                }
+                if event["event"] == "streaming" {
+                    cancel.cancel();
+                }
+                events.lock().unwrap().push(event);
+            },
+        );
+        assert!(matches!(result, Ok(StreamEnd::Finished)), "{result:?}");
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| e["event"] == "timeline_drained" && e["faded"] == true),
+            expect_fade
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["event"] == "session_summary")
+                .count(),
+            1
+        );
+        drop(control);
+        drop(members);
+        for (receiver, worker, requests) in receivers {
+            worker.join().unwrap();
+            assert_eq!(receiver.recv(&mut [0; 2048]).is_ok(), expect_fade);
+            assert_eq!(
+                requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|method| *method == "TEARDOWN")
+                    .count(),
+                expect_teardown as usize
+            );
+        }
+    }
+
     #[test]
     fn feedback_eof_without_teardown_keeps_the_group_playing() {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -4478,6 +4593,38 @@ mod tests {
         drop(receiver);
         server.join().unwrap();
     }
+
+    fn observe_group_audio(
+        receivers: &[UdpSocket],
+        cancel: &Cancellation,
+    ) -> std::io::Result<usize> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut heard = 0;
+        let mut packet = [0; 4096];
+        for receiver in receivers {
+            loop {
+                if cancel.is_cancelled() || Instant::now() >= deadline {
+                    return Ok(heard);
+                }
+                match receiver.recv(&mut packet) {
+                    // The fixture sends sync and audio to the same socket.
+                    Ok(n) if n >= 12 && packet[0] >> 6 == 2 && packet[1] & 0x7f == 96 => {
+                        heard += 1;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(heard)
+    }
+
     #[test]
     fn confirmed_ours_resumes_after_clock_recovery_but_a_teardown_still_yields() {
         for signal in [
@@ -4553,9 +4700,24 @@ mod tests {
             let hosts: Vec<_> = members.iter().map(|m| m.peer.host).collect();
             let timer = followed_test_clock(&hosts);
             let events = std::sync::Mutex::new(Vec::new());
+            let receivers: Vec<_> = servers
+                .iter()
+                .map(|(rx, _)| rx.try_clone().unwrap())
+                .collect();
+            let cancel = Cancellation::default();
+            let observer = thread::spawn({
+                let cancel = cancel.clone();
+                move || {
+                    let received = observe_group_audio(&receivers, &cancel);
+                    cancel.cancel();
+                    received
+                }
+            });
+            // Ownership recovery uses the streaming scheduler. End the successful
+            // case once both peers have received audio after the ownership check.
             let result = send_packets(
-                &summary_options("", "native_stereo", 4000),
-                &Cancellation::default(),
+                &summary_options("", "native_stereo", 0),
+                &cancel,
                 &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits())),
                 crate::volume::Control::default(),
                 None,
@@ -4567,7 +4729,7 @@ mod tests {
                 &vec![0; FRAMES * 2],
                 None,
                 &|event| {
-                    if event["code"] == "recovery_original_fault" {
+                    if event["code"] == "recovery_original_fault" && event["recovered"] == false {
                         // Make every required clock ready before the next
                         // media-loop iteration consumes the ClockLost signal.
                         replay_ready_clock(&timer, &hosts, 0, 1_000_000);
@@ -4578,62 +4740,16 @@ mod tests {
                     events.lock().unwrap().push(event);
                 },
             );
-            let teardown = matches!(signal, Some(preemption::Signal::UnexpectedTeardown));
-            if teardown {
-                let fault = result.unwrap_err().downcast::<Fault>().unwrap();
-                assert_eq!(fault.code, "preempted");
-                assert!(!fault.retryable);
-                assert!(members.iter().all(|m| m.media.metrics.packets_sent == 0));
-                assert!(members[0].health.ownership_uncertain());
-            } else {
-                assert!(matches!(&result, Ok(StreamEnd::Finished)), "{result:?}");
-                assert!(members.iter().all(|m| m.media.metrics.packets_sent > 0));
-                assert!(members.iter().all(|m| !m.health.ownership_uncertain()));
-            }
-            let events = events.lock().unwrap();
-            assert!(
-                events
-                    .iter()
-                    .any(|e| e["code"] == "recovery_original_fault")
-            );
-            if teardown {
-                // A receiver TEARDOWN is still a takeover, no matter how fresh
-                // PTP is; the resumed-media path must stay shut.
-                assert!(
-                    !events
-                        .iter()
-                        .any(|e| e["code"] == "recovery_original_fault" && e["recovered"] == true)
-                );
-                assert!(
-                    !events
-                        .iter()
-                        .any(|e| e["event"] == "clock_status" && e["phase"] == "ready")
-                );
-                assert!(
-                    events
-                        .iter()
-                        .any(|e| e["event"] == "warning" && e["code"] == "recovery_decision")
-                );
-            } else {
-                // The ownership probe confirmed ours; only then may fresh PTP
-                // resume media. Fresh PTP alone is not an ownership verdict.
-                assert!(
-                    events
-                        .iter()
-                        .any(|e| e["code"] == "recovery_original_fault" && e["recovered"] == true)
-                );
-                assert!(
-                    events
-                        .iter()
-                        .any(|e| e["event"] == "clock_status" && e["phase"] == "ready")
-                );
-                assert!(
-                    !events
-                        .iter()
-                        .any(|e| e["event"] == "warning" && e["code"] == "recovery_decision")
-                );
-            }
-            drop(events);
+            cancel.cancel();
+            let received = observer.join().unwrap();
+            let media: Vec<_> = members
+                .iter()
+                .map(|m| m.media.metrics.packets_sent)
+                .collect();
+            let uncertain: Vec<_> = members
+                .iter()
+                .map(|m| m.health.ownership_uncertain())
+                .collect();
             drop(members);
             probe_stop.cancel();
             probe_server.join().unwrap();
@@ -4641,8 +4757,51 @@ mod tests {
                 drop(receiver);
                 server.join().unwrap();
             }
+            let received = received.unwrap();
+            let teardown = matches!(signal, Some(preemption::Signal::UnexpectedTeardown));
+            if teardown {
+                let fault = result.unwrap_err().downcast::<Fault>().unwrap();
+                assert_eq!(fault.code, "preempted");
+                assert!(!fault.retryable);
+                assert_eq!(received, 0);
+                assert!(media.iter().all(|&sent| sent == 0));
+                assert!(uncertain[0]);
+            } else {
+                assert!(matches!(&result, Ok(StreamEnd::Finished)), "{result:?}");
+                assert_eq!(
+                    received,
+                    hosts.len(),
+                    "both receivers must receive RTP audio"
+                );
+                assert!(media.iter().all(|&sent| sent > 0));
+                assert!(uncertain.iter().all(|&flag| !flag));
+            }
+            let events = events.into_inner().unwrap();
+            let loss = events
+                .iter()
+                .position(|e| e["code"] == "recovery_original_fault" && e["recovered"] == false)
+                .expect("clock loss must enter ownership recovery");
+            let ready = events
+                .iter()
+                .position(|e| e["event"] == "clock_status" && e["phase"] == "ready");
+            let recovered = events
+                .iter()
+                .position(|e| e["code"] == "recovery_original_fault" && e["recovered"] == true);
+            let decision = events
+                .iter()
+                .any(|e| e["event"] == "warning" && e["code"] == "recovery_decision");
+            if teardown {
+                assert!(ready.is_none() && recovered.is_none());
+                assert!(decision);
+            } else {
+                let ready = ready.expect("ownership confirmed and clock ready");
+                let recovered = recovered.expect("clock recovery reported");
+                assert!(loss < ready && ready < recovered);
+                assert!(!decision);
+            }
         }
     }
+
     #[test]
     fn fresh_ptp_resumes_only_after_the_ownership_latch_is_cleared() {
         let (mut member, receiver, server) = local_member();
@@ -5235,8 +5394,10 @@ mod tests {
                 }
                 _ => panic!("unexpected signals {observed:?} for {signal:?}, resolved {resolved}"),
             };
-            let explicit_loss = expected_signal == Some(preemption::Signal::UnexpectedTeardown);
-            let uncertain = explicit_loss || feedback_lost;
+            // Clearing the current health signal cannot undo a parsed end
+            // of this association, even after a successful ownership probe.
+            let explicit_loss = signal == Some(preemption::Signal::UnexpectedTeardown);
+            let uncertain = (explicit_loss && !resolved) || feedback_lost;
             assert_eq!(members[1].health.ownership_uncertain(), uncertain);
             assert_eq!(
                 drained.into_inner().unwrap(),
@@ -5265,7 +5426,7 @@ mod tests {
                         .iter()
                         .filter(|m| *m == "TEARDOWN")
                         .count(),
-                    (!uncertain) as usize,
+                    (!explicit_loss && !uncertain) as usize,
                     "TEARDOWN for queued signal {signal:?}, resolved {resolved}"
                 );
             }
@@ -6400,6 +6561,107 @@ mod tests {
         options.group_mode = group_mode.into();
         options.report_session_id = report_id.into();
         options
+    }
+
+    #[test]
+    fn playback_joins_pending_metadata_before_closing_its_receiver() {
+        // IPC metadata is process-wide. Run the actual media loop in its own
+        // test process so its track cannot reach another parallel loopback test.
+        const CHILD: &str = "AIRFLASH_TEST_PENDING_METADATA";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "session::tests::playback_joins_pending_metadata_before_closing_its_receiver",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let (mut member, _media, initial_server) = local_member();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connection =
+            Connection::connect(listener.local_addr().unwrap(), Cancellation::default()).unwrap();
+        member.receiver_ended = connection.receiver_ended();
+        member.conn = std::sync::Arc::new(std::sync::Mutex::new(connection));
+        initial_server.join().unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let cancel = Cancellation::default();
+        let stop = cancel.clone();
+        let server = thread::spawn(move || {
+            let mut receiver = Connection::from_stream(socket, Cancellation::default()).unwrap();
+            let mut progress = None;
+            loop {
+                let request = receiver
+                    .read_for(Duration::from_secs(3), None)
+                    .unwrap()
+                    .expect("next control request");
+                let sequence = &request.headers["cseq"];
+                if request.body.starts_with(b"progress: ") {
+                    // Stop while the worker holds the shared connection awaiting this reply.
+                    progress = Some(sequence.clone());
+                    stop.cancel();
+                    continue;
+                }
+                if progress.is_some() {
+                    assert_ne!(
+                        request.method(),
+                        Some("SET_PARAMETER"),
+                        "metadata after stop"
+                    );
+                }
+                if request.method() == Some("TEARDOWN")
+                    && let Some(pending) = &progress
+                {
+                    receiver
+                        .write(
+                            format!(
+                                "RTSP/1.0 200 OK\r\nCSeq: {pending}\r\nContent-Length: 0\r\n\r\n"
+                            )
+                            .as_bytes(),
+                        )
+                        .unwrap();
+                }
+                let reply =
+                    format!("RTSP/1.0 200 OK\r\nCSeq: {sequence}\r\nContent-Length: 0\r\n\r\n");
+                receiver.write(reply.as_bytes()).unwrap();
+                if request.method() == Some("TEARDOWN") {
+                    assert!(progress.is_some());
+                    break;
+                }
+            }
+        });
+        crate::metadata::global().set(
+            1,
+            crate::metadata::NowPlaying {
+                title: "Synthetic track".into(),
+                ..Default::default()
+            },
+        );
+        let options = summary_options("", "single", 3000);
+        let gain = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits()));
+        let mut members = [member];
+        let _ = send_packets(
+            &options,
+            &cancel,
+            &gain,
+            crate::volume::Control::default(),
+            None,
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            None,
+            &[],
+            None,
+            &|_| {},
+        );
+        server.join().unwrap();
+        assert!(members[0].closed);
     }
 
     fn summary_events(events: &std::sync::Arc<std::sync::Mutex<Vec<Json>>>) -> Vec<Json> {

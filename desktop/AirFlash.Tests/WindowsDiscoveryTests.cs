@@ -29,14 +29,38 @@ public sealed class WindowsDiscoveryTests
         Assert.Equal(2, failures); Assert.Equal(0, discovery.Snapshot.CachedRecords);
     }
     [Fact]
+    public void DisposeBeforeStartDoesNotPublishRunningState()
+    {
+        var api = new FakeDns();
+        using var discovery = Create(api);
+        var running = new List<bool>();
+        discovery.RunningChanged += running.Add;
+        discovery.Dispose();
+        Assert.Empty(running);
+        Assert.Empty(api.Operations);
+    }
+
+    [Fact]
+    public void UnavailableDnsReportsStoppedWithoutStartingQueries()
+    {
+        var api = new FakeDns();
+        using var discovery = new WindowsDiscovery(api, TimeProvider.System, () => [], _ => { }, dnsAvailable: () => false);
+        var running = new List<bool>();
+        discovery.RunningChanged += running.Add;
+        discovery.Start();
+        Assert.Equal(new[] { false }, running);
+        Assert.Empty(api.Operations);
+    }
+
+    [Fact]
     public void FailedBrowsersReportPausedAndHiddenInterfaceChangesNeverStartQueries()
     {
         var api = new FakeDns { FailBrowse = true }; using var discovery = Create(api);
-        var running = false; var failures = 0;
-        discovery.RunningChanged += value => running = value; discovery.Failed += _ => failures++;
-        discovery.Start(); Assert.False(running); Assert.Equal(2, failures);
+        var running = new List<bool>(); var failures = 0;
+        discovery.RunningChanged += running.Add; discovery.Failed += _ => failures++;
+        discovery.Start(); Assert.Equal(new[] { false }, running); Assert.Equal(2, failures);
         discovery.Stop(); api.FailBrowse = false; discovery.SetInterface("missing"); Assert.Equal(2, api.Operations.Count);
-        discovery.SetInterface(""); discovery.Start(); Assert.Equal(4, api.Browsers.Count); Assert.True(running);
+        discovery.SetInterface(""); discovery.Start(); Assert.Equal(4, api.Browsers.Count); Assert.True(running[^1]);
     }
     [Fact]
     public void RepeatedBrowseKeepsOneResolveAndLateRetiredResultsAreRejected()
@@ -85,6 +109,64 @@ public sealed class WindowsDiscoveryTests
         Assert.All(api.Browsers.Skip(2), operation => Assert.Equal(17u, operation.Index));
         discovery.Dispose(); Assert.All(api.Operations, operation => Assert.True(operation.IsSettled));
     }
+    [Fact]
+    public void ChangingInterfaceRejectsDueRetriesDuringCatalogPublication()
+    {
+        var time = new ManualTime(); var api = new FakeDns();
+        using var discovery = Create(api, time);
+        discovery.Start();
+        api.Browsers[0].Announce(0, new DnsAnnouncement(Name, 120));
+        api.Resolvers[0].Resolve(5, null);
+        api.Browsers[1].Announce(5);
+        time.Advance(TimeSpan.FromSeconds(1));
+        discovery.Changed += _ => discovery.Tick();
+        discovery.SetInterface("missing");
+        Assert.Equal(2, api.Browsers.Count);
+        Assert.Single(api.Resolvers);
+        Assert.Equal(0, discovery.Snapshot.ActiveQueries);
+    }
+
+    [Fact]
+    public void ReentrantAdapterSelectionDoesNotRestartTheNewerSelectionTwice()
+    {
+        var api = new FakeDns();
+        using var discovery = Create(api, adapters: () => [new("second", "LAN", "LAN", "192.0.2.2", true, 22)]);
+        discovery.Start();
+        discovery.Changed += _ => discovery.SetInterface("second");
+        discovery.SetInterface("first");
+        Assert.Equal(new uint[] { 0, 0, 22, 22 }, api.Browsers.Select(b => b.Index).ToArray());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReentrantTickWaitsForTheSelectedAdapterToBeChecked(bool staysOnline)
+    {
+        var time = new ManualTime(); var api = new FakeDns(); Action? duringProbe = null;
+        bool online = true;
+        using var discovery = Create(api, time, () =>
+        {
+            duringProbe?.Invoke();
+            return online ? [new("wifi", "Wi-Fi", "Wi-Fi", "192.0.2.2", true, 17)] : [];
+        });
+        discovery.SetInterface("wifi"); discovery.Start();
+        api.Browsers[0].Announce(0, new DnsAnnouncement(Name, 120));
+        api.Resolvers[0].Resolve(5, null);
+        int? countDuringProbe = null;
+        duringProbe = () =>
+        {
+            duringProbe = null;
+            discovery.Tick();
+            countDuringProbe = api.Resolvers.Count;
+        };
+        online = staysOnline;
+        time.Advance(TimeSpan.FromSeconds(20));
+        discovery.Tick();
+        Assert.Equal(1, countDuringProbe);
+        Assert.Equal(staysOnline ? 2 : 1, api.Resolvers.Count);
+        Assert.All(api.Operations, operation => Assert.Equal(17u, operation.Index));
+    }
+
     [Fact]
     public void TtlExpiresOnlyWhileScanningAndResumedCacheGetsGracePeriod()
     {

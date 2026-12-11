@@ -1,14 +1,10 @@
+. (Join-Path $PSScriptRoot 'package-version.ps1')
+
 # Caller holds the local release lock throughout the build.
 function Reserve-ReleaseVersion([string]$Root, [string]$RequestedVersion = '', [string]$Channel = 'stable', [string]$NewVersion = '') {
     if ($RequestedVersion -and $NewVersion) { throw 'NewVersion and ReservedVersion are mutually exclusive.' }
     foreach ($value in @($RequestedVersion, $NewVersion)) {
-        if (-not $value) { continue }
-        [Version]$parsed = $null
-        if ($value -notmatch '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z' -or
-            -not [Version]::TryParse($value, [ref]$parsed) -or
-            $parsed.Major -gt 255 -or $parsed.Minor -gt 255 -or $parsed.Build -gt 65534) {
-            throw 'Version must be canonical X.Y.Z within MSI and assembly limits (255.255.65534).'
-        }
+        if ($value) { Assert-AirFlashNumericVersion $value }
     }
     if ($Channel -notin @('stable', 'preview')) { throw 'Unknown release channel.' }
     $branch = & git -C $Root branch --show-current

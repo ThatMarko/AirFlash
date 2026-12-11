@@ -1263,15 +1263,14 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 if (LatencyPolicy.ForceConflict(settings, receiver) is { } conflict)
                     throw new EngineFailure(new("forced_latency_conflict", "", "setup", conflict, false));
                 var forceLatency = LatencyPolicy.Forced(settings, receiver);
-                var peers = new List<object>();
+                var attemptMembers = receiver.Peers.OrderByDescending(p => p.IsLeader).ToArray();
                 string? volumeHost = null;
                 var hosts = new Dictionary<string, string>();
-                foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
+                foreach (var member in attemptMembers)
                 {
                     var host = await ReceiverAddress.ResolveIPv4Async(member.Address, cancellation).ConfigureAwait(false);
                     volumeHost ??= host;
                     hosts[member.Id] = host;
-                    peers.Add(new { receiver_id = member.Id, host, port = member.Port, codecs = member.Codecs.Select(x => (int)x).ToArray(), profile = PeerProfile(receiver, member, settings) });
                 }
                 await using var connection = factory.Open();
                 var currentAttempt = ++diagnosticAttempt;
@@ -1311,16 +1310,16 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     if (settings.CaptureMode == "application") EngineHandshake.RequireCapabilities(hello, "application_capture");
                     if (receiver.IsSoftwareGroup) EngineHandshake.RequireCapabilities(hello, "member_volume");
                     if (receiver.IsMultiRoom) EngineHandshake.RequireCapabilities(hello, "multi_room");
-                    var capabilities = await ReceiverCapabilityCatalog.QueryConnectionAsync(connection, session, hello, receiver, cancellation, hosts).ConfigureAwait(false);
-                    var selected = capabilities.Select(id => ProfileOptions(receiver, receiver.Peers.Single(p => p.Id == id), settings), settings.SampleRate(receiver));
+                    var capabilities = await ReceiverCapabilityCatalog.QueryPeersAsync(connection, session, hello, attemptMembers, cancellation, hosts).ConfigureAwait(false);
+                    var selected = capabilities.Select(id => ProfileOptions(receiver, attemptMembers.Single(p => p.Id == id), settings), settings.SampleRate(receiver));
                     if (capabilities.Members.Count > 0 && selected.Count == 0) throw new InvalidOperationException(L.Get("The receiver does not support this stream profile. Choose Automatic or a supported option in Receivers."));
                     var sampleRate = selected.FirstOrDefault()?.Profile.SampleRate ?? (int.TryParse(settings.SampleRate(receiver), out var explicitRate) ? explicitRate : 44100);
-                    peers.Clear();
-                    _adaptiveInitial = receiver.Peers.Max(member => InitialLatency(receiver, member, settings, selected.FirstOrDefault(s => s.ReceiverId == member.Id)?.Profile));
+                    var peers = new List<object>();
+                    _adaptiveInitial = attemptMembers.Max(member => InitialLatency(receiver, member, settings, selected.FirstOrDefault(s => s.ReceiverId == member.Id)?.Profile));
                     var adaptiveMode = UsesAdaptive(settings, receiver);
                     _adaptiveBase = adaptiveMode ? Math.Max(_adaptiveInitial, _adaptive.RecoveryTarget ?? 0) : _adaptiveInitial;
                     lock (_sync) _adaptive.BeginAttempt(_adaptiveBase);
-                    foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
+                    foreach (var member in attemptMembers)
                     {
                         var peer = new Dictionary<string, object?>
                         {
@@ -1561,7 +1560,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                 if (epoch != _generation) continue;
                                 if (_snapshot.State == PlaybackState.Streaming) ObserveNativeEpochLocked(metrics.SessionEpoch);
                                 var history = counterHistory.ObserveTransport(receivedAt, metrics);
-                                _diagnostics = _diagnostics with { Transport = metrics, CounterDeltaHistory = history ?? _diagnostics.CounterDeltaHistory };
+                                _diagnostics = _diagnostics with { Transport = counterHistory.LatestTransport ?? metrics, CounterDeltaHistory = history ?? _diagnostics.CounterDeltaHistory };
                             }
                             // One health line per minute in every latency mode; the
                             // adaptive ladder keeps its own line below.

@@ -57,13 +57,17 @@ public sealed class ReceiverCapabilityCatalog(IEngineFactory factory) : IReceive
     /// IPv4 addresses a caller already resolved, so a session start probes the same
     /// addresses it streams to; other members are resolved with the session's rule
     /// (<see cref="ReceiverAddress.ResolveIPv4Async"/>).</summary>
-    public static async Task<ReceiverCapabilitySet> QueryConnectionAsync(IEngineConnection connection, string session, JsonElement hello, Receiver receiver, CancellationToken cancellation, IReadOnlyDictionary<string, string>? resolved)
+    public static Task<ReceiverCapabilitySet> QueryConnectionAsync(IEngineConnection connection, string session, JsonElement hello, Receiver receiver, CancellationToken cancellation, IReadOnlyDictionary<string, string>? resolved)
+        => QueryPeersAsync(connection, session, hello, receiver.Peers.ToArray(), cancellation, resolved);
+
+    internal static async Task<ReceiverCapabilitySet> QueryPeersAsync(IEngineConnection connection, string session, JsonElement hello,
+        Receiver[] expected, CancellationToken cancellation, IReadOnlyDictionary<string, string>? resolved)
     {
         EngineHandshake.RequireCapabilities(hello);
         // A valid legacy hello may expose no selectable capabilities.
         if (!EngineHandshake.HasCapability(hello, "receiver_capabilities")) return ReceiverCapabilitySet.Unknown;
         var peers = new List<object>();
-        foreach (var member in receiver.Peers)
+        foreach (var member in expected)
         {
             var host = resolved?.GetValueOrDefault(member.Id) ?? await ReceiverAddress.ResolveIPv4Async(member.Address, cancellation).ConfigureAwait(false);
             peers.Add(new { receiver_id = member.Id, host, port = member.Port, codecs = member.Codecs.Select(c => (int)c).ToArray(), profile = new { features = member.Features, follow_receiver_clock = member.FollowReceiverClock } });
@@ -75,7 +79,6 @@ public sealed class ReceiverCapabilityCatalog(IEngineFactory factory) : IReceive
         if (response.Number("version") != 1 || response.Text("session_id") != session || response.Text("event") != "receiver_capabilities")
             throw new IOException(response.Text("message", L.Get("Could not query receiver capabilities.")));
         var members = response.GetProperty("members").Deserialize<ReceiverCapabilities[]>(AppSettings.JsonOptions) ?? [];
-        var expected = receiver.Peers.ToArray();
         if (members.Length != expected.Length || expected.Any(p => members.Count(m => m.ReceiverId == p.Id && m.Port == p.Port) != 1))
             throw new IOException(L.Get("Incomplete receiver capabilities."));
         return new(members);

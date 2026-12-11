@@ -158,6 +158,7 @@ INSTALLER_STUB = r"""
 param($PublishPath, $OutputPath, $DotnetPath, $ProductVersion, $ArtifactVersion)
 $global:airflashTestEvents.Add([pscustomobject]@{
     operation = 'installer'; path = $DotnetPath
+    product = $ProductVersion; artifact = $ArtifactVersion
 })
 throw 'Fixture stopped after installer admission.'
 """
@@ -673,7 +674,10 @@ def test_installer_rejects_invalid_artifact_name_before_sdk_or_output(fixture, a
     assert not output.exists()
 
 
-def test_build_keeps_the_preflight_host_when_checkout_host_appears_later(fixture):
+@pytest.mark.parametrize("channel,artifact", [("stable", "0.3.0"), ("preview", "0.3.0-rc.1")])
+def test_build_keeps_the_preflight_host_when_checkout_host_appears_later(
+    fixture, channel, artifact
+):
     later_host = fixture.host("checkout", version="", resolve_exit=42)
     later_host.unlink()
     selected = fixture.host("integration", publish_output=True)
@@ -682,7 +686,11 @@ def test_build_keeps_the_preflight_host_when_checkout_host_appears_later(fixture
     audit = fixture.root / "artifacts/compatibility/bundle-audit.json"
     audit.parent.mkdir(parents=True)
     audit.write_text(json.dumps({"ok": True}), encoding="utf-8")
-    result = fixture.run("build-release.ps1", add_checkout_host=True)
+    result = fixture.run(
+        "build-release.ps1", parameters={"ReleaseChannel": channel}, add_checkout_host=True
+    )
+    installer = result["events"][-1]
+    assert (installer["product"], installer["artifact"]) == ("0.3.0", artifact)
     assert result["error"] == "Fixture stopped after installer admission."
     assert [call["path"] for call in host_calls(result)] == [str(selected), str(selected)]
     calls = host_calls(result)

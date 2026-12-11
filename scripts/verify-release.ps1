@@ -1,6 +1,19 @@
 param([Parameter(Mandatory)][string]$Version, [string]$Directory = 'dist',
     [ValidateSet('stable','preview')][string]$ReleaseChannel = 'stable')
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'package-version.ps1')
+$artifactVersion = Get-AirFlashReleaseArtifactVersion -Version $Version -ReleaseChannel $ReleaseChannel
+$exe = Join-Path $Directory 'AirFlash.exe'
+$msi = Join-Path $Directory "AirFlash-$artifactVersion.msi"
+$info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $exe))
+$actual = '{0}.{1}.{2}' -f $info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart
+if ($actual -ne $Version) { throw "EXE version mismatch: $actual" }
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$db = $installer.OpenDatabase((Resolve-Path $msi).Path, 0)
+$view = $db.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'ProductVersion'")
+$view.Execute(); $record = $view.Fetch()
+if ($record.StringData(1) -ne $Version) { throw 'MSI version mismatch.' }
+$view.Close()
 
 function Invoke-AirFlashReleaseDiagnostic {
     param(
@@ -9,7 +22,7 @@ function Invoke-AirFlashReleaseDiagnostic {
         [int]$ExpectedExitCode = 0, [switch]$NoReport
     )
 
-    $output = [IO.Path]::GetFullPath($OutputPath)
+    $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     if (-not $NoReport -and (Test-Path -LiteralPath $output)) {
         if (-not (Test-Path -LiteralPath $output -PathType Leaf)) {
             throw "Diagnostic report path is not a file: $output"
@@ -51,19 +64,6 @@ function Invoke-AirFlashReleaseDiagnostic {
     return $result
 }
 
-. (Join-Path $PSScriptRoot 'build-package.ps1')
-$artifactVersion = Get-AirFlashReleaseArtifactVersion -Version $Version -ReleaseChannel $ReleaseChannel
-$exe = Join-Path $Directory 'AirFlash.exe'
-$msi = Join-Path $Directory "AirFlash-$artifactVersion.msi"
-$info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $exe))
-$actual = '{0}.{1}.{2}' -f $info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart
-if ($actual -ne $Version) { throw "EXE version mismatch: $actual" }
-$installer = New-Object -ComObject WindowsInstaller.Installer
-$db = $installer.OpenDatabase((Resolve-Path $msi).Path, 0)
-$view = $db.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'ProductVersion'")
-$view.Execute(); $record = $view.Fetch()
-if ($record.StringData(1) -ne $Version) { throw 'MSI version mismatch.' }
-$view.Close()
 $output = Join-Path $Directory 'self-check.json'
 $result = Invoke-AirFlashReleaseDiagnostic -Executable (Resolve-Path $exe).Path -Mode '--self-check' -OutputPath $output `
     -TimeoutMessage 'Application self-check timed out.' -FailureMessage 'Application self-check failed.'
@@ -79,7 +79,7 @@ $audit = Get-Content 'artifacts/compatibility/bundle-audit.json' -Raw | ConvertF
 if (-not $audit.ok -or $audit.published_exe_sha256 -ne (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()) { throw 'Compatibility audit does not match release EXE.' }
 # An existing directory cannot be a JSON file. Exercise the early dispatcher error
 # path without changing permissions, user settings, system DLLs or WPF resources.
-$invalidOutput = [IO.Path]::GetFullPath((Join-Path 'artifacts/compatibility' ('invalid-output-' + [Guid]::NewGuid().ToString('N'))))
+$invalidOutput = Join-Path (Resolve-Path -LiteralPath 'artifacts/compatibility').Path ('invalid-output-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $invalidOutput | Out-Null
 $null = Invoke-AirFlashReleaseDiagnostic -Executable (Resolve-Path $exe).Path -Mode '--compat-check' -OutputPath $invalidOutput `
     -TimeoutMessage 'Early diagnostic failure opened a blocking dialog or failed to exit.' `

@@ -940,6 +940,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public async Task<SettingsApplyResult> ApplyAsync(AppSettings baseline, AppSettings draft, Action<string>? progress = null)
     {
         if (_closing || _resetting) throw new InvalidOperationException(L.Get("The application is closing."));
+        var explicitIntent = Session.Capture().AutomaticIntent;
         baseline = baseline.Clone(); draft = draft.Clone();
         _volumeTimer.Stop();
         BeginEligibilityChange();
@@ -980,9 +981,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             }
             using (UiPerformance.Measure("apply.ui"))
             {
-                if (!before.AutoConnectOnDiscover && merged.AutoConnectOnDiscover)
+                // Play, Pair or Stop can supersede Apply both in the queue and during the save.
+                if (!before.AutoConnectOnDiscover && merged.AutoConnectOnDiscover && Session.IsIntentCurrent(explicitIntent))
                 {
-                    if (Session.IsIntentCurrent(owner.AutomaticIntent)) _autoSuppressed = false;
+                    _autoSuppressed = false;
                     _autoAttempted.Clear();
                 }
                 // Preserve edits made in the panel while this snapshot was being saved.

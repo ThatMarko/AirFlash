@@ -96,6 +96,7 @@ public sealed class NowPlayingPump(INowPlayingSource source, Func<long>? clock =
         {
             // Nothing playing: send nothing, so the speaker keeps its last display.
             _hasPending = false;
+            _pending = null;
             if (_lastPublished is not null)
             {
                 _lastPublished = null;
@@ -137,7 +138,7 @@ public sealed class NowPlayingPump(INowPlayingSource source, Func<long>? clock =
         if (last.DurationMs > 0) expected = Math.Min(expected, last.DurationMs);
         return Math.Abs(sample.PositionMs - expected) >= NowPlaying.ProgressThresholdMs;
     }
-    /// <summary>Production loop; stops on cancellation or when the source throws.</summary>
+    /// <summary>Poll until cancellation, preserving the last observation across transient read failures.</summary>
     public async Task RunAsync(Action<NowPlaying> publish, CancellationToken cancellation)
     {
         using var timer = new PeriodicTimer(PollInterval);

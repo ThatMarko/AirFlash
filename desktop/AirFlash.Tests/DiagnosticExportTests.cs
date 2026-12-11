@@ -51,7 +51,7 @@ public sealed class DiagnosticExportTests
             {
                 ["retransmit_requests"] = 4, ["retransmits_sent"] = 3,
                 ["padded_frames"] = 999, [privateText] = 45
-            })]),
+            }) { ObservedHost = privateText }]),
             new(receipt, 3, 8, privateText, new Dictionary<string, ulong> { ["padded_frames"] = 1 })
         };
 
@@ -79,7 +79,7 @@ public sealed class DiagnosticExportTests
         var receipt = DateTimeOffset.Parse("2026-01-01T00:00:00Z");
         var history = Enumerable.Range(0, PlaybackCounterHistory.Capacity + 4).Select(index =>
             new PlaybackCounterDelta(receipt.AddSeconds(index), 1, 1, "transport_metrics", null,
-                Enumerable.Range(0, PlaybackCounterHistory.MemberCapacity + 2).Select(member => new MemberCounterDelta(member,
+                Enumerable.Range(256, PlaybackCounterHistory.MemberCapacity + 2).Select(member => new MemberCounterDelta(member,
                     new Dictionary<string, ulong> { ["media_send_errors"] = 1 })).ToArray())).ToArray();
 
         using var bundle = JsonDocument.Parse(DiagnosticExport.Compose("test", "test", null, history));
@@ -87,7 +87,7 @@ public sealed class DiagnosticExportTests
         Assert.Equal(PlaybackCounterHistory.Capacity, saved.GetArrayLength());
         Assert.Equal(receipt.AddSeconds(4), saved[0].GetProperty("received_at").GetDateTimeOffset());
         Assert.All(saved.EnumerateArray(), report =>
-            Assert.Equal(Enumerable.Range(1, PlaybackCounterHistory.MemberCapacity).Select(ordinal => (long)ordinal),
+            Assert.Equal(Enumerable.Range(256, PlaybackCounterHistory.MemberCapacity).Select(id => (long)id),
                 report.GetProperty("members").EnumerateArray().Select(member => member.Integer("member")!.Value)));
     }
 

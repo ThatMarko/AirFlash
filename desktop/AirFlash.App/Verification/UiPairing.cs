@@ -53,6 +53,11 @@ internal static class UiPairing
             await RunPasswordAsync(checks, directory);
 
             if (useClipboard)
+            {
+                foreach (var password in new[] { new string('x', 256), "  密  碼  " })
+                    await CaseAsync(password, password, checks, password: true, input: InputMode.Clipboard, inserted: password);
+                foreach (var separator in "\n\r\t\v\f\u0085\u2028\u2029")
+                    await CaseAsync($"before{separator}after", null, checks, password: true, input: InputMode.Clipboard, inserted: "", forceSubmit: true);
                 foreach (var (text, inserted, pin) in new (string, string, string?)[]
                 {
                     ("12-34", "12-34", "1234"), ("1234", "1234", "1234"), ("12345678", "12345678", "12345678"),
@@ -62,6 +67,7 @@ internal static class UiPairing
                     ("１２３４", "１２３４", null), ("١٢٣٤", "١٢٣٤", null), ("12−34", "12−34", null),
                     ("12\n34", "12", null), ("1234\n", "1234", "1234")
                 }) await CaseAsync(text, pin, checks, input: InputMode.Clipboard, inserted: inserted);
+            }
         }
         finally
         {
@@ -166,18 +172,33 @@ internal static class UiPairing
                     {
                         // Use a routed event with an in-memory data object. The editor
                         // must reject the original value before single-line paste truncation.
-                        foreach (var (sample, rejected) in new[] { ("valid password", false), ("before\nafter", true), (new string('界', 86), true) })
+                        foreach (var (sample, rejected) in new[]
+                        {
+                            ("valid password", false), ("before\nafter", true), ("before\tafter", true),
+                            ("before\u2028after", true), (new string('界', 86), true)
+                        })
                         {
                             var data = new DataObject(DataFormats.UnicodeText, sample);
                             var paste = new DataObjectPastingEventArgs(data, false, DataFormats.UnicodeText);
                             box.RaiseEvent(paste);
                             Check(paste.CommandCancelled == rejected, "password paste validates the complete selected text", checks);
                         }
-                        Keyboard.Focus(box); Type(box, text);
+                        Keyboard.Focus(box);
+                        Type(box, "before\tafter");
+                        Type(box, "before\u2028after");
+                        Check(box.Password.Length == 0 && !pair.IsEnabled,
+                            "password compositions are rejected before the editor can alter them", checks);
+                        Type(box, text);
                         Check(box.Password == text && pair.IsEnabled, "password typing reaches the 256-byte boundary", checks);
                         Type(box, "y");
                         Check(box.Password == text + "y" && !pair.IsEnabled, "overlong typing is rejected without truncating to a valid password", checks);
-                        box.Password = text;
+                        EditingCommands.Backspace.Execute(null, box);
+                        Check(box.Password == text && pair.IsEnabled, "backspace restores the complete valid password", checks);
+                    }
+                    else if (input == InputMode.Clipboard)
+                    {
+                        RequireDisposableForkRunner(); System.Windows.Clipboard.SetText(text); box.Paste();
+                        Check(box.Password == inserted, "real password paste preserves the complete input or rejects the whole edit", checks);
                     }
                     else box.Password = text;
                     var actual = box.Password;

@@ -241,6 +241,9 @@ impl Worker {
                         let mut connection = peer.connection.lock().unwrap();
                         // Check again under the transaction lock so an in-flight
                         // normal update cannot overwrite the experiment's tags.
+                        if done.is_cancelled() {
+                            return;
+                        }
                         if glow.is_active() {
                             break;
                         }
@@ -252,11 +255,12 @@ impl Worker {
                         );
                         let stamp = ("RTP-Info", format!("rtptime={current}"));
                         if progress_enabled[index] {
-                            if let Err(error) = connection.request(
+                            if let Err(error) = connection.request_cancellable(
                                 "SET_PARAMETER",
                                 uri,
                                 &[("Content-Type", "text/parameters".into()), stamp.clone()],
                                 progress.as_bytes(),
+                                Some(&done),
                             ) {
                                 errors.push(format!("{host}: progress: {error:#}"));
                                 // A complete rejection is persistent for this session. An I/O
@@ -272,6 +276,9 @@ impl Worker {
                                     continue;
                                 }
                             }
+                        }
+                        if done.is_cancelled() {
+                            return;
                         }
                         let tags = dmap_tags(&now);
                         let pending_art = artwork.as_ref().filter(|art| {
@@ -308,11 +315,12 @@ impl Worker {
                             && !tags.is_empty()
                             && tags_sent[index].as_ref() != Some(&tags)
                         {
-                            if let Err(error) = connection.request(
+                            if let Err(error) = connection.request_cancellable(
                                 "SET_PARAMETER",
                                 uri,
                                 &[("Content-Type", "application/x-dmap-tagged".into()), stamp],
                                 &tags,
+                                Some(&done),
                             ) {
                                 errors.push(format!("{host}: tags: {error:#}"));
                                 tags_enabled[index] = false;
@@ -717,6 +725,49 @@ mod tests {
         drop(connection);
         drop(received);
         let _ = server.join();
+    }
+
+    fn read_request(receiver: &mut Connection) -> crate::rtsp::Message {
+        receiver
+            .read_for(Duration::from_secs(3), None)
+            .unwrap()
+            .expect("metadata or teardown request")
+    }
+
+    fn reply(receiver: &mut Connection, request: &crate::rtsp::Message, status: &str) {
+        let seq = &request.headers["cseq"];
+        let response = format!("RTSP/1.0 {status}\r\nCSeq: {seq}\r\nContent-Length: 0\r\n\r\n");
+        receiver.write(response.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn stopping_pending_progress_leaves_teardown_as_the_next_request() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connection = connect(listener.local_addr().unwrap());
+        let (socket, _) = listener.accept().unwrap();
+        let mut receiver = Connection::from_stream(socket, Cancellation::default()).unwrap();
+        let control = Control::default();
+        control.set(1, sample());
+        let worker = Worker::start(
+            peer(&connection),
+            control,
+            Timeline::new(0, 44100),
+            crate::sound_glow::Control::default(),
+        )
+        .unwrap();
+        let progress = read_request(&mut receiver);
+        assert!(progress.body.starts_with(b"progress: "));
+        // Leave progress unanswered. Drop must interrupt its response wait and
+        // join before the session can reuse the connection for TEARDOWN.
+        let close = thread::spawn(move || {
+            drop(worker);
+            connection.lock().unwrap().finish_session("/stream")
+        });
+        let teardown = read_request(&mut receiver);
+        assert_eq!(teardown.method(), Some("TEARDOWN"));
+        reply(&mut receiver, &progress, "200 OK");
+        reply(&mut receiver, &teardown, "200 OK");
+        close.join().unwrap().unwrap();
     }
 
     #[test]

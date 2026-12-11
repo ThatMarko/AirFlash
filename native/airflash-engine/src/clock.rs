@@ -362,6 +362,14 @@ fn subscription_index(kind: u8) -> Option<usize> {
     [0, 9, 11].iter().position(|value| *value == kind)
 }
 impl PeerState {
+    fn record_announce_dataset(&mut self, data: &[u8], own_id: u64) {
+        if let Some(dataset) = parse_announce(data) {
+            self.bmca = Some(dataset);
+            self.better_master =
+                dataset.compare(&BmcaDataset::local(own_id)) == std::cmp::Ordering::Less;
+        }
+    }
+
     /// Whether `ptp_loop` should ask this (master-role) peer for an Announce now.
     fn bmca_probe_due(&self, now: Instant) -> bool {
         self.bmca.is_none()
@@ -724,15 +732,12 @@ fn note_announce_identity(s: &mut PeerState, data: &[u8], now: Instant) {
     }
     s.announced_clock_id = Some(id);
 }
-/// Everything an Announce tells us, whichever role we hold: the clock identity
-/// (association restarts) and the BMCA dataset compared with ours. A follower's
-/// [`followed_packet`] also records the dataset after it resets the state on a
-/// new identity.
+/// Both roles track association changes. Followers record the dataset in
+/// `followed_packet` after applying any identity reset.
 fn observe_announce(s: &mut PeerState, data: &[u8], now: Instant, own_id: u64) {
     note_announce_identity(s, data, now);
-    if let Some(dataset) = parse_announce(data) {
-        s.bmca = Some(dataset);
-        s.better_master = dataset.compare(&BmcaDataset::local(own_id)) == std::cmp::Ordering::Less;
+    if !s.follow {
+        s.record_announce_dataset(data, own_id);
     }
 }
 fn followed_packet(s: &mut PeerState, data: &[u8], local_ns: u64, now: Instant, own_id: u64) {
@@ -786,14 +791,7 @@ fn followed_packet(s: &mut PeerState, data: &[u8], local_ns: u64, now: Instant, 
                 ..Default::default()
             };
         }
-        // The identity reset above clears the dataset; record it from this
-        // Announce so a better master stays visible in the snapshot. The role
-        // itself is not switched here.
-        if let Some(dataset) = parse_announce(data) {
-            s.bmca = Some(dataset);
-            s.better_master =
-                dataset.compare(&BmcaDataset::local(own_id)) == std::cmp::Ordering::Less;
-        }
+        s.record_announce_dataset(data, own_id);
     }
     if s.source_id != Some(source) || s.source_port != Some(source_port) {
         s.reject("source_identity");

@@ -234,6 +234,7 @@ public sealed class ReceiverIdentityTests
     [Theory]
     [InlineData("192.0.2.11", true, 2)]
     [InlineData("192.0.2.10", false, 1)]
+    [InlineData("  ", false, 1)]
     [InlineData(null, false, 1)]
     public void NativeStereoRequiresTwoDistinctHostsWithoutDiscardingReportedEndpoints(string? rightHost, bool complete, int usable)
     {

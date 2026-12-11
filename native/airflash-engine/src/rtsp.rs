@@ -98,7 +98,8 @@ pub struct Connection {
     cancel: Cancellation,
     timeout: Duration,
     unsolicited: VecDeque<Message>,
-    pending_teardown: Arc<AtomicBool>,
+    pending_teardown: bool,
+    receiver_ended: Arc<AtomicBool>,
     close_requested: bool,
 }
 impl Connection {
@@ -123,7 +124,8 @@ impl Connection {
             cancel,
             timeout: Duration::from_secs(4),
             unsolicited: VecDeque::new(),
-            pending_teardown: Arc::new(AtomicBool::new(false)),
+            pending_teardown: false,
+            receiver_ended: Arc::default(),
             close_requested: false,
         })
     }
@@ -269,11 +271,15 @@ impl Connection {
         }
         let body = self.pending[end..end + length].to_vec();
         self.pending.drain(..end + length);
-        Ok(Some(Message {
+        let message = Message {
             first,
             headers,
             body,
-        }))
+        };
+        if message.method().is_some_and(is_teardown_request) {
+            self.receiver_ended.store(true, Ordering::Release);
+        }
+        Ok(Some(message))
     }
     /// None means idle/incomplete, never EOF. All partial encrypted/plain bytes
     /// stay owned by this connection across polls, including the two-byte prefix.
@@ -307,24 +313,21 @@ impl Connection {
     pub(crate) fn has_unsolicited(&self) -> bool {
         !self.unsolicited.is_empty()
     }
-    /// Lets the sender see already parsed TEARDOWNs without acquiring the
-    /// control-connection lock or waiting for an in-flight request to finish.
-    pub(crate) fn pending_teardown(&self) -> Arc<AtomicBool> {
-        self.pending_teardown.clone()
+    /// A parsed TEARDOWN ends this association even when the feedback worker
+    /// has already drained the queued request or cleared its health signal.
+    pub(crate) fn receiver_ended(&self) -> Arc<AtomicBool> {
+        self.receiver_ended.clone()
     }
     /// Remove the requests held aside during response matching.
     pub fn take_unsolicited(&mut self) -> Vec<Message> {
-        let messages = self.unsolicited.drain(..).collect();
-        if self.pending_teardown.load(Ordering::Relaxed) {
-            self.pending_teardown.store(false, Ordering::Release);
-        }
-        messages
+        self.pending_teardown = false;
+        self.unsolicited.drain(..).collect()
     }
     /// Transfer a queued TEARDOWN to session health before clearing the pending
     /// flag. The caller holds the connection lock, so a new request cannot
     /// arrive between the transfer and the clear.
     pub(crate) fn drain_unsolicited(&mut self, on_teardown: impl FnOnce()) -> bool {
-        let teardown = self.pending_teardown.load(Ordering::Relaxed);
+        let teardown = self.pending_teardown;
         if teardown {
             on_teardown();
         }
@@ -404,7 +407,7 @@ impl Connection {
                 .with_context(|| format!("{method} {path}"))?;
             if let Some(method) = response.method() {
                 if is_teardown_request(method) {
-                    self.pending_teardown.store(true, Ordering::Release);
+                    self.pending_teardown = true;
                 }
                 ensure!(self.unsolicited.len() < 4, "unsolicited request flood");
                 self.unsolicited.push_back(response);
@@ -426,6 +429,9 @@ impl Connection {
     pub fn finish_session(&mut self, uri: &str) -> Result<()> {
         if self.poisoned {
             return Err(WireError::Poisoned.into());
+        }
+        if self.receiver_ended.load(Ordering::Acquire) {
+            return Ok(());
         }
         let cancellation = std::mem::take(&mut self.cancel);
         let timeout = std::mem::replace(&mut self.timeout, Duration::from_millis(300));

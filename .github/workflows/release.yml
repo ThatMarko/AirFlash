@@ -46,7 +46,6 @@ jobs:
           . ./scripts/release-version.ps1
           $version = Reserve-ReleaseVersion (Get-Location).Path '' $env:RELEASE_CHANNEL -NewVersion $env:NEW_RELEASE_VERSION
           "version=$version" >> $env:GITHUB_OUTPUT
-          . ./scripts/build-package.ps1
           $artifactVersion = Get-AirFlashReleaseArtifactVersion -Version $version -ReleaseChannel $env:RELEASE_CHANNEL
           "artifact_version=$artifactVersion" >> $env:GITHUB_OUTPUT
       - name: Verify generated icons
