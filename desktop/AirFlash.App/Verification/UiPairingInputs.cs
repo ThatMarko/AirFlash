@@ -49,7 +49,9 @@ internal static class UiPairingInputs
             if (useClipboard)
             {
                 await CaseAsync(boundary, boundary, PromptAction.Submit, checks, InputMode.Clipboard, boundary, password: true);
-                await CaseAsync("before\nafter", null, PromptAction.Submit, checks, InputMode.Clipboard, "", password: true);
+                await CaseAsync("  密  碼  ", "  密  碼  ", PromptAction.Submit, checks, InputMode.Clipboard, "  密  碼  ", password: true);
+                foreach (var separator in "\n\r\t\v\f\u0085\u2028\u2029")
+                    await CaseAsync($"before{separator}after", null, PromptAction.Submit, checks, InputMode.Clipboard, "", password: true);
                 foreach (var (text, inserted, pin) in new (string, string, string?)[]
                 {
                     ("12-34", "12-34", "1234"), ("1234", "1234", "1234"),
@@ -146,6 +148,10 @@ internal static class UiPairingInputs
                                 if (input == InputMode.Typed)
                                 {
                                     Keyboard.Focus(passwordBox!);
+                                    Type(passwordBox!, "before\tafter");
+                                    Type(passwordBox!, "before\u2028after");
+                                    Check(passwordBox!.Password.Length == 0 && !pair.IsEnabled,
+                                        "Password compositions are rejected before the editor can alter them", checks);
                                     Type(passwordBox!, text);
                                     Check(passwordBox!.Password == text && pair.IsEnabled, "Password typing reaches the 256-byte boundary", checks);
                                     Type(passwordBox, "y");

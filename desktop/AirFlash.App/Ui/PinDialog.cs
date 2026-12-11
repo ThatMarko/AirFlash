@@ -17,12 +17,18 @@ public sealed class PinDialog : Window
         var panel = new StackPanel { Margin = new(24) };
         panel.Children.Add(new TextBlock { Text = L.Format(receiver.RequiresPassword ? "Enter the AirPlay password for {0} ({1})" : "Enter the PIN provided by {0} ({1})", receiver.Name, receiver.Address), TextWrapping = TextWrapping.Wrap, Margin = new(0, 0, 0, 18) });
         _code.PreviewTextInput += (_, args) => args.Handled = args.Text.Any(c => !char.IsAsciiDigit(c) && c != '-');
-        // Check the full paste before a single-line editor can discard its suffix.
+        // Reject the whole edit before WPF removes control characters, changes
+        // a tab to a space, or truncates a single-line password at a line break.
+        _password.PreviewTextInput += (_, args) =>
+        {
+            if (args.Text.Any(c => char.IsControl(c) || c is '\u2028' or '\u2029')) args.Handled = true;
+        };
         DataObject.AddPastingHandler(_password, (_, args) =>
         {
             var format = args.FormatToApply;
             if ((format != DataFormats.UnicodeText && format != DataFormats.Text)
-                || !ReceiverPassword.IsValid(args.DataObject.GetData(format) as string))
+                || args.DataObject.GetData(format) is not string text || !ReceiverPassword.IsValid(text)
+                || text.IndexOfAny(['\t', '\v', '\f', '\u0085', '\u2028', '\u2029']) >= 0)
                 args.CancelCommand();
         });
         panel.Children.Add(receiver.RequiresPassword ? _password : _code);
