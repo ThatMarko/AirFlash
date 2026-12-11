@@ -12,17 +12,24 @@ jobs:
       matrix:
         include:
           - source: password
-            commit: 69e0f3bbb92b116442b91a7a6613d8b28b3179a2
+            commit: 51adff9a2a70ecf43bdaaecf3fedc2f69a842ad1
+          - source: previous-editor
+            commit: 51adff9a2a70ecf43bdaaecf3fedc2f69a842ad1
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ matrix.commit }}
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9
         with:
           dotnet-version: 10.0.402
-      - name: Build exact source and run the complete Core suite
+      - name: Restore the earlier editor only in the regression control
+        if: matrix.source == 'previous-editor'
+        shell: pwsh
+        run: git restore --source=69e0f3bbb92b116442b91a7a6613d8b28b3179a2 -- desktop/AirFlash.App/Ui/PinDialog.cs
+      - name: Build sources and run Core
         working-directory: desktop
         shell: pwsh
         env:
@@ -50,6 +57,11 @@ jobs:
             try {
               if (!$p.WaitForExit(180000)) { $p.Kill(); throw "$mode timed out" }
               $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+              if ($env:SOURCE -eq 'previous-editor') {
+                if ($p.ExitCode -eq 0 -or $result.ok -ne $false -or $result.error -notmatch 'Password compositions are rejected before the editor can alter them') { throw "Unexpected control result: $($result.error)" }
+                Write-Host "$language reproduced the composition failure with the previous editor"
+                return
+              }
               if ($p.ExitCode -ne 0 -or $result.ok -ne $true -or $result.checks.Count -lt 5) { throw "$mode $language failed: $($result.error)" }
               foreach ($check in $expected) {
                 if ($result.checks -cnotcontains $check) { throw "Missing assertion: $check" }
@@ -59,6 +71,7 @@ jobs:
           }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'pairing' $language @(
+              'Password compositions are rejected before the editor can alter them',
               'Password typing reaches the 256-byte boundary',
               'Overlong password typing disables Pair without truncating the input',
               'Password paste preserves complete input or rejects it without submitting a prefix',
@@ -66,7 +79,7 @@ jobs:
               'The modal dialog sends the exact receiver password in the pair_pin command'
             )
           }
-          if ($env:SOURCE -eq 'password') { return }
+          if ($env:SOURCE -ne 'combined') { return }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'mute-recovery' $language @('the explicit RestoreSavedMuteButton choice settles the record and reopens admission','the explicit KeepCurrentMuteButton choice settles the record and reopens admission')
           }
