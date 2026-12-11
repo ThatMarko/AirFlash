@@ -1975,14 +1975,17 @@ pub(crate) mod tests {
         let mut probe = probe();
         // A stream that never produced audio is never probed, however long the
         // endpoint sits idle: a fresh loopback has no stale tail to replay.
-        for seconds in [0, 5, 30, 120] {
+        for seconds in [0, 5, 30, 45] {
             assert!(!probe.observe(start + Duration::from_secs(seconds), ProbeInput::Missing));
         }
-        // Idle polls between packets must not move either timer.
-        assert!(!probe.observe(start + Duration::from_secs(1), ProbeInput::Idle));
-        // Thirty seconds of contiguous audio arm the probe; 29 is not enough.
+        // A break after 29 seconds leaves the probe unarmed even after a full missing window.
+        assert!(!probe.observe(start + Duration::from_secs(50), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(79), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(80), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(90), ProbeInput::Missing));
+        // Idle polls between packets must not reset the 30-second arming window.
         assert!(!probe.observe(start + Duration::from_secs(100), ProbeInput::Audible));
-        assert!(!probe.observe(start + Duration::from_secs(129), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(129), ProbeInput::Idle));
         assert!(!probe.observe(start + Duration::from_secs(130), ProbeInput::Audible));
         // Ten seconds of contiguous silence are required, not ten seconds since
         // the last audible packet.
