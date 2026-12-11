@@ -1,4 +1,4 @@
-name: Verify combined 0.7.2 desktop fixes
+name: Verify desktop fixes on disposable Windows
 on:
   workflow_dispatch:
 permissions:
@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - source: combined
-            commit: d80a889fed9c7b5b83865942eba047d38724cd03
+          - source: password
+            commit: 69e0f3bbb92b116442b91a7a6613d8b28b3179a2
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -33,7 +33,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet test AirFlash.Tests/AirFlash.Tests.csproj --no-build -c Release
           exit $LASTEXITCODE
-      - name: Exercise recovery choices and session ordering with synthetic services
+      - name: Exercise the WPF dialogs with synthetic services
         shell: pwsh
         env:
           SOURCE: ${{ matrix.source }}
@@ -44,7 +44,9 @@ jobs:
             $dir = Join-Path $PWD "artifacts/desktop/$mode-$language"
             $null = New-Item -ItemType Directory -Force -Path $dir
             $report = Join-Path $dir 'result.json'
-            $p = Start-Process -FilePath $app[0].FullName -ArgumentList @('--ui-smoke',"--ui-$mode-smoke",'--ui-language',$language,'--output',$report) -WindowStyle Hidden -PassThru
+            $arguments = @('--ui-smoke',"--ui-$mode-smoke",'--ui-language',$language,'--output',$report)
+            if ($mode -eq 'pairing') { $arguments += '--ui-pairing-clipboard' }
+            $p = Start-Process -FilePath $app[0].FullName -ArgumentList $arguments -WindowStyle Hidden -PassThru
             try {
               if (!$p.WaitForExit(180000)) { $p.Kill(); throw "$mode timed out" }
               $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
@@ -56,6 +58,16 @@ jobs:
             } finally { $p.Dispose() }
           }
           foreach ($language in @('en-US','zh-CN')) {
+            Test-Smoke 'pairing' $language @(
+              'Password typing reaches the 256-byte boundary',
+              'Overlong password typing disables Pair without truncating the input',
+              'Password paste preserves complete input or rejects it without submitting a prefix',
+              'Password enablement follows the native UTF-8 contract',
+              'The modal dialog sends the exact receiver password in the pair_pin command'
+            )
+          }
+          if ($env:SOURCE -eq 'password') { return }
+          foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'mute-recovery' $language @('the explicit RestoreSavedMuteButton choice settles the record and reopens admission','the explicit KeepCurrentMuteButton choice settles the record and reopens admission')
           }
           foreach ($language in @('en-US','zh-CN')) {
@@ -64,7 +76,6 @@ jobs:
           }
           if ($env:SOURCE -eq 'combined') {
             Test-Smoke 'automatic-admission' 'en-US' @('Stop before-apply preserved the newer intent; engine starts=2.','Stop during-save preserved the newer intent; engine starts=1.')
-            Test-Smoke 'pairing' 'en-US' @()
             Test-Smoke 'scroll' 'en-US' @()
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
