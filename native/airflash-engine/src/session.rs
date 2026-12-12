@@ -4284,6 +4284,65 @@ mod tests {
         verify_group_shutdown("/test-peer-end", "transport_metrics", true, false);
     }
 
+    #[test]
+    fn failed_buffered_setup_honors_a_peer_end_across_the_group() {
+        use crate::profile::{
+            AIRPLAY2_BIT, Codec, CompatFingerprint, Formats, Profile, Timing, Transport,
+        };
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = receiver.local_addr().unwrap();
+        let (left, left_server, left_methods) = local_member_with(addr, None);
+        let (right, right_server, right_methods) = local_member_with(addr, None);
+        let mut members = [left, right];
+        let profile = Profile {
+            codec: Codec::Auto,
+            transport: Transport::Buffered,
+            timing: Timing::Auto,
+            ..Default::default()
+        };
+        let formats = Formats {
+            realtime: Some(0),
+            buffered: Some(crate::rtp::audio_format(true, 44100)),
+            features: Some(AIRPLAY2_BIT),
+        };
+        for member in &mut members {
+            member.compat =
+                CompatFingerprint::from_evidence(formats, &profile, &[], None, None, Some("366.0"))
+                    .negotiate(&profile, 44100, false)
+                    .unwrap();
+        }
+        {
+            let mut control = members[1].conn.lock().unwrap();
+            control.request("GET", "/test-peer-end", &[], &[]).unwrap();
+            assert_eq!(control.take_unsolicited().len(), 1);
+        }
+        // The first anchor fails before any feedback or volume worker starts.
+        let timer = followed_test_clock(&[]);
+        let error = send_packets(
+            &summary_options("", "native_stereo", 0),
+            &Cancellation::default(),
+            &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            crate::volume::Control::default(),
+            None,
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            Some(&timer),
+            &[],
+            None,
+            &|_| {},
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "unknown timing peer");
+        drop(members);
+        for (server, methods) in [(left_server, left_methods), (right_server, right_methods)] {
+            server.join().unwrap();
+            assert!(!methods.lock().unwrap().iter().any(|m| m == "TEARDOWN"));
+        }
+    }
+
     fn verify_group_shutdown(
         path: &str,
         inject_at: &str,
