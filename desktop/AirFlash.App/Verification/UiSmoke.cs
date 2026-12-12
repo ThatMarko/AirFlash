@@ -100,6 +100,8 @@ internal static class UiSmoke
             var focused = verificationMode switch
             {
                 "--ui-discovery-smoke" => UiDiscoveryLifecycle.RunAsync(checks),
+                "--ui-notice-smoke" => VerifyNoticeDismissalAsync(checks),
+                "--ui-automatic-admission-smoke" => UiAutomaticAdmission.RunAsync(checks),
                 "--ui-session-lifecycle-smoke" => UiSessionLifecycle.RunAsync(checks, directory),
                 "--ui-diagnostics-smoke" => UiDiagnostics.RunAsync(checks, directory, options.Contains("--ui-diagnostics-dpi")),
                 "--ui-regression" or "--ui-regression-smoke" => UiRegression.RunAsync(checks, directory),
@@ -373,6 +375,23 @@ internal static class UiSmoke
         }
         catch (Exception error) { FocusResult(false, error); return 1; }
         finally { settings?.Close(); panel.ShutdownPanel(); }
+    }
+    private static async Task VerifyNoticeDismissalAsync(List<string> checks)
+    {
+        var discovery = new MockDiscovery();
+        var engine = new MockFactory();
+        var audio = new MockAudio();
+        await using var app = new AppViewModel(new MemoryStore(), discovery, new MockAutostart(),
+            audio, engine, Application.Current.Dispatcher, isolatedVerification: true);
+        var panel = new ControlPanel(app) { MenuOpen = true };
+        try
+        {
+            panel.ShowPanel();
+            await app.Session.StartAsync(discovery.Items[0], app.Settings);
+            await Until(() => app.Snapshot.State == PlaybackState.Streaming);
+            await VerifyNoticeDismissalAsync(panel, app, discovery, engine, audio, checks);
+        }
+        finally { panel.ShutdownPanel(); }
     }
     private static async Task VerifyNoticeDismissalAsync(ControlPanel panel, AppViewModel app, MockDiscovery discovery, MockFactory factory, MockAudio audio, List<string> checks)
     {

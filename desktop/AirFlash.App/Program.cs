@@ -9,6 +9,7 @@ internal static class Program
     private static readonly string[] FocusedUiModes =
     [
         "--ui-discovery-smoke", "--ui-session-lifecycle-smoke", "--ui-diagnostics-smoke",
+        "--ui-notice-smoke", "--ui-automatic-admission-smoke",
         "--ui-regression", "--ui-regression-smoke", "--receiver-settings-regression",
         "--ui-pairing-hint-smoke", "--ui-ownership-smoke", "--ui-mute-recovery-smoke", "--ui-sound-glow-smoke",
         "--ui-settings-recovery-smoke", "--ui-pairing-smoke", "--ui-password-smoke", "--ui-scroll-smoke"

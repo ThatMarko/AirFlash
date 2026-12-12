@@ -80,7 +80,7 @@ internal static class UiDiscoveryLifecycle
             var receivers = new List<Receiver> { new("observed", "Observed", "192.0.2.1") };
             using var discovery = new UiSmoke.MockDiscovery { Items = receivers };
             JsonElement report = default;
-            var exitCode = await App.RunDiscoveryCheckAsync(discovery, () =>
+            var exitCode = await DiscoveryCheck.RunAsync(discovery, () =>
             {
                 if (earlyFailure) discovery.PublishFailure("during observation");
                 return Task.CompletedTask;
