@@ -12,7 +12,9 @@ jobs:
       matrix:
         include:
           - source: combined
-            commit: f850dfd600fc1b1bd81e67f855e3ae9b381c3d25
+            commit: bfcec988040f5697c8b885f264c7139e2c332a66
+          - source: retry
+            commit: 4f0793de63445e29a1cd409d9574df4ec42c2726
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -58,6 +60,13 @@ jobs:
               Write-Host "$mode $language passed $($result.checks.Count) checks"
             } finally { $p.Dispose() }
           }
+          foreach ($language in @('en-US','zh-CN')) {
+            Test-Smoke 'pairing-hint' $language @(
+              'retry details show the current failure without stale pairing guidance',
+              'recovery clears the panel failure and keeps the monitor history'
+            )
+          }
+          if ($env:SOURCE -eq 'retry') { return }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'pairing' $language @(
               'Password compositions are rejected before the editor can alter them',
