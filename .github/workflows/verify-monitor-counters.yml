@@ -11,8 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - source: synced
-            commit: 91435f10af25b028e72bca0660a35ea949c5305a
+          - source: quit
+            commit: c5a71868317bde2dcb1794a9caaec8518cf8dac1
+          - source: combined
+            commit: f518794c1ce2e16def8f24af43973803e5c85e9a
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -58,23 +60,21 @@ jobs:
               Write-Host "$mode $language passed $($result.checks.Count) checks"
             } finally { $p.Dispose() }
           }
-          if ($env:SOURCE -eq 'synced') {
-            Test-Smoke 'automatic-admission' 'en-US' @('Stop before-apply preserved the newer intent; engine starts=2.','Stop during-save preserved the newer intent; engine starts=1.')
-            Test-Smoke 'discovery' 'en-US' @()
-            foreach ($language in @('en-US','zh-CN')) {
-              Test-Smoke 'notice' $language @('dismissed notification remains readable in error details','a different notification becomes visible after dismissal')
-            }
-            Test-Smoke 'regression' 'en-US' @('dismissed notification remains readable in error details')
-            Test-Smoke 'session-lifecycle' 'en-US' @()
-            return
+          foreach ($language in @('en-US','zh-CN')) {
+            Test-Smoke 'automatic-admission' $language @(
+              'Stop before-apply preserved the newer intent; engine starts=2.',
+              'Stop during-save preserved the newer intent; engine starts=1.',
+              'Quit preserves the pending save and Stop without admitting replacement playback',
+              'Quit during receiver cleanup preserves the last admitted receiver'
+            )
           }
+          if ($env:SOURCE -eq 'quit') { return }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'pairing-hint' $language @(
               'retry details show the current failure without stale pairing guidance',
               'recovery clears the panel failure and keeps the monitor history'
             )
           }
-          if ($env:SOURCE -eq 'retry') { return }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'pairing' $language @(
               'Password compositions are rejected before the editor can alter them',
@@ -94,7 +94,6 @@ jobs:
             Test-Smoke 'monitor-counters' $language @("Export preserves the anonymous member's counter change without either receiver host")
           }
           if ($env:SOURCE -eq 'combined') {
-            Test-Smoke 'automatic-admission' 'en-US' @('Stop before-apply preserved the newer intent; engine starts=2.','Stop during-save preserved the newer intent; engine starts=1.')
             Test-Smoke 'scroll' 'en-US' @()
           }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
