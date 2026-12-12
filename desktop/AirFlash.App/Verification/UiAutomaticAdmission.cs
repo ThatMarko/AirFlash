@@ -24,6 +24,7 @@ internal static class UiAutomaticAdmission
         var discovery = new MockDiscovery { Items = [candidate] };
         var engine = new MockFactory();
         await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), engine, dispatcher, isolatedVerification: true);
+        app.UseControlledScheduling();
         var catalog = Signal();
         app.CatalogChanged += () => catalog.TrySetResult();
         discovery.Publish();
@@ -76,6 +77,7 @@ internal static class UiAutomaticAdmission
         var discovery = new MockDiscovery { Items = [new("candidate", "Candidate", "192.0.2.1")] };
         var engine = new MockFactory();
         await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), engine, dispatcher, isolatedVerification: true);
+        app.UseControlledScheduling();
         var catalog = Signal();
         app.CatalogChanged += () => catalog.TrySetResult();
         discovery.Publish();

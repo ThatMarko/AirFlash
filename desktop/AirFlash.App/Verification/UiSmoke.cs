@@ -104,7 +104,7 @@ internal static class UiSmoke
                 "--ui-automatic-admission-smoke" => UiAutomaticAdmission.RunAsync(checks),
                 "--ui-session-lifecycle-smoke" => UiSessionLifecycle.RunAsync(checks, directory),
                 "--ui-diagnostics-smoke" => UiDiagnostics.RunAsync(checks, directory, options.Contains("--ui-diagnostics-dpi")),
-                "--ui-regression" or "--ui-regression-smoke" => UiRegression.RunAsync(checks, directory),
+                "--ui-regression" or "--ui-regression-smoke" => VerifyRegressionAsync(checks, directory),
                 "--receiver-settings-regression" => ReceiverSettingsRegression.RunAsync(checks, directory),
                 "--ui-pairing-hint-smoke" => PairingHintRegression.RunAsync(checks, directory),
                 "--ui-sound-glow-smoke" => SoundGlowRegression.RunAsync(checks, directory),
@@ -376,6 +376,11 @@ internal static class UiSmoke
         catch (Exception error) { FocusResult(false, error); return 1; }
         finally { settings?.Close(); panel.ShutdownPanel(); }
     }
+    private static async Task VerifyRegressionAsync(List<string> checks, string directory)
+    {
+        await VerifyNoticeDismissalAsync(checks);
+        await UiRegression.RunAsync(checks, directory);
+    }
     private static async Task VerifyNoticeDismissalAsync(List<string> checks)
     {
         var discovery = new MockDiscovery();
@@ -420,10 +425,18 @@ internal static class UiSmoke
             && details.IsVisible && factory.Commands.Count == commands && audio.Restores == restores
             && app.Session.Capture().Owner == owner && app.Snapshot.State == PlaybackState.Streaming,
             "dismiss hides the banner and preserves diagnostics and playback", checks);
+        var expanded = details.IsExpanded;
+        details.IsExpanded = true; await Pump();
+        Check(Descendants(details).OfType<TextBlock>().Any(t => t.IsVisible && t.Text == failure),
+            "dismissed notification remains readable in error details", checks);
+        details.IsExpanded = expanded;
         discovery.PublishFailure(failure); await Pump();
-        Check(!app.HasNotice && !banner.IsVisible, "an identical discovery retry stays dismissed", checks);
-        discovery.PublishFailure("Synthetic different discovery warning."); await Pump();
-        Check(app.HasNotice && banner.IsVisible && dismiss.IsEnabled && app.ErrorDetails == app.Notice,
+        Check(!app.HasNotice && !banner.IsVisible && !dismiss.IsEnabled, "an identical discovery retry stays dismissed", checks);
+        const string next = "Synthetic different discovery warning.";
+        discovery.PublishFailure(next); await Pump();
+        Check(app.HasNotice && banner.IsVisible && dismiss.IsEnabled && app.ErrorDetails == next
+            && Descendants(banner).OfType<TextBlock>().Any(t => t.IsVisible && t.Text == next)
+            && app.Session.Capture().Owner == owner && app.Snapshot.State == PlaybackState.Streaming,
             "a different notification becomes visible after dismissal", checks);
         Invoke(dismiss); await Pump();
     }
