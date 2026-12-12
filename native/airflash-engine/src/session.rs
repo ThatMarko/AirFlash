@@ -2226,6 +2226,16 @@ fn close_group(members: &mut [Member]) {
     }
 }
 
+// Install before the first fallible anchor or worker setup. Even an early
+// return must check every member for a peer end before closing the first one.
+struct GroupCleanup<'a>(&'a mut [Member]);
+
+impl Drop for GroupCleanup<'_> {
+    fn drop(&mut self) {
+        close_group(self.0);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_packets(
     options: &ProbeOptions,
@@ -2242,6 +2252,8 @@ fn send_packets(
     reset_before: Option<TimelineResetReason>,
     emit: &impl Fn(Json),
 ) -> Result<StreamEnd> {
+    let cleanup = GroupCleanup(members);
+    let members = &mut *cleanup.0;
     let rate = options.sample_rate;
     let start = Instant::now();
     let base_ns = clock.now_ns();
@@ -3011,7 +3023,7 @@ fn send_packets(
     drop(metadata_worker);
     drop(glow_worker);
     drop(volume_workers);
-    close_group(members);
+    drop(cleanup);
     drained?;
     outcome
 }
