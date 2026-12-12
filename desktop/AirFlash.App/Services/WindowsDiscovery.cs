@@ -220,8 +220,8 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             {
                 browser.Failures = 0; browser.NextAttempt = Now;
             }
-            if (error is not null) work.AddError(new(error));
-            if (index is null) work.AddError(new(L.Get("The selected network interface is unavailable. Discovery is paused.")));
+            if (error is not null) work.AddError(new(error), adapterEpoch: epoch);
+            if (index is null) work.AddError(new(L.Get("The selected network interface is unavailable. Discovery is paused.")), adapterEpoch: epoch);
             else ScheduleLocked(Now, work);
         }
         Run(work);
@@ -595,7 +595,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         }
         else DispatchNative(work);
         foreach (var message in work.Logs) Log(message);
-        foreach (var error in work.Errors) Report(error.Failure, error.Owner);
+        foreach (var error in work.Errors) Report(error.Failure, error.Owner, error.AdapterEpoch);
         foreach (var resolution in work.Resolutions) PublishResolution(resolution);
         if (work.Publish) Publish();
         PublishRunning();
@@ -716,7 +716,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
 
     private void Report(string message, Owner? owner = null) => Report(new DiscoveryFailure(message), owner);
 
-    private void Report(DiscoveryFailure failure, Owner? owner)
+    private void Report(DiscoveryFailure failure, Owner? owner, long? adapterEpoch = null)
     {
         try
         {
@@ -730,7 +730,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                 {
                     lock (_sync)
                     {
-                        if (_disposed || owner is not null && owner.Epoch != _epoch) return false;
+                        if (_disposed || (owner?.Epoch ?? adapterEpoch) is { } epoch && epoch != _epoch) return false;
                         if (owner is null) return true;
                         return owner.Resolve
                             ? _advertised.TryGetValue(owner.Name, out var ad) && ad.LastToken == owner.Operation.Token
@@ -887,8 +887,8 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         public List<Owner> Starts { get; } = [];
         public List<IDnsServiceOperation> Cancels { get; } = [];
         public List<string> Logs { get; } = [];
-        public List<(DiscoveryFailure Failure, Owner? Owner)> Errors { get; } = [];
-        public void AddError(DiscoveryFailure failure, Owner? owner = null) => Errors.Add((failure, owner));
+        public List<(DiscoveryFailure Failure, Owner? Owner, long? AdapterEpoch)> Errors { get; } = [];
+        public void AddError(DiscoveryFailure failure, Owner? owner = null, long? adapterEpoch = null) => Errors.Add((failure, owner, adapterEpoch));
         public List<DiscoveryResolveAttempt> Resolutions { get; } = [];
         public bool Publish { get; set; }
     }
