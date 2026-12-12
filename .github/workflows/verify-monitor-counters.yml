@@ -11,10 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - source: combined
-            commit: bfcec988040f5697c8b885f264c7139e2c332a66
-          - source: retry
-            commit: 4f0793de63445e29a1cd409d9574df4ec42c2726
+          - source: synced
+            commit: 91435f10af25b028e72bca0660a35ea949c5305a
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -59,6 +57,16 @@ jobs:
               }
               Write-Host "$mode $language passed $($result.checks.Count) checks"
             } finally { $p.Dispose() }
+          }
+          if ($env:SOURCE -eq 'synced') {
+            Test-Smoke 'automatic-admission' 'en-US' @('Stop before-apply preserved the newer intent; engine starts=2.','Stop during-save preserved the newer intent; engine starts=1.')
+            Test-Smoke 'discovery' 'en-US' @()
+            foreach ($language in @('en-US','zh-CN')) {
+              Test-Smoke 'notice' $language @('dismissed notification remains readable in error details','a different notification becomes visible after dismissal')
+            }
+            Test-Smoke 'regression' 'en-US' @('dismissed notification remains readable in error details')
+            Test-Smoke 'session-lifecycle' 'en-US' @()
+            return
           }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'pairing-hint' $language @(
