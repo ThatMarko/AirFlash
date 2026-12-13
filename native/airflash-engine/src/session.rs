@@ -4781,6 +4781,61 @@ mod tests {
         }
     }
     #[test]
+    fn finished_ownership_probe_preserves_newer_loss_until_the_next_poll() {
+        use preemption::Signal;
+        for (signal, pending) in [
+            (Signal::ConnectionClose, false),
+            (Signal::FeedbackLost, true),
+            (Signal::ClockLost, true),
+            (Signal::UnexpectedTeardown, true),
+        ] {
+            let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (mut member, worker, methods) =
+                local_member_with(receiver.local_addr().unwrap(), None);
+            let now = Instant::now();
+            member.health.preemption_signal(Signal::ClockLost);
+            member.ownership_uncertain = true;
+            member.ownership_check_started = Some(now);
+            let round = PreemptionRound {
+                media_healthy: true,
+                signals: member.health.take_preemption_signals(),
+                evidence: None,
+                probe: Some(RoundProbe {
+                    liveness: preemption::ReceiverLiveness::Alive,
+                    result: Ok(preemption::ProbeReport {
+                        outcome: preemption::ProbeOutcome::OursActive,
+                        status_flags: Some(preemption::RECEIVER_SESSION_ACTIVE),
+                    }),
+                    we_hold_session: true,
+                }),
+            };
+            // A worker reports a new symptom after the probe took its inputs.
+            member.health.preemption_signal(signal);
+            let (poll, _) = member.apply_preemption(
+                round,
+                &mut preemption::TakeoverCounters::default(),
+                now,
+                &|_| {},
+                false,
+            );
+            // Stop before the sender has another chance to drain the signal.
+            member.close();
+            let health = member.health.clone();
+            let started = member.ownership_check_started;
+            drop(member);
+            worker.join().unwrap();
+            assert_eq!(
+                methods.lock().unwrap().iter().any(|m| m == "TEARDOWN"),
+                !pending,
+                "{signal:?}"
+            );
+            assert_eq!(matches!(poll, PreemptionPoll::Waiting), pending);
+            assert_eq!(started, pending.then_some(now));
+            assert_eq!(health.ownership_uncertain(), pending);
+            assert_eq!(health.take_preemption_signals(), vec![signal]);
+        }
+    }
+    #[test]
     fn fresh_ptp_resumes_only_after_the_ownership_latch_is_cleared() {
         let (mut member, receiver, server) = local_member();
         member.compat = crate::profile::CompatProfile::derive(
