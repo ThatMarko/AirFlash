@@ -450,6 +450,52 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Multi-room groups require distinct independent receivers.") : L.Get("Stereo groups require two distinct independent receivers."));
         }
     }
+    // The endpoint lookup ran outside controller serialization. Return true only
+    // when the caller can consume that observation for the current owner.
+    public async Task<bool> TryHandleDefaultEndpointAsync(AutomaticRequest request, bool changed)
+    {
+        await _serial.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            Receiver? receiver;
+            AppSettings? settings;
+            lock (_sync)
+            {
+                if (!Current() || NeedsCleanup) return false;
+                if (_snapshot.IsActive)
+                {
+                    // A current Pair has yet to open capture and will use the new default.
+                    if (_snapshot.State == PlaybackState.Pairing || !changed || _settings.CaptureMode != "loopback") return true;
+                    if (_receiver is null) return false;
+                    receiver = RestartReceiver(_receiver, _settings);
+                    settings = _settings.Clone();
+                }
+                else { receiver = null; settings = null; }
+            }
+
+            if (receiver is not null && settings is not null)
+            {
+                ValidateStart(receiver, settings);
+                // Cleanup advances the generation itself. An explicit command
+                // arriving during cleanup must still veto the new worker.
+                return await StartLockedAsync(receiver, settings, null, "endpoint_change",
+                    automaticRequest: () => _explicitIntent == request.ExplicitIntent).ConfigureAwait(false);
+            }
+
+            await _audioWriter.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                lock (_sync)
+                    if (!Current() || _snapshot.IsActive || _transportStreaming) return false;
+                await audio.RestoreAsync().ConfigureAwait(false);
+                return true;
+            }
+            finally { _audioWriter.Release(); }
+        }
+        finally { _serial.Release(); }
+
+        bool Current() => _generation == request.Generation && _explicitIntent == request.ExplicitIntent;
+    }
     public async Task PairAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>> requestPin)
     {
         InvalidateAutomaticRequests();
