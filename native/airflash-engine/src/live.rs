@@ -2542,6 +2542,70 @@ pub(crate) mod tests {
         assert_eq!(source.metrics().underrun_packets, 1);
     }
     #[test]
+    fn rebind_splices_at_the_first_new_frame_inside_a_packet() {
+        for rate in [44100, 48000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            feed(&source, 0.25);
+            source.packet(1.0).unwrap(); // Finish the startup fade.
+            let before = source.metrics().transition_count;
+            let join = 23;
+            enqueue(&source, FRAMES + join, 0.25);
+            source.state.lock().unwrap().note_rebind("endpoint_lost");
+            enqueue(&source, FRAMES - join, -0.25);
+            // Both levels are exactly representable as 16-bit PCM.
+            for frame in &mut source.state.lock().unwrap().frames {
+                frame.clean = true;
+            }
+
+            let (old, _) = source.packet(1.0).unwrap();
+            let (joined, _) = source.packet(1.0).unwrap();
+            let code =
+                |frame: usize| i16::from_be_bytes([joined[frame * 4], joined[frame * 4 + 1]]);
+            assert!((i32::from(code(join)) - i32::from(code(join - 1))).abs() <= 2);
+            assert!(old.chunks_exact(2).all(|p| p == 8192i16.to_be_bytes()));
+            assert!((0..join).all(|frame| code(frame) == 8192));
+            let settled = join + rate as usize / 200;
+            assert!((settled..FRAMES).all(|frame| code(frame) == -8192));
+            assert_eq!(source.metrics().transition_count, before + 1);
+            assert_eq!(source.capture_metrics_report().padding.padded_frames, 0);
+        }
+    }
+    #[test]
+    fn queued_rebind_splices_survive_scheduled_silence() {
+        let source = source();
+        feed(&source, 0.25);
+        for sample in [-0.25, 0.25] {
+            source.state.lock().unwrap().note_rebind("silent_probe");
+            feed(&source, sample);
+        }
+        source.silence_packet(1.0).unwrap();
+        let before = source.metrics().transition_count;
+        // One return from missing audio, then a separate splice for each reopen.
+        for added in 1..=3 {
+            source.packet(1.0).unwrap();
+            assert_eq!(source.metrics().transition_count, before + added);
+        }
+    }
+    #[test]
+    fn rebind_at_the_queue_head_reuses_a_resume_or_overflow_splice() {
+        for missing in [false, true] {
+            let source = source();
+            if !missing {
+                enqueue(&source, 1, 0.25);
+            }
+            source.state.lock().unwrap().note_rebind("silent_probe");
+            // Overflow drops the last old frame, leaving the join at the head.
+            enqueue(&source, if missing { FRAMES } else { CAPACITY }, -0.25);
+            if missing {
+                source.silence_packet(1.0).unwrap();
+            }
+            let before = source.metrics().transition_count;
+            source.packet(1.0).unwrap();
+            assert_eq!(source.metrics().transition_count, before + 1);
+            assert_eq!(source.metrics().dropped_frames, if missing { 0 } else { 1 });
+        }
+    }
+    #[test]
     fn rebind_keeps_already_encoded_frames_and_only_marks_a_boundary() {
         let source = source();
         {
