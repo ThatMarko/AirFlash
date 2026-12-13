@@ -1245,6 +1245,52 @@ public sealed class SessionTests
         Assert.Equal(PlaybackState.Connecting, controller.Snapshot.State); await controller.StopAsync(); Assert.True(process.Disposed); Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
     }
     [Fact]
+    public async Task SavedGainCannotOvertakeTheStartCommand()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var process = new FakeConnection();
+        process.BeforeSend = async (command, cancellation) =>
+        {
+            if (command.Command != "start") return;
+            entered.TrySetResult();
+            await release.Task.WaitAsync(cancellation);
+        };
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio());
+        var settings = Settings();
+        await controller.StartAsync(Pod(), settings);
+        Task update;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            settings.MasterVolume = 37;
+            update = controller.UpdateSettingsAsync(settings);
+        }
+        finally { release.TrySetResult(); }
+        await update.WaitAsync(TimeSpan.FromSeconds(5));
+        var commands = process.Commands.Where(c => c.Command is "start" or "set_gain").ToArray();
+        Assert.Equal(new[] { "start", "set_gain" }, commands.Select(c => c.Command));
+        Assert.Equal(.1, commands[0].Parameters.Number("gain"));
+        Assert.Equal(.37, commands[1].Parameters.Number("gain"));
+    }
+
+    [Fact]
+    public async Task GainDuringHandshakeIsIncludedInStartWithoutAnEarlyCommand()
+    {
+        var process = new FakeConnection { RespondHello = false };
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio());
+        var settings = Settings();
+        await controller.StartAsync(Pod(), settings);
+        await Until(() => process.Commands.Any(c => c.Command == "hello"));
+        settings.MasterVolume = 42;
+        await controller.UpdateSettingsAsync(settings).WaitAsync(TimeSpan.FromSeconds(5));
+        process.EmitHello();
+        await process.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.DoesNotContain(process.Commands, c => c.Command == "set_gain");
+        Assert.Equal(.42, process.Commands.Single(c => c.Command == "start").Parameters.Number("gain"));
+    }
+
+    [Fact]
     public async Task GainPrecedesAudioAndIgnoresLegacyReceiverVolume()
     {
         var process = new FakeConnection(); await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), timing: Fast);
