@@ -9,6 +9,7 @@ internal static class UiOwnershipRecovery
 {
     public static async Task RunAsync(List<string> checks)
     {
+        await VerifyDefaultChangeAsync(checks);
         foreach (var code in new[] { "preempted", "ownership_unconfirmed" })
         {
             var store = new MemoryStore();
@@ -39,6 +40,46 @@ internal static class UiOwnershipRecovery
             Check(engine.Commands.Last(c => c.Text("command") == "start").GetProperty("params").Text("intent") == "manual"
                 && !app.CanReconnect, code + " resumes only through manual reconnect", checks);
         }
+    }
+    private static async Task VerifyDefaultChangeAsync(List<string> checks)
+    {
+        var audio = new MockAudio();
+        var engine = new MockFactory();
+        var receiver = new Receiver("same-id", "Receiver", "192.0.2.1");
+        await using var app = new AppViewModel(new MemoryStore(), new MockDiscovery(), new MockAutostart(),
+            audio, engine, Application.Current.Dispatcher);
+        app.Start();
+        await app.Startup;
+        await app.Session.StartAsync(receiver, app.Settings.Clone());
+        await Until(() => app.Snapshot.State == PlaybackState.Streaming);
+        var lookup = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        audio.DefaultLookup = () => { entered.TrySetResult(); return lookup.Task; };
+        var pending = app.OnEndpointsChangedAsync();
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            // Pairing from Settings goes straight to the controller, outside the panel's settings gate.
+            engine.EmitEvent = null;
+            await app.Session.PairAsync(receiver, app.Settings.Clone(), (_, _) => Task.FromResult<string?>(null));
+            await Until(() => engine.EmitEvent is not null && engine.Commands.Any(c => c.Text("command") == "pair"));
+            engine.EmitEvent!(new { @event = "paired" });
+            await Until(() => engine.CreatedCount == 3 && app.Snapshot.State == PlaybackState.Streaming &&
+                engine.Commands.Count(c => c.Text("command") == "start") == 2);
+        }
+        finally
+        {
+            audio.DefaultLookup = null;
+            audio.DefaultEndpoint = "endpoint-b";
+            lookup.TrySetResult(audio.DefaultEndpoint);
+        }
+        await pending.WaitAsync(TimeSpan.FromSeconds(5));
+        Check(engine.CreatedCount == 3 && app.Session.Snapshot.State == PlaybackState.Streaming,
+            "an old endpoint lookup cannot restart a replacement with the same receiver ID", checks);
+        await app.OnEndpointsChangedAsync();
+        await Until(() => engine.CreatedCount == 4 && app.Snapshot.State == PlaybackState.Streaming);
+        await app.OnEndpointsChangedAsync();
+        Check(engine.CreatedCount == 4, "the current owner handles the endpoint change exactly once", checks);
     }
     private static void Check(bool condition, string name, List<string> checks)
     {
