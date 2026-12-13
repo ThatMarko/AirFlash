@@ -2590,6 +2590,8 @@ pub(crate) mod tests {
     fn rebind_at_the_queue_head_reuses_a_resume_or_overflow_splice() {
         for missing in [false, true] {
             let source = source();
+            feed(&source, 0.25);
+            source.packet(1.0).unwrap(); // Publish the initial transition count.
             if !missing {
                 enqueue(&source, 1, 0.25);
             }
