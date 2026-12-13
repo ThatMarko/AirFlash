@@ -1175,6 +1175,97 @@ public sealed class SessionTests
         Assert.Equal(1, factory.OpenCount); await controller.StopAsync(); await edit;
     }
     [Fact]
+    public async Task DefaultEndpointLookupCannotFollowASameIdReplacementOrAnInvalidatedIntent()
+    {
+        var first = new FakeConnection();
+        var next = new FakeConnection();
+        var factory = new FakeFactory(first, next);
+        var audio = new FakeAudio();
+        await using var controller = new SessionController(factory, audio);
+        var inactive = controller.CaptureAutomaticRequest();
+        await controller.StartAsync(Pod(), Settings());
+        await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var old = controller.CaptureAutomaticRequest();
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.True(audio.Muted);
+        Assert.False(await controller.TryHandleDefaultEndpointAsync(inactive, false));
+        Assert.False(await controller.TryHandleDefaultEndpointAsync(old, true));
+        var current = controller.CaptureAutomaticRequest();
+        controller.InvalidateAutomaticRequests();
+        Assert.False(await controller.TryHandleDefaultEndpointAsync(current, true));
+        Assert.True(audio.Muted);
+        Assert.False(next.Disposed);
+        Assert.Equal(2, factory.OpenCount);
+    }
+
+    [Fact]
+    public async Task DefaultEndpointRestartUsesTheLatestCompleteTransportForTheCurrentOwner()
+    {
+        var first = new FakeConnection();
+        var next = new FakeConnection();
+        var factory = new FakeFactory(first, next);
+        await using var controller = new SessionController(factory, new FakeAudio());
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var request = controller.CaptureAutomaticRequest();
+        var updated = Pod() with { Address = "192.0.2.2", Port = 7001 };
+        await controller.RefreshReceiverAsync(updated, controller.Snapshot, new Dictionary<string, string>());
+        Assert.Equal(Pod().Address, controller.Snapshot.Receiver?.Address);
+        Assert.True(await controller.TryHandleDefaultEndpointAsync(request, false));
+        Assert.Equal(1, factory.OpenCount);
+        Assert.True(await controller.TryHandleDefaultEndpointAsync(request, true));
+        await next.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var start = next.Commands.Single(c => c.Command == "start").Parameters;
+        var peer = start.GetProperty("peers")[0];
+        Assert.Equal(updated.Address, peer.Text("host"));
+        Assert.Equal(updated.Port, peer.Integer("port"));
+        Assert.Equal("automatic", start.Text("intent"));
+    }
+
+    [Fact]
+    public async Task StopDuringDefaultEndpointCleanupPreventsAReplacementWorker()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var process = new FakeConnection { BlockDispose = release };
+        var factory = new FakeFactory(process);
+        await using var controller = new SessionController(factory, new FakeAudio());
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var restart = controller.TryHandleDefaultEndpointAsync(controller.CaptureAutomaticRequest(), true);
+        Task stop;
+        try
+        {
+            await process.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            stop = controller.StopAsync();
+        }
+        finally { release.TrySetResult(); }
+        Assert.False(await restart.WaitAsync(TimeSpan.FromSeconds(5)));
+        await stop.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        Assert.Equal(1, factory.OpenCount);
+    }
+
+    [Theory]
+    [InlineData("endpoint")]
+    [InlineData("application")]
+    public async Task DefaultEndpointChangesLeaveExplicitCaptureAlone(string mode)
+    {
+        var process = new FakeConnection();
+        var factory = new FakeFactory(process);
+        await using var controller = new SessionController(factory, new FakeAudio());
+        var settings = Settings();
+        settings.CaptureMode = mode;
+        settings.CaptureEndpoint = "chosen";
+        settings.CaptureApplicationPath = "synthetic.exe";
+        await controller.StartAsync(Pod(), settings);
+        await process.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(await controller.TryHandleDefaultEndpointAsync(controller.CaptureAutomaticRequest(), true));
+        Assert.False(process.Disposed);
+        Assert.Equal(1, factory.OpenCount);
+    }
+
+    [Fact]
     public async Task PassiveIdentityMigrationPreservesEffectiveSettingsAndLiveUpdatesStayHot()
     {
         var connection = new FakeConnection(); var factory = new FakeFactory(connection);

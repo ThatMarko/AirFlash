@@ -386,19 +386,20 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception error) { ShowError(error); }
     }
-    private async Task OnEndpointsChangedAsync()
+    internal async Task OnEndpointsChangedAsync()
     {
         if (_closing || _resetting) return;
-        var intent = _playIntent;
+        var request = Session.CaptureAutomaticRequest();
         await _settingsGate.WaitAsync();
         try
         {
-            if (_closing || _resetting) return;
-            var next = await _audio.GetDefaultEndpointIdAsync();
-            if (_closing || _resetting) return;
-            if (!IsStopping && intent == _playIntent && _settings.CaptureMode == "loopback" && next != _defaultEndpoint && _snapshot.IsActive && _snapshot.State != PlaybackState.Pairing && _snapshot.Receiver is { } receiver) await Session.StartAsync(receiver, _settings.Clone());
-            _defaultEndpoint = next;
-            if (!_snapshot.IsActive) await _audio.RestoreAsync();
+            if (_closing || _resetting || IsStopping || request != Session.CaptureAutomaticRequest()) return;
+            string? next;
+            try { next = await _audio.GetDefaultEndpointIdAsync(); }
+            catch when (_closing || _resetting || request != Session.CaptureAutomaticRequest()) { return; }
+            if (_closing || _resetting || IsStopping) return;
+            if (await Session.TryHandleDefaultEndpointAsync(request, next != _defaultEndpoint))
+                _defaultEndpoint = next;
         }
         catch (Exception error) { ShowError(error); }
         finally { _settingsGate.Release(); }
