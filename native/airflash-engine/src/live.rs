@@ -72,6 +72,8 @@ struct Frame {
     /// True when the sample is still the untouched 16-bit capture value, so the
     /// packetiser may skip the TPDF dither and stay bit-exact.
     clean: bool,
+    /// Set on enqueue for the first frame produced after a rebind.
+    splice_before: bool,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Metrics {
@@ -231,6 +233,8 @@ struct State {
     splice: crate::continuity::Splice,
     quantizer: crate::continuity::Quantizer,
     boundary_pending: bool,
+    rebind_pending: bool,
+    last_pull_ended_missing: bool,
     equalizer: crate::equalizer::Processor,
     frames: VecDeque<Frame>,
     capacity: usize,
@@ -245,7 +249,7 @@ struct State {
     dump: Option<DumpWriter>,
 }
 impl State {
-    fn push_frame(&mut self, frame: Frame) {
+    fn push_frame(&mut self, mut frame: Frame) {
         if frame.left.abs().max(frame.right.abs()) > 0.004 {
             self.metrics.last_audio_qpc_ns = frame.qpc;
         }
@@ -255,14 +259,14 @@ impl State {
             self.boundary_pending = true;
             self.metrics.last_discontinuity = Some("queue_overflow".into());
         }
+        frame.splice_before = std::mem::take(&mut self.rebind_pending);
         self.frames.push_back(frame);
     }
     /// A rebind keeps everything already encoded in `frames`: those samples are
-    /// still valid and discarding them would only add a hole. Only the resampler
-    /// input (owned by the capture thread) is flushed, and a splice boundary is
-    /// recorded so the receiver can conceal the gap cleanly.
+    /// still valid and discarding them would only add a hole. Mark the next
+    /// incoming frame so the fade starts where the audio actually changes.
     fn note_rebind(&mut self, reason: &str) {
-        self.boundary_pending = true;
+        self.rebind_pending = true;
         self.metrics.discontinuities += 1;
         self.metrics.last_discontinuity = Some(reason.into());
     }
@@ -339,6 +343,8 @@ impl Loopback {
             splice: crate::continuity::Splice::new(rate),
             quantizer: crate::continuity::Quantizer::new(),
             boundary_pending: false,
+            rebind_pending: false,
+            last_pull_ended_missing: false,
             equalizer: crate::equalizer::Processor::new(equalizer.initial(), rate),
             frames: VecDeque::with_capacity(capacity),
             capacity,
@@ -446,17 +452,22 @@ impl Loopback {
         let mut marker = None;
         let now = qpc_ns();
         let mut padded = 0;
+        // A trim or the return from missing audio already splices the queue head.
+        let splice_at_head = s.boundary_pending || s.last_pull_ended_missing;
         if s.boundary_pending {
             s.splice.boundary();
             s.boundary_pending = false;
         }
-        for _ in 0..FRAMES {
+        for index in 0..FRAMES {
             let missing = force_silence || s.frames.is_empty();
             let frame = if let Some(f) = if force_silence {
                 None
             } else {
                 s.frames.pop_front()
             } {
+                if f.splice_before && (index != 0 || !splice_at_head) {
+                    s.splice.boundary();
+                }
                 f
             } else {
                 padded += u64::from(!force_silence);
@@ -469,6 +480,7 @@ impl Loopback {
                     right: 0.0,
                     qpc: now,
                     clean: false,
+                    splice_before: false,
                 }
             };
             if frame.left.abs().max(frame.right.abs()) > 0.004 {
@@ -508,6 +520,7 @@ impl Loopback {
                 s.padding.fully_padded_packets = s.padding.fully_padded_packets.saturating_add(1);
             }
         }
+        s.last_pull_ended_missing = force_silence || padded != 0;
         s.metrics.transition_count = s.splice.transitions;
         Ok((out, marker))
     }
@@ -1286,6 +1299,7 @@ impl Pipeline {
                             .saturating_sub(delay)
                             .saturating_add(i as u64 * 1_000_000_000 / self.stream_rate as u64),
                         clean: false,
+                        splice_before: false,
                     });
                 }
             } else {
@@ -1303,6 +1317,7 @@ impl Pipeline {
                         qpc: start
                             .saturating_add(i as u64 * 1_000_000_000 / self.stream_rate as u64),
                         clean,
+                        splice_before: false,
                     });
                 }
             }
@@ -2139,6 +2154,8 @@ pub(crate) mod tests {
                 splice: crate::continuity::Splice::new(rate),
                 quantizer: crate::continuity::Quantizer::new(),
                 boundary_pending: false,
+                rebind_pending: false,
+                last_pull_ended_missing: false,
                 equalizer: crate::equalizer::Processor::new(equalizer_control.initial(), rate),
                 frames: VecDeque::new(),
                 capacity: rate as usize * 60 / 1000,
@@ -2209,6 +2226,7 @@ pub(crate) mod tests {
                 right: amplitude,
                 qpc: qpc_ns(),
                 clean: false,
+                splice_before: false,
             });
         }
     }
@@ -2234,6 +2252,7 @@ pub(crate) mod tests {
                 right: sample,
                 qpc,
                 clean: false,
+                splice_before: false,
             });
         }
     }
@@ -2483,6 +2502,7 @@ pub(crate) mod tests {
                 right: 0.01,
                 qpc: qpc_ns(),
                 clean: false,
+                splice_before: false,
             });
         }
         assert!(source.packet(0.1).unwrap().0.iter().any(|b| *b != 0));
@@ -2506,6 +2526,7 @@ pub(crate) mod tests {
                 right: -0.25,
                 qpc: qpc_ns(),
                 clean: false,
+                splice_before: false,
             });
         }
         source.packet(0.5).unwrap();
@@ -2531,6 +2552,7 @@ pub(crate) mod tests {
                     right: 0.01,
                     qpc: 0,
                     clean: false,
+                    splice_before: false,
                 });
             }
             assert_eq!(s.frames.len(), CAPACITY);
@@ -2540,6 +2562,72 @@ pub(crate) mod tests {
         assert_eq!(source.metrics().dropped_frames, (CAPACITY + 100) as u64);
         assert!(source.packet(0.1).unwrap().0.iter().all(|b| *b == 0));
         assert_eq!(source.metrics().underrun_packets, 1);
+    }
+    #[test]
+    fn rebind_splices_at_the_first_new_frame_inside_a_packet() {
+        for rate in [44100, 48000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            feed(&source, 0.25);
+            source.packet(1.0).unwrap(); // Finish the startup fade.
+            let before = source.metrics().transition_count;
+            let join = 23;
+            enqueue(&source, FRAMES + join, 0.25);
+            source.state.lock().unwrap().note_rebind("endpoint_lost");
+            enqueue(&source, FRAMES - join, -0.25);
+            // Both levels are exactly representable as 16-bit PCM.
+            for frame in &mut source.state.lock().unwrap().frames {
+                frame.clean = true;
+            }
+
+            let (old, _) = source.packet(1.0).unwrap();
+            let (joined, _) = source.packet(1.0).unwrap();
+            let code =
+                |frame: usize| i16::from_be_bytes([joined[frame * 4], joined[frame * 4 + 1]]);
+            assert!((i32::from(code(join)) - i32::from(code(join - 1))).abs() <= 2);
+            assert!(old.chunks_exact(2).all(|p| p == 8192i16.to_be_bytes()));
+            assert!((0..join).all(|frame| code(frame) == 8192));
+            let settled = join + rate as usize / 200;
+            assert!((settled..FRAMES).all(|frame| code(frame) == -8192));
+            assert_eq!(source.metrics().transition_count, before + 1);
+            assert_eq!(source.capture_metrics_report().padding.padded_frames, 0);
+        }
+    }
+    #[test]
+    fn queued_rebind_splices_survive_scheduled_silence() {
+        let source = source();
+        feed(&source, 0.25);
+        for sample in [-0.25, 0.25] {
+            source.state.lock().unwrap().note_rebind("silent_probe");
+            feed(&source, sample);
+        }
+        source.silence_packet(1.0).unwrap();
+        let before = source.metrics().transition_count;
+        // One return from missing audio, then a separate splice for each reopen.
+        for added in 1..=3 {
+            source.packet(1.0).unwrap();
+            assert_eq!(source.metrics().transition_count, before + added);
+        }
+    }
+    #[test]
+    fn rebind_at_the_queue_head_reuses_a_resume_or_overflow_splice() {
+        for missing in [false, true] {
+            let source = source();
+            feed(&source, 0.25);
+            source.packet(1.0).unwrap(); // Publish the initial transition count.
+            if !missing {
+                enqueue(&source, 1, 0.25);
+            }
+            source.state.lock().unwrap().note_rebind("silent_probe");
+            // Overflow drops the last old frame, leaving the join at the head.
+            enqueue(&source, if missing { FRAMES } else { CAPACITY }, -0.25);
+            if missing {
+                source.silence_packet(1.0).unwrap();
+            }
+            let before = source.metrics().transition_count;
+            source.packet(1.0).unwrap();
+            assert_eq!(source.metrics().transition_count, before + 1);
+            assert_eq!(source.metrics().dropped_frames, if missing { 0 } else { 1 });
+        }
     }
     #[test]
     fn rebind_keeps_already_encoded_frames_and_only_marks_a_boundary() {
@@ -2552,16 +2640,17 @@ pub(crate) mod tests {
                     right: 0.01,
                     qpc: qpc_ns(),
                     clean: false,
+                    splice_before: false,
                 });
             }
             let queued = s.frames.len();
             let before = s.metrics.discontinuities;
-            assert!(!s.boundary_pending);
+            assert!(!s.rebind_pending);
             s.note_rebind("process_exit");
             // Reopening the capture endpoint must not throw away valid audio.
             assert_eq!(s.frames.len(), queued);
             assert_eq!(s.metrics.dropped_frames, 0);
-            assert!(s.boundary_pending);
+            assert!(s.rebind_pending);
             assert_eq!(s.metrics.discontinuities, before + 1);
             assert_eq!(
                 s.metrics.last_discontinuity.as_deref(),
@@ -2652,6 +2741,7 @@ pub(crate) mod tests {
                     right: value,
                     qpc: qpc_ns(),
                     clean: true,
+                    splice_before: false,
                 });
             }
         }
