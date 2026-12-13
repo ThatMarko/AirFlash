@@ -449,6 +449,27 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         bool CurrentRequest() => _explicitIntent == request.ExplicitIntent && (stillEligible?.Invoke() ?? true);
     }
 
+    public async Task<bool> TryReconnectAsync(SessionSnapshot expected, long explicitIntent, Receiver receiver,
+        AppSettings settings, Func<bool> stillEligible)
+    {
+        if (!receiver.Online || !receiver.Complete) return false;
+        await _serial.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_sync)
+            {
+                if (!OwnsDiscoverySnapshot(expected) || !_manualRecoveryRequired || NeedsCleanup
+                    || _snapshot.State is not (PlaybackState.Preempted or PlaybackState.Error) || !CurrentRequest()) return false;
+            }
+            ValidateStart(receiver, settings);
+            return await StartLockedAsync(receiver, settings, null, "user_reconnect",
+                intent: SessionStartIntent.Manual, automaticRequest: CurrentRequest).ConfigureAwait(false);
+        }
+        finally { _serial.Release(); }
+
+        bool CurrentRequest() => _explicitIntent == explicitIntent && stillEligible();
+    }
+
     private static void ValidateStart(Receiver receiver, AppSettings settings)
     {
         if (!receiver.Complete) throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("All multi-room members must be online.") : L.Get("Both stereo pair members must be online."));
@@ -477,6 +498,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             if (_admissionClosed || _manualRecoveryRequired && intent == SessionStartIntent.Automatic || automaticRequest?.Invoke() == false) return false;
         }
         EnsureMuteReady(settings);
+        var recovery = intent == SessionStartIntent.Manual && automaticRequest is not null ? Snapshot : null;
         log?.Invoke($"Session start reason={reason}; changed_fields={string.Join(",", changedFields ?? [])}");
         await StopLockedAsync().ConfigureAwait(false);
         if (!MuteRecoveryAvailable(settings))
@@ -492,7 +514,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             // Cleanup may have yielded to an explicit command or a change in candidate eligibility.
             if (_admissionClosed || automaticRequest?.Invoke() == false)
             {
-                _receiver = null;
+                _receiver = recovery?.Receiver;
                 epoch = _generation;
             }
             else
@@ -504,7 +526,13 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 _lifetime = lifetime = new();
             }
         }
-        if (lifetime is null) { Publish(epoch, PlaybackState.Idle); return false; }
+        if (lifetime is null)
+        {
+            // A rejected reconnect must leave the ownership failure available for another click.
+            if (recovery is null) Publish(epoch, PlaybackState.Idle);
+            else Publish(epoch, recovery.State, recovery.Message, failure: recovery.Diagnostics?.LastFault);
+            return false;
+        }
         var cancellation = lifetime.Token;
         Publish(epoch, requestPin is null ? PlaybackState.Connecting : PlaybackState.Pairing);
         _work = Task.Run(async () =>
