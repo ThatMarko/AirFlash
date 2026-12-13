@@ -11,8 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - source: reconnect-control
-            commit: 64c1ca1e2a5da7306fc59ed5c965937a378aa74f
+          - source: reconnect
+            commit: 17768421cd9cbff4fa7bda34782fc43f3a3cc2d6
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -63,7 +63,10 @@ jobs:
               'preempted hides reconnect while the receiver is missing',
               'ownership_unconfirmed offers reconnect when the receiver returns',
               'preempted reconnect uses the current address and port',
-              'ownership_unconfirmed reconnect uses the current address and port'
+              'ownership_unconfirmed reconnect uses the current address and port',
+              'ownership_unconfirmed waits for an earlier settings save',
+              'preempted delayed reconnect respects newer pairing',
+              'ownership_unconfirmed delayed reconnect respects receiver absence'
             )
           }
           if ($env:SOURCE -ne 'combined') { return }
