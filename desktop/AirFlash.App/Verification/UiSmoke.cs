@@ -59,6 +59,7 @@ internal static class UiSmoke
                 else
                 {
                     await VerifyNoticeDismissalAsync(checks);
+                    await UiDiscoveryNotices.RunAsync(checks);
                     if (!args.Contains("--ui-notice-smoke")) await UiRegression.RunAsync(checks, directory);
                 }
                 App.WriteOutput(args, new { ok = true, checks, note = "WPF regression with simulated services. Shell tray and physical DPI are outside this run." });

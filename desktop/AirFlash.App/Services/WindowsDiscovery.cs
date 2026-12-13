@@ -47,6 +47,22 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
     public event Action<string>? Failed;
     public event Action<bool>? RunningChanged;
 
+    // Keep Failed for text-only consumers. A successful lookup can retire a
+    // retry notice even if the receiver catalog did not change.
+    internal sealed record Lookup(string Name, string Type, long Epoch, long Token)
+    {
+        public bool SameService(Lookup other) => Name.Equals(other.Name, StringComparison.OrdinalIgnoreCase)
+            && Type.Equals(other.Type, StringComparison.OrdinalIgnoreCase);
+    }
+    internal readonly record struct DiscoveryNotice(string? Message, Lookup? Attempt);
+    internal event Action<DiscoveryNotice>? NoticeChanged;
+
+    internal bool IsCurrent(Lookup lookup)
+    {
+        lock (_sync) return !_disposed && lookup.Epoch == _epoch
+            && _advertised.TryGetValue(lookup.Name, out var ad) && ad.Expires > Now && ad.LastToken == lookup.Token;
+    }
+
     internal WindowsDiscovery(IDnsServiceApi dns, TimeProvider clock,
         Func<IReadOnlyList<DiscoveryAdapter>> adapters, Action<string> log,
         bool enableInfrastructure = false, DiscoveryPolicy? policy = null, Func<bool>? dnsAvailable = null, bool queueNative = false)
@@ -240,7 +256,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
             foreach (var owner in _pending.Values.Where(owner => !owner.HasResult && owner.Deadline <= now).ToArray())
             {
                 FailResolveLocked(owner, now, work);
-                work.Errors.Add(new(L.Format("Receiver resolution timed out: {0}. Discovery will retry with backoff.", owner.Name), owner));
+                work.Errors.Add(new(L.Format("Receiver resolution timed out: {0}. Discovery will retry with backoff.", owner.Name), owner, Retry: true));
             }
             ScheduleLocked(now, work);
         }
@@ -378,14 +394,14 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
             else if (!owner.HasResult && owner.Deadline <= now)
             {
                 FailResolveLocked(owner, now, work);
-                work.Errors.Add(new(L.Format("Receiver resolution timed out: {0}. Discovery will retry with backoff.", owner.Name), owner));
+                work.Errors.Add(new(L.Format("Receiver resolution timed out: {0}. Discovery will retry with backoff.", owner.Name), owner, Retry: true));
             }
             else if (status != 0 || record is null || record.Port is <= 0 or > 65535
                 || string.IsNullOrWhiteSpace(record.Address) || !record.Instance.Equals(owner.Name, StringComparison.OrdinalIgnoreCase)
                 || !record.ServiceType.Equals(owner.Type, StringComparison.OrdinalIgnoreCase))
             {
                 FailResolveLocked(owner, now, work);
-                work.Errors.Add(new(L.Format("Receiver resolution failed: {0}. Discovery will retry with backoff.", owner.Name), owner));
+                work.Errors.Add(new(L.Format("Receiver resolution failed: {0}. Discovery will retry with backoff.", owner.Name), owner, Retry: true));
             }
             else
             {
@@ -399,6 +415,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
                     work.Publish = true;
                 }
                 _records[owner.Name] = new(record, advertisement.Expires);
+                work.Resolution = owner.Attempt;
             }
         }
         Run(work);
@@ -496,7 +513,8 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
         }
         else DispatchNative(work);
         foreach (var message in work.Logs) Log(message);
-        foreach (var error in work.Errors) Report(error.Message, error.Owner, error.AdapterEpoch);
+        foreach (var error in work.Errors) Report(error.Message, error.Owner, error.AdapterEpoch, error.Retry);
+        if (work.Resolution is { } lookup) PublishResolution(lookup);
         if (work.Publish) Publish();
         PublishRunning();
     }
@@ -614,7 +632,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
     private static bool IsOperationFailure(Exception error) => error is Win32Exception or InvalidOperationException
         or DllNotFoundException or EntryPointNotFoundException or BadImageFormatException;
 
-    private void Report(string message, Owner? owner = null, long? adapterEpoch = null)
+    private void Report(string message, Owner? owner = null, long? adapterEpoch = null, bool retry = false)
     {
         try
         {
@@ -636,7 +654,18 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
                     }
                 }
                 InvokeObservers(Failed, message, "failure", Current);
+                InvokeObservers(NoticeChanged, new DiscoveryNotice(message, retry ? owner?.Attempt : null), "notice", Current);
             }
+        }
+        finally { DrainDeferredNative(); }
+    }
+
+    private void PublishResolution(Lookup lookup)
+    {
+        try
+        {
+            lock (_publication)
+                InvokeObservers(NoticeChanged, new DiscoveryNotice(null, lookup), "resolution", () => IsCurrent(lookup));
         }
         finally { DrainDeferredNative(); }
     }
@@ -749,6 +778,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
         public string Type { get; } = type;
         public long Epoch { get; } = epoch;
         public bool Resolve { get; } = resolve;
+        public Lookup Attempt => new(Name, Type, Epoch, Operation.Token);
         public TimeSpan Deadline { get; init; }
         public bool Retired { get; set; }
         public bool HasResult { get; set; }
@@ -759,13 +789,14 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
         public Action<string>? CancellationFailedHandler { get; set; }
         public Action<string>? CallbackFailedHandler { get; set; }
     }
-    private sealed record Failure(string Message, Owner? Owner = null, long? AdapterEpoch = null);
+    private sealed record Failure(string Message, Owner? Owner = null, long? AdapterEpoch = null, bool Retry = false);
     private sealed class Work
     {
         public List<Owner> Starts { get; } = [];
         public List<IDnsServiceOperation> Cancels { get; } = [];
         public List<string> Logs { get; } = [];
         public List<Failure> Errors { get; } = [];
+        public Lookup? Resolution { get; set; }
         public bool Publish { get; set; }
     }
 }
