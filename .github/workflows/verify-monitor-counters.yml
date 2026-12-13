@@ -11,10 +11,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - source: cleanup
-            commit: 93e05fa409d1db8c965c300b41de50b6d064fbbb
+          - source: quit-control
+            commit: ae6702625f763315b3608b37b1a279b23f09c68f
+          - source: quit
+            commit: ae6702625f763315b3608b37b1a279b23f09c68f
           - source: combined
-            commit: c40c9fb7cbab5e0eeda66a4e73d0908f0701eadf
+            commit: d61f082107dffbcc5ca95ad8f7314a104e4f4a1f
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -30,8 +32,16 @@ jobs:
         shell: pwsh
         env:
           EXPECTED_COMMIT: ${{ matrix.commit }}
+          SOURCE: ${{ matrix.source }}
         run: |
           if ((git rev-parse HEAD) -cne $env:EXPECTED_COMMIT) { throw 'Unexpected source' }
+          if ($env:SOURCE -eq 'quit-control') {
+            if ((git rev-parse 'HEAD^') -cne 'c5a71868317bde2dcb1794a9caaec8518cf8dac1') { throw 'Unexpected control' }
+            git restore --source=HEAD^ -- AirFlash.App/ViewModels/AppViewModel.cs
+            if ($LASTEXITCODE -or (git diff --name-only 'HEAD^') -cne 'desktop/AirFlash.App/Verification/UiAutomaticAdmission.cs') {
+              throw 'Only the new regression should differ from the original PR'
+            }
+          }
           dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet test AirFlash.Tests/AirFlash.Tests.csproj --no-build -c Release
@@ -53,6 +63,13 @@ jobs:
             try {
               if (!$p.WaitForExit(180000)) { $p.Kill(); throw "$mode timed out" }
               $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+              if ($env:SOURCE -eq 'quit-control') {
+                if ($p.ExitCode -eq 0 -or $result.ok -ne $false -or $result.error -notlike '*Quit lost Apply queued behind a volume save.*') {
+                  throw "Expected the queued Apply regression on c5a7186. Got: $($result.error)"
+                }
+                Write-Host 'Reproduced lost queued Apply on c5a7186'
+                return
+              }
               if ($p.ExitCode -ne 0 -or $result.ok -ne $true -or $result.checks.Count -lt 5) { throw "$mode $language failed: $($result.error)" }
               foreach ($check in $expected) {
                 if ($result.checks -cnotcontains $check) { throw "Missing assertion: $check" }
@@ -60,6 +77,16 @@ jobs:
               Write-Host "$mode $language passed $($result.checks.Count) checks"
             } finally { $p.Dispose() }
           }
+          foreach ($language in @('en-US','zh-CN')) {
+            Test-Smoke 'automatic-admission' $language @(
+              'Stop before-apply preserved the newer intent; engine starts=2.',
+              'Stop during-save preserved the newer intent; engine starts=1.',
+              'Quit preserves the pending save and Stop without admitting replacement playback',
+              'Quit preserves Apply queued behind a volume save without restarting playback',
+              'Quit during receiver cleanup preserves the last admitted receiver'
+            )
+          }
+          if ($env:SOURCE -ne 'combined') { return }
           $checks = @(
             'cleanup retains the offline receiver without restarting it',
             'a group edit saves without consuming the pending cleanup retry',
@@ -82,15 +109,6 @@ jobs:
             Test-Smoke 'sound-glow' $language @()
           }
           Test-Smoke 'regression' 'en-US' @()
-          if ($env:SOURCE -ne 'combined') { return }
-          foreach ($language in @('en-US','zh-CN')) {
-            Test-Smoke 'automatic-admission' $language @(
-              'Stop before-apply preserved the newer intent; engine starts=2.',
-              'Stop during-save preserved the newer intent; engine starts=1.',
-              'Quit preserves the pending save and Stop without admitting replacement playback',
-              'Quit during receiver cleanup preserves the last admitted receiver'
-            )
-          }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'pairing-hint' $language @(
               'retry details show the current failure without stale pairing guidance',
