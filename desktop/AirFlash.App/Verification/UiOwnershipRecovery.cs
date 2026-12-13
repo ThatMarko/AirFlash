@@ -15,7 +15,7 @@ internal static class UiOwnershipRecovery
             var settings = store.Load(); settings.AutoConnectOnDiscover = true;
             settings.ForceReconnect = true; settings.MuteWhileStreaming = true; store.Save(settings);
             var receiver = new Receiver("ownership-test", "Ownership test", "192.0.2.10");
-            var discovery = new MockDiscovery { Items = [receiver] }; var audio = new MockAudio(); var engine = new MockFactory();
+            var discovery = new MockDiscovery { Items = [receiver] }; var audio = new MockAudio(); var engine = new MockFactory { PeriodicMetrics = false };
             await using var app = new AppViewModel(store, discovery, new MockAutostart(), audio, engine, Application.Current.Dispatcher);
             app.SetPanelVisible(true); app.Start(); await app.Startup;
             await app.TryAutoConnectAsync();
@@ -34,10 +34,29 @@ internal static class UiOwnershipRecovery
             await app.ApplyAsync(baseline, draft); discovery.Publish(); await app.TryAutoConnectAsync();
             Check(engine.CreatedCount == 1 && app.CanReconnect,
                 code + " survives rediscovery and automatic-connection settings refresh", checks);
+
+            var notified = false;
+            app.PropertyChanged += (_, args) => notified |= args.PropertyName == nameof(app.CanReconnect);
+            discovery.Items = [];
+            discovery.Publish();
+            await Until(() => !app.AllReceivers.Any(r => r.Online));
+            Check(notified && !app.CanReconnect && !app.ReconnectCommand.CanExecute(null),
+                code + " hides reconnect while the receiver is missing", checks);
+
+            var moved = receiver with { Address = "192.0.2.11", Port = 7001 };
+            notified = false;
+            discovery.Items = [moved];
+            discovery.Publish();
+            await Until(() => app.AllReceivers.Any(r => r.Online && r.Port == moved.Port));
+            Check(notified && app.CanReconnect && app.ReconnectCommand.CanExecute(null),
+                code + " offers reconnect when the receiver returns", checks);
             app.ReconnectCommand.Execute(null);
             await Until(() => engine.CreatedCount == 2 && app.Snapshot.State == PlaybackState.Streaming);
-            Check(engine.Commands.Last(c => c.Text("command") == "start").GetProperty("params").Text("intent") == "manual"
-                && !app.CanReconnect, code + " resumes only through manual reconnect", checks);
+            var start = engine.Commands.Last(c => c.Text("command") == "start").GetProperty("params");
+            Check(start.Text("intent") == "manual" && !app.CanReconnect, code + " resumes only through manual reconnect", checks);
+            var peer = start.GetProperty("peers").EnumerateArray().Single();
+            Check(peer.Text("host") == moved.Address && peer.GetProperty("port").GetInt32() == moved.Port,
+                code + " reconnect uses the current address and port", checks);
         }
     }
     private static void Check(bool condition, string name, List<string> checks)
