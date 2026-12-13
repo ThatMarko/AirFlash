@@ -11,10 +11,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - source: quit
-            commit: c5a71868317bde2dcb1794a9caaec8518cf8dac1
-          - source: combined
-            commit: f518794c1ce2e16def8f24af43973803e5c85e9a
+          - source: reconnect-control
+            commit: 64c1ca1e2a5da7306fc59ed5c965937a378aa74f
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -60,6 +58,15 @@ jobs:
               Write-Host "$mode $language passed $($result.checks.Count) checks"
             } finally { $p.Dispose() }
           }
+          foreach ($language in @('en-US','zh-CN')) {
+            Test-Smoke 'ownership' $language @(
+              'preempted hides reconnect while the receiver is missing',
+              'ownership_unconfirmed offers reconnect when the receiver returns',
+              'preempted reconnect uses the current address and port',
+              'ownership_unconfirmed reconnect uses the current address and port'
+            )
+          }
+          if ($env:SOURCE -ne 'combined') { return }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'automatic-admission' $language @(
               'Stop before-apply preserved the newer intent; engine starts=2.',
