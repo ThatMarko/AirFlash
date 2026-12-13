@@ -1,5 +1,23 @@
 # Focused fork branches
 
+## Five independent fork branches · December 13, 2026
+
+Each branch has one implementation and test commit directly on [upstream f5d74067](https://github.com/Ding-Kyoma/AirFlash/commit/f5d74067ac68b6a8921c691e0096abc8bb239f6e). These changes are prepared for separate reviews. They have no upstream PRs yet. The comparison runs marked **Control** deliberately exercise the earlier runtime and fail at the expected assertions. The endpoint control exposes the existing handler to the mock harness.
+
+| Branch and tested head | Behavior | Hosted Windows evidence |
+|---|---|---|
+| [`codex/fix-capture-rebind-splice`](https://github.com/ThatMarko/AirFlash/commit/4b4a67a05c4e48ff6740882dd4339fcdac558acd) · `4b4a67a0` | Start smoothing at the first new sample after an endpoint reopens, including mid-packet. | [Control](https://github.com/ThatMarko/AirFlash/actions/runs/49150308681) · [408 Rust, 1,034 Core](https://github.com/ThatMarko/AirFlash/actions/runs/49150320447) |
+| [`codex/fix-ownership-probe-signals`](https://github.com/ThatMarko/AirFlash/commit/9eac23ea5060702045a60014626cfb2ff5a70c64) · `9eac23ea` | Keep new receiver loss signals pending when an older probe reports success. | [Control](https://github.com/ThatMarko/AirFlash/actions/runs/49150308681) · [406 Rust, 1,034 Core](https://github.com/ThatMarko/AirFlash/actions/runs/49150332869) |
+| [`codex/fix-saved-volume-apply`](https://github.com/ThatMarko/AirFlash/commit/a2abd34f19b6b87b51070f28e41ecd99da73603c) · `a2abd34f` | Apply a saved gain in stream order without repeating an identity save. | [Control](https://github.com/ThatMarko/AirFlash/actions/runs/49150591042) · [1,038 Core, 352 desktop checks per language](https://github.com/ThatMarko/AirFlash/actions/runs/49151062865) |
+| [`codex/fix-endpoint-change-owner`](https://github.com/ThatMarko/AirFlash/commit/c12a7aab6fdd2ea81d90399669c08ae34565f822) · `c12a7aab` | Reject stale default endpoint work across Pair and Stop. Use the current transport for a valid restart. | [Control](https://github.com/ThatMarko/AirFlash/actions/runs/49151031971) · [1,039 Core, 17 ownership checks per language](https://github.com/ThatMarko/AirFlash/actions/runs/49151485626) |
+| [`codex/fix-resolve-notice-recovery`](https://github.com/ThatMarko/AirFlash/commit/82b6ed5767820950fe88228aca0d844ddf86a4b2) · `82b6ed57` | Clear the matching retry notice on successful resolution even when the receiver data is unchanged. | [Control](https://github.com/ThatMarko/AirFlash/actions/runs/49150497928) · [1,037 Core, 14 notice checks per language](https://github.com/ThatMarko/AirFlash/actions/runs/49150727006) |
+
+Both native runs included Clippy and a Release build. Two Rust tests were ignored per run. The counts exclude a nested child-process result. The desktop scenarios used English and Simplified Chinese. The tests used simulated services, synthetic samples and loopback fixtures. They establish neither audible performance nor real receiver reliability.
+
+All 60 pairings involving a new branch and either another new branch or one of #101–110 produced matching trees in both orders. Three orders of the five changes produced tree `e8c2c629`. Integrating them with the ten open heads produced `67852eeb`. The integration branch is for testing only. [Five together](https://github.com/ThatMarko/AirFlash/actions/runs/49151526293) · [All fifteen on Windows](https://github.com/ThatMarko/AirFlash/actions/runs/49151529735) · [Native and synthetic DNS](https://github.com/ThatMarko/AirFlash/actions/runs/49151532244)
+
+The current batch covers the volume, endpoint and retry notice cases identified below. Recheck each branch against the latest upstream before submission.
+
 ## Review queue · December 13, 2026
 
 Upstream merged all 30 focused submissions from #71 through #100. [CI passed on the latest upstream commit](https://github.com/Ding-Kyoma/AirFlash/actions/runs/48984485348), [f5d74067](https://github.com/Ding-Kyoma/AirFlash/commit/f5d74067ac68b6a8921c691e0096abc8bb239f6e). [Issue #56](https://github.com/Ding-Kyoma/AirFlash/issues/56) records the original acceptance goals. Its check marks describe the earlier combined build. [PR #57](https://github.com/Ding-Kyoma/AirFlash/pull/57) closed without merging. The five fixes below started independently at 891cc207 and merged on December 12.
