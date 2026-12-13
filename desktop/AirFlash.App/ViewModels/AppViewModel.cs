@@ -386,7 +386,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         }
         catch (Exception error) { ShowError(error); }
     }
-    private async Task OnEndpointsChangedAsync()
+    internal async Task OnEndpointsChangedAsync()
     {
         if (_closing || _resetting) return;
         var intent = _playIntent;
