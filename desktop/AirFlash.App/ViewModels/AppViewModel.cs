@@ -36,6 +36,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private AppSettings _settings;
     private SessionSnapshot _snapshot = new(PlaybackState.Idle);
     private string _notice = "";
+    private WindowsDiscovery.Lookup? _noticeLookup;
     private bool _noticeDismissed;
     private bool _volumeDirty, _autoSuppressed, _closing;
     private string? _defaultEndpoint;
@@ -62,15 +63,18 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public string Notice
     {
         get => _notice;
-        private set
-        {
-            if (_notice == value) return;
-            _notice = value;
-            _noticeDismissed = false;
-            Notify();
-            Notify(nameof(ErrorDetails));
-            RefreshNoticeBanner();
-        }
+        private set => SetNotice(value);
+    }
+    private void SetNotice(string value, WindowsDiscovery.Lookup? lookup = null)
+    {
+        // A replacement may have identical text but a different source.
+        _noticeLookup = lookup;
+        if (_notice == value) return;
+        _notice = value;
+        _noticeDismissed = false;
+        Notify(nameof(Notice));
+        Notify(nameof(ErrorDetails));
+        RefreshNoticeBanner();
     }
     public bool HasNotice => !_noticeDismissed && !string.IsNullOrWhiteSpace(Notice);
     public RelayCommand DismissNoticeCommand { get; }
@@ -249,7 +253,15 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             BeginEligibilityChange();
             _dispatcher.BeginInvoke(() => OnDiscovered(list));
         };
-        _discovery.Failed += message => _dispatcher.BeginInvoke(() => ShowError(new IOException(message)));
+        if (_discovery is WindowsDiscovery windows)
+            windows.NoticeChanged += notice => _dispatcher.BeginInvoke(() =>
+            {
+                if (_closing || notice.Attempt is { } lookup && !windows.IsCurrent(lookup)) return;
+                if (notice.Message is { } message) SetNotice(message, notice.Attempt);
+                else if (_noticeLookup is { } failed && notice.Attempt is { } success && failed.SameService(success))
+                    Notice = "";
+            });
+        else _discovery.Failed += message => _dispatcher.BeginInvoke(() => ShowError(new IOException(message)));
         _discovery.RunningChanged += running => _dispatcher.BeginInvoke(() =>
         {
             if (_closing) return;
