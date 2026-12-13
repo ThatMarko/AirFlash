@@ -11,8 +11,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - source: reconnect
-            commit: 17768421cd9cbff4fa7bda34782fc43f3a3cc2d6
+          - source: cleanup
+            commit: 93e05fa409d1db8c965c300b41de50b6d064fbbb
+          - source: combined
+            commit: c40c9fb7cbab5e0eeda66a4e73d0908f0701eadf
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -58,8 +60,14 @@ jobs:
               Write-Host "$mode $language passed $($result.checks.Count) checks"
             } finally { $p.Dispose() }
           }
-          foreach ($language in @('en-US','zh-CN')) {
-            Test-Smoke 'ownership' $language @(
+          $checks = @(
+            'cleanup retains the offline receiver without restarting it',
+            'a group edit saves without consuming the pending cleanup retry',
+            'the panel offers Stop and the engine cleanup hint',
+            'one Stop retries cleanup and releases the offline row'
+          )
+          if ($env:SOURCE -eq 'combined') {
+            $checks += @(
               'preempted hides reconnect while the receiver is missing',
               'ownership_unconfirmed offers reconnect when the receiver returns',
               'preempted reconnect uses the current address and port',
@@ -69,6 +77,11 @@ jobs:
               'ownership_unconfirmed delayed reconnect respects receiver absence'
             )
           }
+          foreach ($language in @('en-US','zh-CN')) {
+            Test-Smoke 'ownership' $language $checks
+            Test-Smoke 'sound-glow' $language @()
+          }
+          Test-Smoke 'regression' 'en-US' @()
           if ($env:SOURCE -ne 'combined') { return }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'automatic-admission' $language @(
@@ -78,7 +91,6 @@ jobs:
               'Quit during receiver cleanup preserves the last admitted receiver'
             )
           }
-          if ($env:SOURCE -eq 'quit') { return }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'pairing-hint' $language @(
               'retry details show the current failure without stale pairing guidance',
