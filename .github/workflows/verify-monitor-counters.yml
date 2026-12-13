@@ -11,12 +11,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - source: quit-control
+          - source: delayed-control
             commit: ae6702625f763315b3608b37b1a279b23f09c68f
+          - source: delayed-current
+            commit: 830c4ae15e17f3ac6eb5854d6b383333182990e8
           - source: quit
-            commit: ae6702625f763315b3608b37b1a279b23f09c68f
+            commit: 830c4ae15e17f3ac6eb5854d6b383333182990e8
           - source: combined
-            commit: d61f082107dffbcc5ca95ad8f7314a104e4f4a1f
+            commit: aad80084b81ecf550542a9ad4cad1b053f8c8dde
     timeout-minutes: 16
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
@@ -35,12 +37,22 @@ jobs:
           SOURCE: ${{ matrix.source }}
         run: |
           if ((git rev-parse HEAD) -cne $env:EXPECTED_COMMIT) { throw 'Unexpected source' }
-          if ($env:SOURCE -eq 'quit-control') {
-            if ((git rev-parse 'HEAD^') -cne 'c5a71868317bde2dcb1794a9caaec8518cf8dac1') { throw 'Unexpected control' }
-            git restore --source=HEAD^ -- AirFlash.App/ViewModels/AppViewModel.cs
-            if ($LASTEXITCODE -or (git diff --name-only 'HEAD^') -cne 'desktop/AirFlash.App/Verification/UiAutomaticAdmission.cs') {
-              throw 'Only the new regression should differ from the original PR'
-            }
+          # Only the two timing controls hold notifications until the automatic request returns.
+          # The standalone and combined builds use the exact sources without this hook.
+          if ($env:SOURCE -like 'delayed-*') {
+            $path = 'AirFlash.App/ViewModels/AppViewModel.cs'
+            $source = Get-Content -LiteralPath $path -Raw
+            $old = 'private void SessionChanged(SessionSnapshot snapshot) => _dispatcher.BeginInvoke(() => ApplySessionSnapshot(snapshot));'
+            if (!$source.Contains($old)) { throw 'Missing session observer' }
+            $new = 'internal Task PresentationGate { get; set; } = Task.CompletedTask; private async void SessionChanged(SessionSnapshot snapshot) { await PresentationGate; _ = _dispatcher.BeginInvoke(() => ApplySessionSnapshot(snapshot)); }'
+            Set-Content -LiteralPath $path -Value ($source.Replace($old,$new)) -NoNewline
+            $path = 'AirFlash.App/Verification/UiRegression.cs'
+            $source = (Get-Content -LiteralPath $path -Raw).Replace("`r`n","`n")
+            $marker = 'discovery.Publish(); await Until(() => app.AllReceivers.Any(r => r.Id == alternative.Id));'
+            $old = $marker + "`n        await app.TryAutoConnectAsync();"
+            if (!$source.Contains($old)) { throw 'Missing alternative admission' }
+            $new = $marker + ' var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously); app.PresentationGate = release.Task; try { await app.TryAutoConnectAsync(); } finally { release.TrySetResult(); }'
+            Set-Content -LiteralPath $path -Value ($source.Replace($old,$new)) -NoNewline
           }
           dotnet build AirFlash.sln -c Release -p:RestoreLockedMode=true
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -63,11 +75,11 @@ jobs:
             try {
               if (!$p.WaitForExit(180000)) { $p.Kill(); throw "$mode timed out" }
               $result = Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-              if ($env:SOURCE -eq 'quit-control') {
-                if ($p.ExitCode -eq 0 -or $result.ok -ne $false -or $result.error -notlike '*Quit lost Apply queued behind a volume save.*') {
-                  throw "Expected the queued Apply regression on c5a7186. Got: $($result.error)"
+              if ($env:SOURCE -eq 'delayed-control') {
+                if ($p.ExitCode -eq 0 -or $result.ok -ne $false -or $result.error -notlike '*an attempted preferred receiver leaves an eligible alternative available for automatic playback*') {
+                  throw "Expected a stale snapshot in the old fixture. Got: $($result.error)"
                 }
-                Write-Host 'Reproduced lost queued Apply on c5a7186'
+                Write-Host 'Reproduced the stale Error assertion with delayed presentation'
                 return
               }
               if ($p.ExitCode -ne 0 -or $result.ok -ne $true -or $result.checks.Count -lt 5) { throw "$mode $language failed: $($result.error)" }
@@ -77,6 +89,11 @@ jobs:
               Write-Host "$mode $language passed $($result.checks.Count) checks"
             } finally { $p.Dispose() }
           }
+          Test-Smoke 'regression' 'en-US' @(
+            'an attempted preferred receiver leaves an eligible alternative available for automatic playback',
+            'each eligible receiver is attempted only once'
+          )
+          if ($env:SOURCE -like 'delayed-*') { return }
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'automatic-admission' $language @(
               'Stop before-apply preserved the newer intent; engine starts=2.',
@@ -108,7 +125,6 @@ jobs:
             Test-Smoke 'ownership' $language $checks
             Test-Smoke 'sound-glow' $language @()
           }
-          Test-Smoke 'regression' 'en-US' @()
           foreach ($language in @('en-US','zh-CN')) {
             Test-Smoke 'pairing-hint' $language @(
               'retry details show the current failure without stale pairing guidance',
