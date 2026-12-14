@@ -64,6 +64,7 @@ const REBIND_STORM_WINDOW: Duration = Duration::from_secs(60);
 const REBIND_STORM_COUNT: usize = 3;
 const STORM_WARNING_GAP: Duration = Duration::from_secs(300);
 const WARNING_QUEUE_CAP: usize = 16;
+const QUEUE_CAPACITY_MS: usize = 60;
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -267,6 +268,17 @@ impl State {
         self.metrics.discontinuities += 1;
         self.metrics.last_discontinuity = Some(reason.into());
     }
+    fn trim_to_target(&mut self, cutoff: u64) -> bool {
+        let before = self.frames.len();
+        while self.frames.len() > self.target
+            || self.frames.front().is_some_and(|frame| frame.qpc < cutoff)
+        {
+            self.frames.pop_front();
+        }
+        let dropped = before - self.frames.len();
+        self.metrics.dropped_frames += dropped as u64;
+        dropped != 0
+    }
     fn warn(&mut self, warning: CaptureWarning) {
         if self.warnings.len() == WARNING_QUEUE_CAP {
             self.warnings.pop_front();
@@ -334,7 +346,7 @@ impl Loopback {
         equalizer: crate::equalizer::Control,
         bit_exact: bool,
     ) -> Result<Self> {
-        let capacity = rate as usize * 60 / 1000;
+        let capacity = rate as usize * QUEUE_CAPACITY_MS / 1000;
         let queue_target = rate as usize * 20 / 1000;
         let state = Arc::new(Mutex::new(State {
             splice: crate::continuity::Splice::new(rate),
@@ -430,18 +442,39 @@ impl Loopback {
         Ok(s.frames.len() >= s.target)
     }
     pub fn packet(&self, gain: f32) -> Result<(Vec<u8>, Option<u64>)> {
-        self.packet_inner(gain, false)
+        self.packet_inner(gain, false, None)
+    }
+    pub(crate) fn first_live_packet(&self, gain: f32, now: u64) -> Result<(Vec<u8>, Option<u64>)> {
+        self.packet_inner(gain, false, Some(now))
     }
     pub fn silence_packet(&self, gain: f32) -> Result<(Vec<u8>, Option<u64>)> {
-        self.packet_inner(gain, true)
+        self.packet_inner(gain, true, None)
     }
-    fn packet_inner(&self, gain: f32, force_silence: bool) -> Result<(Vec<u8>, Option<u64>)> {
+    fn packet_inner(
+        &self,
+        gain: f32,
+        force_silence: bool,
+        start_qpc: Option<u64>,
+    ) -> Result<(Vec<u8>, Option<u64>)> {
         let mut s = self.state.lock().unwrap();
         if let Some((sequence, prepared)) = self.equalizer_control.latest() {
             s.equalizer.update(sequence, prepared);
         }
         if let Some(e) = &s.error {
             anyhow::bail!("capture stopped: {e}");
+        }
+        // Capture keeps running during setup. Start with a target-sized tail,
+        // never replaying samples older than the entire queue if capture stopped.
+        // Trim and pull under one lock so no burst can refill the gap in between.
+        if let Some(start) = start_qpc {
+            let cutoff = start.saturating_sub(QUEUE_CAPACITY_MS as u64 * 1_000_000);
+            if s.trim_to_target(cutoff) {
+                // An empty queue already transitions to missing audio below.
+                if !s.frames.is_empty() {
+                    s.boundary_pending = true;
+                }
+                s.metrics.last_discontinuity = Some("startup_trim".into());
+            }
         }
         let mut out = Vec::with_capacity(FRAMES * 4);
         let mut marker = None;
@@ -516,11 +549,7 @@ impl Loopback {
     pub fn discard_stale(&self) {
         let mut s = self.state.lock().unwrap();
         let cutoff = qpc_ns().saturating_sub(20_000_000);
-        while s.frames.front().is_some_and(|frame| frame.qpc < cutoff) || s.frames.len() > s.target
-        {
-            s.frames.pop_front();
-            s.metrics.dropped_frames += 1;
-        }
+        s.trim_to_target(cutoff);
         s.boundary_pending = true;
         s.metrics.last_discontinuity = Some("scheduler_recovery".into());
     }
@@ -2269,6 +2298,68 @@ pub(crate) mod tests {
                 clean: false,
             });
         }
+    }
+    #[test]
+    fn first_live_packet_keeps_only_the_newest_target_after_setup() {
+        for rate in [44_100, 48_000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            let target = rate as usize * 20 / 1000;
+            let capacity = rate as usize * 60 / 1000;
+            enqueue(&source, capacity - target, -0.25);
+            enqueue(&source, target, 0.25);
+            let now = source.last_audio();
+            let (pcm, _) = source.first_live_packet(1.0, now).unwrap();
+            let last = i16::from_be_bytes(pcm[pcm.len() - 2..].try_into().unwrap());
+            assert!((8190..=8194).contains(&last), "played old PCM: {last}");
+            assert_eq!(source.depth().0, target - FRAMES);
+            assert_eq!(source.metrics().dropped_frames, (capacity - target) as u64);
+            assert_eq!(source.metrics().underrun_packets, 0);
+
+            // Once sending, ordinary pulls must not trim a burst above the target.
+            enqueue(&source, FRAMES * 2, -0.25);
+            source.packet(1.0).unwrap();
+            assert_eq!(source.depth().0, target);
+            assert_eq!(source.metrics().dropped_frames, (capacity - target) as u64);
+        }
+    }
+    #[test]
+    fn a_new_live_timeline_discards_aged_audio_even_below_the_target() {
+        for rate in [44_100, 48_000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            enqueue(&source, FRAMES, -0.25);
+            let now = source.last_audio() + 100_000_000;
+            let (pcm, marker) = source.first_live_packet(1.0, now).unwrap();
+            assert_eq!(marker, None);
+            assert!(pcm.iter().all(|&byte| byte == 0));
+            assert_eq!(source.metrics().dropped_frames, FRAMES as u64);
+            assert_eq!(
+                source.capture_metrics_report().padding.padded_frames,
+                FRAMES as u64
+            );
+
+            enqueue(&source, FRAMES, 0.25);
+            let fresh = source.last_audio();
+            let (_, marker) = source.first_live_packet(1.0, fresh + 20_000_000).unwrap();
+            assert_eq!(marker, Some(fresh));
+            assert_eq!(source.metrics().dropped_frames, FRAMES as u64);
+            assert_eq!(source.metrics().underrun_packets, 1);
+        }
+    }
+    #[test]
+    fn trimming_on_resume_splices_from_the_previous_output_only_when_needed() {
+        let source = source();
+        enqueue(&source, FRAMES, -0.25);
+        source.packet(1.0).unwrap();
+        let before = source.metrics().transition_count;
+        let target = source.state.lock().unwrap().target;
+        enqueue(&source, target + 1, 0.25);
+        let (pcm, _) = source.first_live_packet(1.0, source.last_audio()).unwrap();
+        let start = i16::from_be_bytes(pcm[..2].try_into().unwrap());
+        assert!((-8194..=-8190).contains(&start));
+        assert_eq!(source.metrics().transition_count, before + 1);
+        source.first_live_packet(1.0, source.last_audio()).unwrap();
+        assert_eq!(source.metrics().transition_count, before + 1);
+        assert_eq!(source.metrics().dropped_frames, 1);
     }
     #[test]
     fn padding_counts_missing_output_frames_at_both_rates() {
