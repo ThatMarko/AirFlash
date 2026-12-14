@@ -1,5 +1,21 @@
 # Focused fork branches
 
+## Audio and latency · December 13, 2026
+
+Five independent changes start at [upstream f5d74067](https://github.com/Ding-Kyoma/AirFlash/commit/f5d74067ac68b6a8921c691e0096abc8bb239f6e). They are on the fork for review. None has an upstream PR. Together with the five earlier branches and ten open PRs, these make 20 changes under consideration.
+
+| Scope | Compare against upstream | Commit | Hosted Windows |
+| --- | --- | --- | --- |
+| Capture gaps and final fades | [`codex/fix-concealment-tail`](https://github.com/ThatMarko/AirFlash/compare/f5d74067ac68b6a8921c691e0096abc8bb239f6e...1097db86291e7599dbb17146af7c82918510f616) | [`1097db86`](https://github.com/ThatMarko/AirFlash/commit/1097db86291e7599dbb17146af7c82918510f616) | [407 Rust, 1,034 Core](https://github.com/ThatMarko/AirFlash/actions/runs/49207450407) |
+| PCM16 clock corrections | [`codex/fix-pcm-slip-window`](https://github.com/ThatMarko/AirFlash/compare/f5d74067ac68b6a8921c691e0096abc8bb239f6e...f01995f4083846a07055aae87705b31f4cec8c62) | [`f01995f4`](https://github.com/ThatMarko/AirFlash/commit/f01995f4083846a07055aae87705b31f4cec8c62) | [407 Rust, 1,034 Core](https://github.com/ThatMarko/AirFlash/actions/runs/49207450523) |
+| Startup and resume queue depth | [`codex/fix-capture-startup-depth`](https://github.com/ThatMarko/AirFlash/compare/f5d74067ac68b6a8921c691e0096abc8bb239f6e...953cefa9f78017ad34f153b57862b0db72d18192) | [`953cefa9`](https://github.com/ThatMarko/AirFlash/commit/953cefa9f78017ad34f153b57862b0db72d18192) | [408 Rust, 1,034 Core](https://github.com/ThatMarko/AirFlash/actions/runs/49207518307) |
+| RTP repair deadlines | [`codex/fix-rtp-group-retention`](https://github.com/ThatMarko/AirFlash/compare/f5d74067ac68b6a8921c691e0096abc8bb239f6e...ba846a1c05ae8fb99710b95be7db3a71088171de) | [`ba846a1c`](https://github.com/ThatMarko/AirFlash/commit/ba846a1c05ae8fb99710b95be7db3a71088171de) | [407 Rust, 1,034 Core](https://github.com/ThatMarko/AirFlash/actions/runs/49207451890) |
+| Buffered transport health | [`codex/fix-buffered-media-health`](https://github.com/ThatMarko/AirFlash/compare/f5d74067ac68b6a8921c691e0096abc8bb239f6e...6fef770ff9c593422b67f8994712c10598c4e2b1) | [`6fef770f`](https://github.com/ThatMarko/AirFlash/commit/6fef770ff9c593422b67f8994712c10598c4e2b1) | [406 Rust, 1,034 Core](https://github.com/ThatMarko/AirFlash/actions/runs/49207451244) |
+
+The [control run](https://github.com/ThatMarko/AirFlash/actions/runs/49207193785) reproduced nine failures with the prior behavior. Its startup wrapper delegates to the unchanged packet pull. The ringing EQ test measured a 7,286-code jump at 44.1 kHz. The fix kept that transition below 330 codes at both rates. Startup discards excess queued frames once per live transport. The PCM correction applies to the direct path. The two transport changes cover extended group deadlines and completed buffered TCP writes respectively.
+
+All 190 pairs merged in both orders with matching trees. The [five audio fixes](https://github.com/ThatMarko/AirFlash/actions/runs/49207718961) passed 415 Rust and 1,034 Core tests. [All 20 together](https://github.com/ThatMarko/AirFlash/actions/runs/49207618116) passed 424 Rust and 1,085 Core tests. Each run excluded two ignored Rust tests and passed Clippy and the Release build. These are synthetic and loopback results. They leave real receiver performance, acoustic latency and the cause of intermittent crackling open. The combined branch is for validation only.
+
 ## Five independent fork branches · December 13, 2026
 
 Each branch has one implementation and test commit directly on [upstream f5d74067](https://github.com/Ding-Kyoma/AirFlash/commit/f5d74067ac68b6a8921c691e0096abc8bb239f6e). These changes are prepared for separate reviews. They have no upstream PRs yet. The comparison runs marked **Control** deliberately exercise the earlier runtime and fail at the expected assertions. The endpoint control exposes the existing handler to the mock harness.
