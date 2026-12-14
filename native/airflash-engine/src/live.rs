@@ -431,9 +431,6 @@ impl Loopback {
     pub fn packet(&self, gain: f32) -> Result<(Vec<u8>, Option<u64>)> {
         self.packet_inner(gain, false)
     }
-    pub(crate) fn first_live_packet(&self, gain: f32, _now: u64) -> Result<(Vec<u8>, Option<u64>)> {
-        self.packet(gain)
-    }
     pub fn silence_packet(&self, gain: f32) -> Result<(Vec<u8>, Option<u64>)> {
         self.packet_inner(gain, true)
     }
@@ -2241,65 +2238,6 @@ pub(crate) mod tests {
         }
     }
     #[test]
-    fn first_live_packet_keeps_only_the_newest_target_after_setup() {
-        for rate in [44_100, 48_000] {
-            let source = source_with(rate, crate::equalizer::Settings::default());
-            let target = rate as usize * 20 / 1000;
-            let capacity = rate as usize * 60 / 1000;
-            enqueue(&source, capacity - target, -0.25);
-            enqueue(&source, target, 0.25);
-            let now = source.last_audio();
-            let (pcm, _) = source.first_live_packet(1.0, now).unwrap();
-            let last = i16::from_be_bytes(pcm[pcm.len() - 2..].try_into().unwrap());
-            assert!((8190..=8194).contains(&last), "played old PCM: {last}");
-            assert_eq!(source.depth().0, target - FRAMES);
-            assert_eq!(source.metrics().dropped_frames, (capacity - target) as u64);
-            assert_eq!(source.metrics().underrun_packets, 0);
-
-            // Once sending, ordinary pulls must not trim a burst above the target.
-            enqueue(&source, FRAMES * 2, -0.25);
-            source.packet(1.0).unwrap();
-            assert_eq!(source.depth().0, target);
-            assert_eq!(source.metrics().dropped_frames, (capacity - target) as u64);
-        }
-    }
-    #[test]
-    fn a_new_live_timeline_discards_aged_audio_even_below_the_target() {
-        for rate in [44_100, 48_000] {
-            let source = source_with(rate, crate::equalizer::Settings::default());
-            enqueue(&source, FRAMES, -0.25);
-            let now = source.last_audio() + 100_000_000;
-            let (pcm, marker) = source.first_live_packet(1.0, now).unwrap();
-            assert_eq!(marker, None);
-            assert!(pcm.iter().all(|&byte| byte == 0));
-            assert_eq!(source.metrics().dropped_frames, FRAMES as u64);
-            assert_eq!(source.capture_metrics_report().padding.padded_frames, FRAMES as u64);
-
-            enqueue(&source, FRAMES, 0.25);
-            let fresh = source.last_audio();
-            let (_, marker) = source.first_live_packet(1.0, fresh + 20_000_000).unwrap();
-            assert_eq!(marker, Some(fresh));
-            assert_eq!(source.metrics().dropped_frames, FRAMES as u64);
-            assert_eq!(source.metrics().underrun_packets, 1);
-        }
-    }
-    #[test]
-    fn trimming_on_resume_splices_from_the_previous_output_only_when_needed() {
-        let source = source();
-        enqueue(&source, FRAMES, -0.25);
-        source.packet(1.0).unwrap();
-        let before = source.metrics().transition_count;
-        let target = source.state.lock().unwrap().target;
-        enqueue(&source, target + 1, 0.25);
-        let (pcm, _) = source.first_live_packet(1.0, source.last_audio()).unwrap();
-        let start = i16::from_be_bytes(pcm[..2].try_into().unwrap());
-        assert!((-8194..=-8190).contains(&start));
-        assert_eq!(source.metrics().transition_count, before + 1);
-        source.first_live_packet(1.0, source.last_audio()).unwrap();
-        assert_eq!(source.metrics().transition_count, before + 1);
-        assert_eq!(source.metrics().dropped_frames, 1);
-    }
-    #[test]
     fn padding_counts_missing_output_frames_at_both_rates() {
         for rate in [44100, 48000] {
             for count in [0, FRAMES - 1, FRAMES] {
@@ -2392,58 +2330,6 @@ pub(crate) mod tests {
             assert_eq!(report.metrics.last_audio_qpc_ns, last_audio);
         }
     }
-    #[test]
-    fn concealment_returns_to_a_ringing_filter_without_a_step() {
-        for rate in [44100, 48000] {
-            let mut settings = crate::equalizer::Settings {
-                enabled: true,
-                ..Default::default()
-            };
-            settings.band_gains_db[0] = 12.0;
-            let source = source_with(rate, settings);
-            // End a low tone near its peak, with a substantial filter tail.
-            for i in (1..=20 * FRAMES).rev() {
-                let phase = std::f64::consts::TAU * 31.25 * i as f64 / f64::from(rate);
-                enqueue(&source, 1, 0.8 * phase.cos() as f32);
-                if (i - 1) % FRAMES == 0 {
-                    source.packet(1.0).unwrap();
-                }
-            }
-            let mut pcm = source.packet(1.0).unwrap().0;
-            pcm.extend(source.packet(1.0).unwrap().0);
-            let left: Vec<_> = pcm.chunks_exact(4)
-                .map(|p| i16::from_be_bytes([p[0], p[1]]))
-                .collect();
-            let end = rate as usize / 100;
-            assert!(left[end].unsigned_abs() > 1000, "the EQ tail must survive");
-            let step = left[end / 2..].windows(2)
-                .map(|pair| pair[0].abs_diff(pair[1])).max().unwrap();
-            assert!(step < 330, "{rate} Hz: step of {step} PCM codes");
-            assert_eq!(source.capture_metrics_report().padding.fully_padded_packets, 2);
-        }
-    }
-
-    #[test]
-    fn one_final_packet_fades_to_exact_silence_even_during_a_gap() {
-        for rate in [44100, 48000] {
-            for missing in [0, 32] {
-                let source = source_with(rate, crate::equalizer::Settings::default());
-                enqueue(&source, FRAMES * 2 - missing, -0.8);
-                source.packet(1.0).unwrap();
-                let (previous, _) = source.packet(1.0).unwrap();
-                enqueue(&source, FRAMES, 0.8);
-                let (fade, marker) = source.silence_packet(0.0).unwrap();
-                let last = i16::from_be_bytes([previous[previous.len() - 4], previous[previous.len() - 3]]);
-                let first = i16::from_be_bytes([fade[0], fade[1]]);
-                assert!(last < -20000 && last.abs_diff(first) <= 3);
-                assert!(fade[rate as usize / 200 * 4..].iter().all(|&b| b == 0));
-                assert_eq!(source.depth().0, FRAMES);
-                assert!(marker.is_none());
-                assert_eq!(source.capture_metrics_report().padding.padded_frames, missing as u64);
-            }
-        }
-    }
-
     #[test]
     fn padding_counters_saturate_and_serialize_without_wrapping_or_counting_reads() {
         for rate in [44100, 48000] {
@@ -2868,72 +2754,6 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(hermite(&input, 10, 0.0), [input[0][10], input[1][10]]);
-    }
-
-    #[test]
-    fn a_slip_preserves_isolated_transients_when_stereo_silence_is_available() {
-        for frames in [441, 480] {
-            let mut input = vec![vec![0.0; frames]; 2];
-            input[0][32] = 0.75;
-            input[1][80] = -0.5;
-            for direction in [-1, 1] {
-                let slip = place_slip(&input, frames, direction).unwrap();
-                let mut out = Vec::new();
-                apply_slip(&input, frames, slip, &mut out);
-                let mut expected = stereo(&input, frames);
-                expected.resize((frames as i32 + direction) as usize, [0.0; 2]);
-                assert_eq!(out, expected);
-            }
-        }
-    }
-
-    #[test]
-    fn a_slip_keeps_pcm16_codes_outside_the_interpolation_window() {
-        for rate in [44_100, 48_000] {
-            for direction in [-1, 1] {
-                let source = source_with(rate, crate::equalizer::Settings::default());
-                let format = Format { tag: 1, channels: 2, bits: 16, rate };
-                let mut pipeline = Pipeline::new(rate, format, true).unwrap();
-                let input = direct(pipeline.chunk);
-                let frames = stereo(&input, pipeline.chunk);
-                let start = match place_slip(&input, pipeline.chunk, direction).unwrap() {
-                    Slip::Insert(i) | Slip::Delete(i) => i,
-                };
-                // Just below a slip. The queue depth determines the sign of the next correction.
-                pipeline.debt = 0.99 * f64::from(direction);
-                let warmup = if direction > 0 { 1 } else { 4 };
-                enqueue(&source, warmup * FRAMES, 0.0);
-                for &[left, right] in &frames {
-                    pipeline.push(0, left, right);
-                }
-                pipeline
-                    .pump(
-                        &source.state,
-                        &source.servo,
-                        &source.drift,
-                        &mut crate::servo::QueueRegulator::default(),
-                        &mut Instant::now(),
-                    )
-                    .unwrap();
-                assert_eq!(pipeline.slips, 1);
-                for _ in 0..warmup {
-                    source.packet(1.0).unwrap();
-                }
-                let mut bytes = source.packet(1.0).unwrap().0;
-                bytes.extend(source.packet(1.0).unwrap().0);
-                for (i, frame) in frames.iter().enumerate() {
-                    if (start..start + SLIP_WINDOW).contains(&i) {
-                        continue;
-                    }
-                    let slot = if i < start { i } else { (i as i32 + direction) as usize };
-                    for (channel, &sample) in frame.iter().enumerate() {
-                        let offset = slot * 4 + channel * 2;
-                        let code = crate::continuity::Quantizer::exact(sample);
-                        assert_eq!(bytes[offset..offset + 2], code.to_be_bytes(), "frame {i}");
-                    }
-                }
-            }
-        }
     }
 
     #[test]

@@ -2375,7 +2375,6 @@ fn send_packets(
     let mut next_sync = start;
     let mut silence_packets = 0u64;
     let mut recovery_left = 0u64;
-    let mut first_live_pull = options.duration_ms == 0;
     emit(with_lead(
         json!({"event":"streaming","members":members.len(),"clock_id":clock_id,"first_send_unix_ns":clock.now_ns(),"first_send_qpc_ns":crate::wasapi::qpc_ns(),"requested_latency_ms":options.latency_ms,"sample_rate":rate,"measured_latency_ms":null,"qualified":false}),
         &lead,
@@ -2762,8 +2761,6 @@ fn send_packets(
                 let current_gain = f32::from_bits(gain.load(Ordering::Relaxed));
                 let (packet, marker) = if recovery_left > 0 {
                     source.silence_packet(current_gain)?
-                } else if std::mem::take(&mut first_live_pull) {
-                    source.first_live_packet(current_gain, crate::wasapi::qpc_ns())?
                 } else {
                     source.packet(current_gain)?
                 };
