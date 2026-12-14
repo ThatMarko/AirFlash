@@ -26,7 +26,7 @@ use std::{
 use windows::{
     Win32::{
         Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
-        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        Foundation::{CloseHandle, WAIT_EVENT, WAIT_FAILED, WAIT_TIMEOUT},
         Media::Audio::*,
         System::{
             Com::{StructuredStorage::*, *},
@@ -74,6 +74,8 @@ struct Frame {
     /// True when the sample is still the untouched 16-bit capture value, so the
     /// packetiser may skip the TPDF dither and stay bit-exact.
     clean: bool,
+    /// Set on enqueue for the first frame produced after a rebind.
+    splice_before: bool,
 }
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Metrics {
@@ -233,6 +235,8 @@ struct State {
     splice: crate::continuity::Splice,
     quantizer: crate::continuity::Quantizer,
     boundary_pending: bool,
+    rebind_pending: bool,
+    last_pull_ended_missing: bool,
     equalizer: crate::equalizer::Processor,
     frames: VecDeque<Frame>,
     capacity: usize,
@@ -247,7 +251,7 @@ struct State {
     dump: Option<DumpWriter>,
 }
 impl State {
-    fn push_frame(&mut self, frame: Frame) {
+    fn push_frame(&mut self, mut frame: Frame) {
         if frame.left.abs().max(frame.right.abs()) > 0.004 {
             self.metrics.last_audio_qpc_ns = frame.qpc;
         }
@@ -257,14 +261,14 @@ impl State {
             self.boundary_pending = true;
             self.metrics.last_discontinuity = Some("queue_overflow".into());
         }
+        frame.splice_before = std::mem::take(&mut self.rebind_pending);
         self.frames.push_back(frame);
     }
     /// A rebind keeps everything already encoded in `frames`: those samples are
-    /// still valid and discarding them would only add a hole. Only the resampler
-    /// input (owned by the capture thread) is flushed, and a splice boundary is
-    /// recorded so the receiver can conceal the gap cleanly.
+    /// still valid and discarding them would only add a hole. Mark the next
+    /// incoming frame so the fade starts where the audio actually changes.
     fn note_rebind(&mut self, reason: &str) {
-        self.boundary_pending = true;
+        self.rebind_pending = true;
         self.metrics.discontinuities += 1;
         self.metrics.last_discontinuity = Some(reason.into());
     }
@@ -352,6 +356,8 @@ impl Loopback {
             splice: crate::continuity::Splice::new(rate),
             quantizer: crate::continuity::Quantizer::new(),
             boundary_pending: false,
+            rebind_pending: false,
+            last_pull_ended_missing: false,
             equalizer: crate::equalizer::Processor::new(equalizer.initial(), rate),
             frames: VecDeque::with_capacity(capacity),
             capacity,
@@ -480,17 +486,22 @@ impl Loopback {
         let mut marker = None;
         let now = qpc_ns();
         let mut padded = 0;
+        // A trim or the return from missing audio already splices the queue head.
+        let splice_at_head = s.boundary_pending || s.last_pull_ended_missing;
         if s.boundary_pending {
             s.splice.boundary();
             s.boundary_pending = false;
         }
-        for _ in 0..FRAMES {
+        for index in 0..FRAMES {
             let missing = force_silence || s.frames.is_empty();
             let frame = if let Some(f) = if force_silence {
                 None
             } else {
                 s.frames.pop_front()
             } {
+                if f.splice_before && (index != 0 || !splice_at_head) {
+                    s.splice.boundary();
+                }
                 f
             } else {
                 padded += u64::from(!force_silence);
@@ -503,6 +514,7 @@ impl Loopback {
                     right: 0.0,
                     qpc: now,
                     clean: false,
+                    splice_before: false,
                 }
             };
             if frame.left.abs().max(frame.right.abs()) > 0.004 {
@@ -542,6 +554,7 @@ impl Loopback {
                 s.padding.fully_padded_packets = s.padding.fully_padded_packets.saturating_add(1);
             }
         }
+        s.last_pull_ended_missing = force_silence || padded != 0;
         s.metrics.transition_count = s.splice.transitions;
         Ok((out, marker))
     }
@@ -935,6 +948,22 @@ impl ReadFailure {
     }
 }
 
+fn drain_after_capture_wait(
+    waited: WAIT_EVENT,
+    stop: &AtomicBool,
+    process_exited: bool,
+    drain: impl FnOnce() -> std::result::Result<(), ReadFailure>,
+) -> Result<Option<ReadFailure>> {
+    if stop.load(Ordering::Acquire) || (waited == WAIT_TIMEOUT && process_exited) {
+        return Ok(None);
+    }
+    if waited == WAIT_FAILED {
+        return Err(windows::core::Error::from_win32()).context("waiting for capture events");
+    }
+    // A missed wakeup can leave readable packets in the shared capture buffer.
+    Ok(drain().err())
+}
+
 /// Bounded work done without a successful rebind. A successful rebind resets
 /// the failure streak; exhaustion is what finally ends the capture session.
 struct RebindBudget {
@@ -980,9 +1009,18 @@ impl RebindBudget {
 enum ProbeInput {
     Idle,
     Audible,
-    /// Nothing arrived past `NO_PACKET_SILENCE_AFTER`, or every delivered
-    /// sample was zero. The endpoint is either gone or intentionally muted.
-    Muted,
+    DigitalSilence,
+    Missing,
+}
+impl ProbeInput {
+    fn from_capture(packets: usize, audio: bool, since_packet: Duration) -> Self {
+        match (packets, audio) {
+            (0, _) if since_packet > NO_PACKET_SILENCE_AFTER => Self::Missing,
+            (0, _) => Self::Idle,
+            (_, true) => Self::Audible,
+            (_, false) => Self::DigitalSilence,
+        }
+    }
 }
 /// Deliberately sticky silence gate. Clearing the budget on a single non-zero
 /// sample made a silent endpoint re-probe forever: every rebind delivered a
@@ -1025,7 +1063,11 @@ impl SilenceProbe {
                 }
                 return false;
             }
-            ProbeInput::Muted => self.audible_since = None,
+            ProbeInput::DigitalSilence => {
+                self.interrupt();
+                return false;
+            }
+            ProbeInput::Missing => self.audible_since = None,
         }
         if !self.ever_audible {
             self.silent_since = None;
@@ -1049,6 +1091,13 @@ impl SilenceProbe {
         self.silent_since = Some(now);
         self.silent_probes = self.silent_probes.saturating_add(1);
         true
+    }
+
+    // Restart both observation windows when the source changes or delivers
+    // silence. Only sustained audible playback replenishes the probe budget.
+    fn interrupt(&mut self) {
+        self.silent_since = None;
+        self.audible_since = None;
     }
 }
 
@@ -1326,6 +1375,7 @@ impl Pipeline {
                             .saturating_sub(delay)
                             .saturating_add(i as u64 * 1_000_000_000 / self.stream_rate as u64),
                         clean: false,
+                        splice_before: false,
                     });
                 }
             } else {
@@ -1344,6 +1394,7 @@ impl Pipeline {
                         qpc: start
                             .saturating_add(i as u64 * 1_000_000_000 / self.stream_rate as u64),
                         clean,
+                        splice_before: false,
                     });
                 }
             }
@@ -1462,6 +1513,7 @@ fn mark_discontinuity(state: &Arc<Mutex<State>>, seen: &mut bool) {
 #[allow(clippy::too_many_arguments)]
 fn drain_single(
     binding: &mut Binding,
+    stop: &AtomicBool,
     pipeline: &mut Pipeline,
     packets: &mut usize,
     audio: &mut bool,
@@ -1473,7 +1525,9 @@ fn drain_single(
     last_tick: &mut Instant,
     discontinuity_seen: &mut bool,
 ) -> std::result::Result<(), ReadFailure> {
-    while unsafe { binding.reader.GetNextPacketSize() }.map_err(ReadFailure::windows)? > 0 {
+    while !stop.load(Ordering::Acquire)
+        && unsafe { binding.reader.GetNextPacketSize() }.map_err(ReadFailure::windows)? > 0
+    {
         let (mut data, mut frames, mut flags, mut position, mut qpc) =
             (std::ptr::null_mut(), 0, 0, 0, 0);
         unsafe {
@@ -1543,6 +1597,7 @@ fn drain_single(
 #[allow(clippy::too_many_arguments)]
 fn drain_multi(
     bindings: &mut [Binding],
+    stop: &AtomicBool,
     pipeline: &mut Pipeline,
     mixer: &mut Mixer,
     packets: &mut usize,
@@ -1558,7 +1613,9 @@ fn drain_multi(
     let mut round_end: Option<u64> = None;
     for binding in bindings.iter_mut() {
         let mut binding_end = None;
-        while unsafe { binding.reader.GetNextPacketSize() }.map_err(ReadFailure::windows)? > 0 {
+        while !stop.load(Ordering::Acquire)
+            && unsafe { binding.reader.GetNextPacketSize() }.map_err(ReadFailure::windows)? > 0
+        {
             let (mut data, mut frames, mut flags, mut position, mut qpc) =
                 (std::ptr::null_mut(), 0, 0, 0, 0);
             unsafe {
@@ -1701,11 +1758,11 @@ fn capture(
         let mut packets = 0usize;
         let mut audio = false;
         let mut read_message = None;
-        let mut read_failure = None;
-        if waited != WAIT_TIMEOUT {
-            let result = if bindings.len() == 1 {
+        let read_failure = drain_after_capture_wait(waited, &stop, trigger.is_some(), || {
+            if bindings.len() == 1 {
                 drain_single(
                     &mut bindings[0],
+                    &stop,
                     &mut pipeline,
                     &mut packets,
                     &mut audio,
@@ -1720,6 +1777,7 @@ fn capture(
             } else {
                 drain_multi(
                     &mut bindings,
+                    &stop,
                     &mut pipeline,
                     &mut mixer,
                     &mut packets,
@@ -1732,43 +1790,27 @@ fn capture(
                     &mut last_tick,
                     &mut discontinuity_seen,
                 )
-            };
-            if let Err(failure) = result {
-                read_failure = Some(failure);
             }
+        })?;
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
         }
         if let Some(failure) = read_failure {
             trigger = Some(failure.reason);
             read_message = Some(failure.message);
         }
         let now = Instant::now();
-        if trigger.is_none()
-            && packets == 0
-            && now.saturating_duration_since(last_packet) > Duration::from_secs(2)
-        {
-            // A silent render endpoint emits no packets. Ask each stream whether
-            // it still exists; a disconnected one is a rebind, not a fatal error.
-            for binding in &bindings {
-                if let Err(error) = unsafe { binding.reader.GetNextPacketSize() } {
-                    trigger = Some(ReadFailure::windows(error).reason);
-                    break;
-                }
-            }
-        }
         if trigger.is_none() && budget.can_attempt() {
             // Only a stream that delivers nothing at all is probed. Packets that
             // are digitally silent mean the endpoint is alive (a paused player
             // renders zeros); reopening it recovers nothing and only replays the
             // stale loopback tail, which is how the 2026-11 rebind storm kept
             // itself alive at a 2.4 s cadence.
-            let absent = now.saturating_duration_since(last_packet) > NO_PACKET_SILENCE_AFTER;
-            let input = if audio {
-                ProbeInput::Audible
-            } else if packets == 0 && !absent {
-                ProbeInput::Idle
-            } else {
-                ProbeInput::Muted
-            };
+            let input = ProbeInput::from_capture(
+                packets,
+                audio,
+                now.saturating_duration_since(last_packet),
+            );
             if probe.observe(now, input) {
                 state.lock().unwrap().metrics.silent_probes += 1;
                 trigger = Some("silent_probe");
@@ -1777,6 +1819,7 @@ fn capture(
         let Some(reason) = trigger else {
             continue;
         };
+        probe.interrupt();
         // How long the endpoint had been quiet when the probe fired: the log line
         // separates a real loss from a probe that only replayed a stale tail.
         let silent_ms = now.saturating_duration_since(last_packet).as_millis();
@@ -1932,6 +1975,77 @@ fn capture(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+
+    #[test]
+    fn capture_wait_drains_readable_frames_after_a_signal_or_timeout() {
+        for (waited, frames, amplitude) in [
+            (WAIT_OBJECT_0, FRAMES, 0.01),
+            (WAIT_TIMEOUT, FRAMES, 0.01),
+            (WAIT_TIMEOUT, FRAMES / 2, 0.01),
+            (WAIT_TIMEOUT, FRAMES, 0.0),
+            (WAIT_TIMEOUT, 0, 0.0),
+        ] {
+            let source = source();
+            let stop = AtomicBool::new(false);
+            let mut pending = Some(frames);
+            let failure = drain_after_capture_wait(waited, &stop, false, || {
+                enqueue(&source, pending.take().unwrap(), amplitude);
+                Ok(())
+            })
+            .unwrap();
+            assert!(failure.is_none());
+            assert!(pending.is_none());
+            let (_, marker) = source.packet(1.0).unwrap();
+            assert_eq!(marker.is_some(), amplitude > 0.0);
+            assert_eq!(
+                source.capture_metrics_report().padding.padded_frames,
+                (FRAMES - frames) as u64
+            );
+        }
+    }
+
+    #[test]
+    fn capture_wait_respects_stop_and_pending_process_replacement() {
+        for (waited, stopped, exited, should_drain) in [
+            (WAIT_TIMEOUT, false, true, false),
+            (WAIT_OBJECT_0, true, false, false),
+            (WAIT_TIMEOUT, true, false, false),
+            // A signaled binding can still have final audio when its process exits.
+            (WAIT_OBJECT_0, false, true, true),
+        ] {
+            let stop = AtomicBool::new(stopped);
+            let mut drained = false;
+            let result = drain_after_capture_wait(waited, &stop, exited, || {
+                drained = true;
+                Ok(())
+            })
+            .unwrap();
+            assert!(result.is_none());
+            assert_eq!(drained, should_drain);
+        }
+    }
+
+    #[test]
+    fn capture_wait_distinguishes_failed_waits_from_recoverable_reads() {
+        let stop = AtomicBool::new(false);
+        let waited = unsafe { WaitForMultipleObjects(&[HANDLE::default()], false, 0) };
+        let failure = drain_after_capture_wait(waited, &stop, false, || panic!("invalid handle"))
+            .err()
+            .expect("a failed wait must end capture");
+        assert_eq!(waited, WAIT_FAILED);
+        let error = failure.downcast_ref::<windows::core::Error>().unwrap();
+        assert_eq!(error.code().0 as u32, 0x8007_0006); // ERROR_INVALID_HANDLE
+
+        let read_failure = drain_after_capture_wait(WAIT_TIMEOUT, &stop, false, || {
+            Err(ReadFailure::windows(windows::core::Error::from_hresult(
+                AUDCLNT_E_DEVICE_INVALIDATED,
+            )))
+        })
+        .unwrap()
+        .expect("endpoint invalidation must reach the rebind path");
+        assert_eq!(read_failure.reason, "endpoint_lost");
+    }
 
     #[test]
     fn discontinuity_is_only_real_when_the_device_position_jumps() {
@@ -2019,20 +2133,73 @@ pub(crate) mod tests {
         let mut probe = probe();
         // A stream that never produced audio is never probed, however long the
         // endpoint sits idle: a fresh loopback has no stale tail to replay.
-        for seconds in [0, 5, 30, 120] {
-            assert!(!probe.observe(start + Duration::from_secs(seconds), ProbeInput::Muted));
+        for seconds in [0, 5, 30, 45] {
+            assert!(!probe.observe(start + Duration::from_secs(seconds), ProbeInput::Missing));
         }
-        // Idle polls between packets must not move either timer.
-        assert!(!probe.observe(start + Duration::from_secs(1), ProbeInput::Idle));
-        // Thirty seconds of contiguous audio arm the probe; 29 is not enough.
+        // A break after 29 seconds leaves the probe unarmed even after a full missing window.
+        assert!(!probe.observe(start + Duration::from_secs(50), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(79), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(80), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(90), ProbeInput::Missing));
+        // Idle polls between packets must not reset the 30-second arming window.
         assert!(!probe.observe(start + Duration::from_secs(100), ProbeInput::Audible));
-        assert!(!probe.observe(start + Duration::from_secs(129), ProbeInput::Audible));
+        assert!(!probe.observe(start + Duration::from_secs(129), ProbeInput::Idle));
         assert!(!probe.observe(start + Duration::from_secs(130), ProbeInput::Audible));
         // Ten seconds of contiguous silence are required, not ten seconds since
         // the last audible packet.
-        assert!(!probe.observe(start + Duration::from_secs(131), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(140), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(141), ProbeInput::Muted));
+        assert!(!probe.observe(start + Duration::from_secs(131), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(140), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(141), ProbeInput::Missing));
+    }
+
+    #[test]
+    fn delivered_silence_keeps_the_binding_until_packets_actually_stop() {
+        let start = Instant::now();
+        let mut probe = probe();
+        let audible = ProbeInput::from_capture(1, true, Duration::ZERO);
+        let silence = ProbeInput::from_capture(1, false, Duration::ZERO);
+        let idle = ProbeInput::from_capture(0, false, NO_PACKET_SILENCE_AFTER);
+        let missing =
+            ProbeInput::from_capture(0, false, NO_PACKET_SILENCE_AFTER + Duration::from_millis(1));
+
+        assert!(!probe.observe(start, audible));
+        assert!(!probe.observe(start + SILENT_PROBE_REARM, audible));
+        assert!(!probe.observe(start + Duration::from_secs(31), missing));
+        for seconds in 32..=80 {
+            assert!(!probe.observe(start + Duration::from_secs(seconds), silence));
+        }
+        let last_packet = start + Duration::from_secs(80);
+        assert!(!probe.observe(last_packet + NO_PACKET_SILENCE_AFTER, idle));
+        let first_missing = last_packet + NO_PACKET_SILENCE_AFTER + Duration::from_millis(1);
+        assert!(!probe.observe(first_missing, missing));
+        assert!(!probe.observe(
+            last_packet + NO_PACKET_SILENCE_AFTER + SILENT_PROBE_WINDOW,
+            missing
+        ));
+        assert!(probe.observe(first_missing + SILENT_PROBE_WINDOW, missing));
+    }
+
+    #[test]
+    fn a_rebind_during_a_short_audible_burst_preserves_the_existing_cooldown() {
+        let start = Instant::now();
+        let mut probe = probe();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        probe.observe(at(0), ProbeInput::Audible);
+        probe.observe(at(30), ProbeInput::Audible);
+        assert!(!probe.observe(at(31), ProbeInput::Missing));
+        assert!(probe.observe(at(41), ProbeInput::Missing));
+
+        probe.observe(at(42), ProbeInput::Audible);
+        // The endpoint is invalidated. Reopening takes over 30 seconds, and
+        // the replacement delivers one nonzero packet before falling idle.
+        probe.interrupt();
+        probe.observe(at(73), ProbeInput::Audible);
+        let empty_poll = ProbeInput::from_capture(0, false, Duration::from_millis(50));
+        probe.observe(at(73) + Duration::from_millis(50), empty_poll);
+        assert!(!probe.observe(at(74), ProbeInput::Missing));
+        assert!(!probe.observe(at(84), ProbeInput::Missing));
+        assert!(!probe.observe(at(100), ProbeInput::Missing));
+        assert!(probe.observe(at(101), ProbeInput::Missing));
     }
 
     #[test]
@@ -2041,19 +2208,16 @@ pub(crate) mod tests {
         let mut probe = probe();
         probe.observe(start, ProbeInput::Audible);
         probe.observe(start + Duration::from_secs(30), ProbeInput::Audible);
-        assert!(!probe.observe(start + Duration::from_secs(30), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Muted));
+        assert!(!probe.observe(start + Duration::from_secs(30), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Missing));
         // The rebound stream replays ~50 ms of the stale loopback tail, then goes
         // quiet again. That burst used to clear `last_probe` and restart the
         // two-second window, which is exactly the 2.36 s storm cadence.
         assert!(!probe.observe(start + Duration::from_secs(41), ProbeInput::Audible));
-        assert!(!probe.observe(
-            start + Duration::from_millis(41_050),
-            ProbeInput::Muted
-        ));
-        assert!(!probe.observe(start + Duration::from_secs(50), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Muted));
+        assert!(!probe.observe(start + Duration::from_millis(41_050), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(50), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Missing));
     }
 
     #[test]
@@ -2062,14 +2226,14 @@ pub(crate) mod tests {
         let mut probe = probe();
         probe.observe(start, ProbeInput::Audible);
         probe.observe(start + Duration::from_secs(30), ProbeInput::Audible);
-        probe.observe(start + Duration::from_secs(30), ProbeInput::Muted);
-        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(399), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(400), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(1599), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(1600), ProbeInput::Muted));
+        probe.observe(start + Duration::from_secs(30), ProbeInput::Missing);
+        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(399), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(400), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(1599), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(1600), ProbeInput::Missing));
     }
 
     #[test]
@@ -2078,15 +2242,17 @@ pub(crate) mod tests {
         let mut probe = probe();
         probe.observe(start, ProbeInput::Audible);
         probe.observe(start + Duration::from_secs(30), ProbeInput::Audible);
-        probe.observe(start + Duration::from_secs(30), ProbeInput::Muted);
-        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Muted));
-        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Muted));
+        probe.observe(start + Duration::from_secs(30), ProbeInput::Missing);
+        assert!(probe.observe(start + Duration::from_secs(40), ProbeInput::Missing));
+        assert!(!probe.observe(start + Duration::from_secs(99), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(100), ProbeInput::Missing));
         // Audio really returns for half a minute: the ladder restarts at a minute.
         assert!(!probe.observe(start + Duration::from_secs(200), ProbeInput::Audible));
+        let empty_poll = ProbeInput::from_capture(0, false, Duration::from_millis(50));
+        assert!(!probe.observe(start + Duration::from_millis(200_050), empty_poll));
         assert!(!probe.observe(start + Duration::from_secs(230), ProbeInput::Audible));
-        assert!(!probe.observe(start + Duration::from_secs(231), ProbeInput::Muted));
-        assert!(probe.observe(start + Duration::from_secs(241), ProbeInput::Muted));
+        assert!(!probe.observe(start + Duration::from_secs(231), ProbeInput::Missing));
+        assert!(probe.observe(start + Duration::from_secs(241), ProbeInput::Missing));
     }
 
     #[test]
@@ -2104,7 +2270,7 @@ pub(crate) mod tests {
         let mut clock = Duration::from_secs(30);
         let deadline = Duration::from_secs(30 + 27 * 60);
         while clock < deadline {
-            if probe.observe(start + clock, ProbeInput::Muted) {
+            if probe.observe(start + clock, ProbeInput::Missing) {
                 fired += 1;
                 // The rebind itself replays the stale tail, then silence returns.
                 clock += Duration::from_millis(50);
@@ -2201,6 +2367,8 @@ pub(crate) mod tests {
                 splice: crate::continuity::Splice::new(rate),
                 quantizer: crate::continuity::Quantizer::new(),
                 boundary_pending: false,
+                rebind_pending: false,
+                last_pull_ended_missing: false,
                 equalizer: crate::equalizer::Processor::new(equalizer_control.initial(), rate),
                 frames: VecDeque::new(),
                 capacity: rate as usize * 60 / 1000,
@@ -2271,6 +2439,7 @@ pub(crate) mod tests {
                 right: amplitude,
                 qpc: qpc_ns(),
                 clean: false,
+                splice_before: false,
             });
         }
     }
@@ -2296,6 +2465,7 @@ pub(crate) mod tests {
                 right: sample,
                 qpc,
                 clean: false,
+                splice_before: false,
             });
         }
     }
@@ -2672,6 +2842,7 @@ pub(crate) mod tests {
                 right: 0.01,
                 qpc: qpc_ns(),
                 clean: false,
+                splice_before: false,
             });
         }
         assert!(source.packet(0.1).unwrap().0.iter().any(|b| *b != 0));
@@ -2695,6 +2866,7 @@ pub(crate) mod tests {
                 right: -0.25,
                 qpc: qpc_ns(),
                 clean: false,
+                splice_before: false,
             });
         }
         source.packet(0.5).unwrap();
@@ -2720,6 +2892,7 @@ pub(crate) mod tests {
                     right: 0.01,
                     qpc: 0,
                     clean: false,
+                    splice_before: false,
                 });
             }
             assert_eq!(s.frames.len(), CAPACITY);
@@ -2729,6 +2902,72 @@ pub(crate) mod tests {
         assert_eq!(source.metrics().dropped_frames, (CAPACITY + 100) as u64);
         assert!(source.packet(0.1).unwrap().0.iter().all(|b| *b == 0));
         assert_eq!(source.metrics().underrun_packets, 1);
+    }
+    #[test]
+    fn rebind_splices_at_the_first_new_frame_inside_a_packet() {
+        for rate in [44100, 48000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            feed(&source, 0.25);
+            source.packet(1.0).unwrap(); // Finish the startup fade.
+            let before = source.metrics().transition_count;
+            let join = 23;
+            enqueue(&source, FRAMES + join, 0.25);
+            source.state.lock().unwrap().note_rebind("endpoint_lost");
+            enqueue(&source, FRAMES - join, -0.25);
+            // Both levels are exactly representable as 16-bit PCM.
+            for frame in &mut source.state.lock().unwrap().frames {
+                frame.clean = true;
+            }
+
+            let (old, _) = source.packet(1.0).unwrap();
+            let (joined, _) = source.packet(1.0).unwrap();
+            let code =
+                |frame: usize| i16::from_be_bytes([joined[frame * 4], joined[frame * 4 + 1]]);
+            assert!((i32::from(code(join)) - i32::from(code(join - 1))).abs() <= 2);
+            assert!(old.chunks_exact(2).all(|p| p == 8192i16.to_be_bytes()));
+            assert!((0..join).all(|frame| code(frame) == 8192));
+            let settled = join + rate as usize / 200;
+            assert!((settled..FRAMES).all(|frame| code(frame) == -8192));
+            assert_eq!(source.metrics().transition_count, before + 1);
+            assert_eq!(source.capture_metrics_report().padding.padded_frames, 0);
+        }
+    }
+    #[test]
+    fn queued_rebind_splices_survive_scheduled_silence() {
+        let source = source();
+        feed(&source, 0.25);
+        for sample in [-0.25, 0.25] {
+            source.state.lock().unwrap().note_rebind("silent_probe");
+            feed(&source, sample);
+        }
+        source.silence_packet(1.0).unwrap();
+        let before = source.metrics().transition_count;
+        // One return from missing audio, then a separate splice for each reopen.
+        for added in 1..=3 {
+            source.packet(1.0).unwrap();
+            assert_eq!(source.metrics().transition_count, before + added);
+        }
+    }
+    #[test]
+    fn rebind_at_the_queue_head_reuses_a_resume_or_overflow_splice() {
+        for missing in [false, true] {
+            let source = source();
+            feed(&source, 0.25);
+            source.packet(1.0).unwrap(); // Publish the initial transition count.
+            if !missing {
+                enqueue(&source, 1, 0.25);
+            }
+            source.state.lock().unwrap().note_rebind("silent_probe");
+            // Overflow drops the last old frame, leaving the join at the head.
+            enqueue(&source, if missing { FRAMES } else { CAPACITY }, -0.25);
+            if missing {
+                source.silence_packet(1.0).unwrap();
+            }
+            let before = source.metrics().transition_count;
+            source.packet(1.0).unwrap();
+            assert_eq!(source.metrics().transition_count, before + 1);
+            assert_eq!(source.metrics().dropped_frames, if missing { 0 } else { 1 });
+        }
     }
     #[test]
     fn rebind_keeps_already_encoded_frames_and_only_marks_a_boundary() {
@@ -2741,16 +2980,17 @@ pub(crate) mod tests {
                     right: 0.01,
                     qpc: qpc_ns(),
                     clean: false,
+                    splice_before: false,
                 });
             }
             let queued = s.frames.len();
             let before = s.metrics.discontinuities;
-            assert!(!s.boundary_pending);
+            assert!(!s.rebind_pending);
             s.note_rebind("process_exit");
             // Reopening the capture endpoint must not throw away valid audio.
             assert_eq!(s.frames.len(), queued);
             assert_eq!(s.metrics.dropped_frames, 0);
-            assert!(s.boundary_pending);
+            assert!(s.rebind_pending);
             assert_eq!(s.metrics.discontinuities, before + 1);
             assert_eq!(
                 s.metrics.last_discontinuity.as_deref(),
@@ -2844,6 +3084,7 @@ pub(crate) mod tests {
                     right: value,
                     qpc: qpc_ns(),
                     clean: true,
+                    splice_before: false,
                 });
             }
         }

@@ -59,6 +59,7 @@ internal static class UiSmoke
                 else
                 {
                     await VerifyNoticeDismissalAsync(checks);
+                    await UiDiscoveryNotices.RunAsync(checks);
                     if (!args.Contains("--ui-notice-smoke")) await UiRegression.RunAsync(checks, directory);
                 }
                 App.WriteOutput(args, new { ok = true, checks, note = "WPF regression with simulated services. Shell tray and physical DPI are outside this run." });
@@ -101,6 +102,7 @@ internal static class UiSmoke
             try
             {
                 await UiOwnershipRecovery.RunAsync(checks);
+                await VerifyEngineCleanupAsync(checks);
                 App.WriteOutput(args, new { ok = true, checks, note = "Receiver ownership protection with simulated engine, audio and discovery." });
                 return 0;
             }
@@ -542,6 +544,55 @@ internal static class UiSmoke
         Color color => color,
         _ => throw new InvalidOperationException($"Resource '{key}' is not a color or brush.")
     };
+    private static async Task VerifyEngineCleanupAsync(List<string> checks)
+    {
+        var discovery = new MockDiscovery { Items = [new("left", "Left", "192.0.2.10"), new("right", "Right", "192.0.2.11")] };
+        var store = new MemoryStore();
+        var settings = store.Load();
+        settings.SoftwareGroups.Add(new() { Id = "software:cleanup", Name = "Cleanup", LeftId = "left", RightId = "right" });
+        store.Save(settings);
+        var engine = new MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(),
+            new MockAudio(), engine, Application.Current.Dispatcher);
+        var panel = new ControlPanel(app) { MenuOpen = true };
+        try
+        {
+            app.SetPanelVisible(true); app.Start(); await app.Startup;
+            panel.ShowPanel();
+            await Until(() => app.AllReceivers.Any(r => r.IsSoftwareGroup && r.Online));
+            var receiver = app.AllReceivers.Single(r => r.IsSoftwareGroup);
+            await app.ToggleAsync(receiver);
+            await Until(() => app.Snapshot.State == PlaybackState.Streaming);
+            discovery.Items = []; discovery.Publish();
+            await Until(() => !app.AllReceivers.Any(r => r.Online));
+            engine.FailNextDispose = true;
+            engine.EmitEvent!(new { @event = "error", code = "peer_closed", channel = "control", retryable = false, message = "synthetic terminal fault" });
+            await Until(() => app.Snapshot.State == PlaybackState.Error);
+            var row = app.Receivers.SingleOrDefault(r => r.Receiver.Id == receiver.Id);
+            Check(row is { Active: false, NeedsDisconnect: true, Receiver.Online: false } && app.Session.NeedsCleanup,
+                "cleanup retains the offline receiver without restarting it", checks);
+            var draft = app.Settings.Clone();
+            draft.SoftwareGroups.Single().RightId = "missing";
+            draft.Options(receiver.Id).Hidden = true;
+            var result = await app.ApplyAsync(app.Settings, draft);
+            await Pump();
+            Check(result.AudioError is null && store.Saved.SoftwareGroups.Single().RightId == "missing"
+                && store.Saved.ReadOptions(receiver.Id).Hidden && app.Session.NeedsCleanup
+                && engine.CreatedCount == 1 && engine.DisposedCount == 0 && app.Receivers.Single() == row,
+                "a group edit saves without consuming the pending cleanup retry", checks);
+            var stop = Descendants(panel).OfType<Button>().Single(b => ReferenceEquals(b.DataContext, row) && b.Command == app.StopCommand);
+            var status = (TextBlock)panel.FindName("StatusDetailText");
+            Check(stop.IsVisible && stop.IsEnabled && status.IsVisible
+                && status.Text == L.Get("The audio engine could not stop. Try disconnecting again."),
+                "the panel offers Stop and the engine cleanup hint", checks);
+            Invoke(stop);
+            await Until(() => app.Snapshot.State == PlaybackState.Idle && !app.IsStopping);
+            Check(engine.CreatedCount == 1 && engine.DisposedCount == 1 && !app.Session.NeedsCleanup
+                && !app.StopCommand.CanExecute(null) && app.Receivers.Count == 0,
+                "one Stop retries cleanup and releases the offline row", checks);
+        }
+        finally { panel.ShutdownPanel(); }
+    }
     private static async Task VerifyNoticeDismissalAsync(List<string> checks)
     {
         var discovery = new MockDiscovery();
@@ -654,6 +705,18 @@ internal static class UiSmoke
             Check(summary.GetProperty("counter_history_members").GetProperty(number).GetString() == "synthetic-a"
                 && summary.GetProperty("transport").GetProperty("members")[0].Text("host") == "synthetic-b",
                 "Copied history identifies a receiver that has left the current transport", checks);
+
+            var savedText = await File.ReadAllTextAsync(await app.ExportDiagnosticsAsync());
+            using var saved = JsonDocument.Parse(savedText);
+            if (!saved.RootElement.TryGetProperty("counter_delta_history", out var savedHistory))
+                throw new InvalidOperationException("Saved diagnostics are missing playback counter history.");
+            var savedMember = savedHistory.EnumerateArray()
+                .Single(report => report.Text("source") == "transport_metrics").GetProperty("members")[0];
+            Check(savedMember.GetProperty("member").GetRawText() == number
+                && savedMember.GetProperty("counters").Integer("retransmit_requests") == 1
+                && !saved.RootElement.TryGetProperty("counter_history_members", out _)
+                && !savedText.Contains("synthetic-a") && !savedText.Contains("synthetic-b"),
+                "Export preserves the anonymous member's counter change without either receiver host", checks);
         }
         finally { window.Close(); }
     }
@@ -732,7 +795,8 @@ internal static class UiSmoke
         public void NotifyEndpoints() => EndpointsChanged?.Invoke();
         public string? DefaultEndpoint { get; set; } = "endpoint-a";
         public bool FailDefault { get; set; }
-        public Task<string?> GetDefaultEndpointIdAsync() => FailDefault ? Task.FromException<string?>(new IOException("mock audio failed")) : Task.FromResult(DefaultEndpoint);
+        public Func<Task<string?>>? DefaultLookup { get; set; }
+        public Task<string?> GetDefaultEndpointIdAsync() => FailDefault ? Task.FromException<string?>(new IOException("mock audio failed")) : DefaultLookup?.Invoke() ?? Task.FromResult(DefaultEndpoint);
         public async Task<IReadOnlyList<AudioEndpoint>> GetEndpointsAsync()
         {
             UiPerformance.Count("audio.enumerate"); Enumerations++;
@@ -772,6 +836,7 @@ internal static class UiSmoke
         public int StopDelayMs;
         public TaskCompletionSource? StopEntered, StopGate;
         public bool FailOpen;
+        public bool FailNextDispose;
         public bool AutoReady = true;
         public bool PeriodicMetrics = true;
         public bool SupportsAdaptiveLead;
@@ -850,6 +915,19 @@ internal static class UiSmoke
         {
             try { return await _events.Reader.ReadAsync(cancellation); } catch (ChannelClosedException) { return null; }
         }
-        public async ValueTask DisposeAsync() { factory.StopEntered?.TrySetResult(); if (factory.StopGate is { } gate) await gate.Task; await Task.Delay(factory.StopDelayMs); if (_metrics is not null) { await _metrics.CancelAsync(); _metrics.Dispose(); } _events.Writer.TryComplete(); Interlocked.Increment(ref factory.DisposedCount); }
+        public async ValueTask DisposeAsync()
+        {
+            factory.StopEntered?.TrySetResult();
+            if (factory.StopGate is { } gate) await gate.Task;
+            await Task.Delay(factory.StopDelayMs);
+            if (factory.FailNextDispose)
+            {
+                factory.FailNextDispose = false;
+                throw new EngineShutdownException(this, new IOException("Synthetic disposal failure"));
+            }
+            if (_metrics is not null) { await _metrics.CancelAsync(); _metrics.Dispose(); }
+            _events.Writer.TryComplete();
+            Interlocked.Increment(ref factory.DisposedCount);
+        }
     }
 }

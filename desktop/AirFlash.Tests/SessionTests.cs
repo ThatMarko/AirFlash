@@ -1,31 +1,43 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Threading.Channels;
+using AirFlash.App.ViewModels;
 using AirFlash.Core;
 using Xunit;
 namespace AirFlash.Tests;
 
 public sealed class SessionTests
 {
-    [Fact]
-    public async Task StopCancelsTheSessionBeforeWaitingForABlockedLiveCommand()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StopCancelsTheSessionBeforeWaitingForABlockedLiveCommand(bool duringStart)
     {
         var process = new FakeConnection(); var factory = new FakeFactory(process);
+        var starting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         process.BeforeSend = async (command, cancellation) =>
         {
+            if (duringStart && command.Command == "start")
+            {
+                starting.TrySetResult();
+                await resume.Task.WaitAsync(cancellation);
+            }
             if (command.Command != "set_gain") return;
             entered.TrySetResult();
             await Task.WhenAny(process.DisposedSignal.Task, release.Task).WaitAsync(cancellation);
             throw new ObjectDisposedException("engine");
         };
-        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast);
+        await using var controller = new SessionController(factory, new FakeAudio());
         try
         {
             await controller.StartAsync(Pod(), Settings());
-            await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            if (duringStart) await starting.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            else await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
             var mute = controller.SetMutedAsync(true);
+            resume.TrySetResult();
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
             await controller.StopAsync().WaitAsync(TimeSpan.FromSeconds(3));
             await mute.WaitAsync(TimeSpan.FromSeconds(3));
@@ -33,7 +45,7 @@ public sealed class SessionTests
             Assert.True(process.Disposed);
             Assert.Equal(1, factory.OpenCount);
         }
-        finally { release.TrySetResult(); }
+        finally { resume.TrySetResult(); release.TrySetResult(); }
     }
     [Theory]
     [InlineData(false)]
@@ -324,6 +336,63 @@ public sealed class SessionTests
         Assert.Equal("accepted", result!.Value.GetProperty("session").Text("marker"));
         await controller.StopAsync();
         Assert.Equal(result.Value.GetRawText(), (await controller.DiagnosticSnapshotAsync())!.Value.GetRawText());
+    }
+
+    [Theory]
+    [InlineData("reply")]
+    [InlineData("write-failure")]
+    [InlineData("replacement")]
+    public async Task ExportUsesReceiptHistoryForAnAcceptedReplyAndRequestHistoryOtherwise(string outcome)
+    {
+        var process = new FakeConnection();
+        var replacement = new FakeConnection();
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.BeforeSend = async (command, cancellation) =>
+        {
+            if (command.Command != "diag_summary") return;
+            sent.TrySetResult();
+            await release.Task.WaitAsync(cancellation);
+            if (outcome == "write-failure") throw new IOException("Synthetic export failure");
+        };
+        await using var controller = new SessionController(new FakeFactory(process, replacement), new FakeAudio(),
+            timing: Fast with { Read = TimeSpan.FromSeconds(10) }, sessionRecords: _ => { });
+        try
+        {
+            await controller.StartAsync(Pod(), Settings());
+            await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            void Emit(ulong value) => process.Emit("capture_metrics", metrics: new { padded_frames = value });
+            Emit(0); Emit(1);
+            await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 1);
+
+            var request = DiagnosticExport.ComposeAsync("test", "test", controller);
+            await sent.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Emit(3);
+            process.EmitData(new { @event = "diag_summary", id = process.DiagnosticIds.Single(), session = new { session_epoch = 1, marker = 1 } });
+            Emit(7);
+            await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 3);
+            if (outcome == "replacement")
+            {
+                await controller.StartAsync(Pod("next"), Settings());
+                await replacement.Started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+                replacement.Emit("capture_metrics", metrics: new { padded_frames = 0 });
+                replacement.Emit("capture_metrics", metrics: new { padded_frames = 99 });
+                await Until(() => controller.Snapshot.Diagnostics?.CounterDeltaHistory?.Count == 1);
+            }
+            release.TrySetResult();
+            var text = await request.WaitAsync(TimeSpan.FromSeconds(2));
+            using var bundle = JsonDocument.Parse(text);
+            Assert.Equal(outcome == "reply", bundle.RootElement.TryGetProperty("session", out _));
+            var history = bundle.RootElement.GetProperty("counter_delta_history");
+            Assert.Equal(outcome == "reply" ? new ulong[] { 1, 2 } : [1],
+                history.EnumerateArray().Select(item => item.GetProperty("counters").GetProperty("padded_frames").GetUInt64()));
+            Assert.DoesNotContain("127.0.0.1", text);
+            await controller.StopAsync();
+            using var cached = JsonDocument.Parse(await DiagnosticExport.ComposeAsync("test", "test", controller));
+            Assert.Equal(outcome == "reply", cached.RootElement.TryGetProperty("session", out _));
+            if (outcome == "reply") Assert.Equal(history.GetRawText(), cached.RootElement.GetProperty("counter_delta_history").GetRawText());
+        }
+        finally { release.TrySetResult(); }
     }
 
     [Fact]
@@ -1175,6 +1244,97 @@ public sealed class SessionTests
         Assert.Equal(1, factory.OpenCount); await controller.StopAsync(); await edit;
     }
     [Fact]
+    public async Task DefaultEndpointLookupCannotFollowASameIdReplacementOrAnInvalidatedIntent()
+    {
+        var first = new FakeConnection();
+        var next = new FakeConnection();
+        var factory = new FakeFactory(first, next);
+        var audio = new FakeAudio();
+        await using var controller = new SessionController(factory, audio);
+        var inactive = controller.CaptureAutomaticRequest();
+        await controller.StartAsync(Pod(), Settings());
+        await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var old = controller.CaptureAutomaticRequest();
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.True(audio.Muted);
+        Assert.False(await controller.TryHandleDefaultEndpointAsync(inactive, false));
+        Assert.False(await controller.TryHandleDefaultEndpointAsync(old, true));
+        var current = controller.CaptureAutomaticRequest();
+        controller.InvalidateAutomaticRequests();
+        Assert.False(await controller.TryHandleDefaultEndpointAsync(current, true));
+        Assert.True(audio.Muted);
+        Assert.False(next.Disposed);
+        Assert.Equal(2, factory.OpenCount);
+    }
+
+    [Fact]
+    public async Task DefaultEndpointRestartUsesTheLatestCompleteTransportForTheCurrentOwner()
+    {
+        var first = new FakeConnection();
+        var next = new FakeConnection();
+        var factory = new FakeFactory(first, next);
+        await using var controller = new SessionController(factory, new FakeAudio());
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var request = controller.CaptureAutomaticRequest();
+        var updated = Pod() with { Address = "192.0.2.2", Port = 7001 };
+        await controller.RefreshReceiverAsync(updated, controller.Snapshot, new Dictionary<string, string>());
+        Assert.Equal(Pod().Address, controller.Snapshot.Receiver?.Address);
+        Assert.True(await controller.TryHandleDefaultEndpointAsync(request, false));
+        Assert.Equal(1, factory.OpenCount);
+        Assert.True(await controller.TryHandleDefaultEndpointAsync(request, true));
+        await next.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var start = next.Commands.Single(c => c.Command == "start").Parameters;
+        var peer = start.GetProperty("peers")[0];
+        Assert.Equal(updated.Address, peer.Text("host"));
+        Assert.Equal(updated.Port, peer.Integer("port"));
+        Assert.Equal("automatic", start.Text("intent"));
+    }
+
+    [Fact]
+    public async Task StopDuringDefaultEndpointCleanupPreventsAReplacementWorker()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var process = new FakeConnection { BlockDispose = release };
+        var factory = new FakeFactory(process);
+        await using var controller = new SessionController(factory, new FakeAudio());
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var restart = controller.TryHandleDefaultEndpointAsync(controller.CaptureAutomaticRequest(), true);
+        Task stop;
+        try
+        {
+            await process.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            stop = controller.StopAsync();
+        }
+        finally { release.TrySetResult(); }
+        Assert.False(await restart.WaitAsync(TimeSpan.FromSeconds(5)));
+        await stop.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        Assert.Equal(1, factory.OpenCount);
+    }
+
+    [Theory]
+    [InlineData("endpoint")]
+    [InlineData("application")]
+    public async Task DefaultEndpointChangesLeaveExplicitCaptureAlone(string mode)
+    {
+        var process = new FakeConnection();
+        var factory = new FakeFactory(process);
+        await using var controller = new SessionController(factory, new FakeAudio());
+        var settings = Settings();
+        settings.CaptureMode = mode;
+        settings.CaptureEndpoint = "chosen";
+        settings.CaptureApplicationPath = "synthetic.exe";
+        await controller.StartAsync(Pod(), settings);
+        await process.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.True(await controller.TryHandleDefaultEndpointAsync(controller.CaptureAutomaticRequest(), true));
+        Assert.False(process.Disposed);
+        Assert.Equal(1, factory.OpenCount);
+    }
+
+    [Fact]
     public async Task PassiveIdentityMigrationPreservesEffectiveSettingsAndLiveUpdatesStayHot()
     {
         var connection = new FakeConnection(); var factory = new FakeFactory(connection);
@@ -1244,6 +1404,69 @@ public sealed class SessionTests
         await controller.StartAsync(Pod(), Settings()).WaitAsync(TimeSpan.FromSeconds(1)); await process.Started.Task.WaitAsync(TimeSpan.FromSeconds(1));
         Assert.Equal(PlaybackState.Connecting, controller.Snapshot.State); await controller.StopAsync(); Assert.True(process.Disposed); Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
     }
+    [Fact]
+    public async Task SavedGainCannotOvertakeTheStartCommand()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var process = new FakeConnection();
+        process.BeforeSend = async (command, cancellation) =>
+        {
+            if (command.Command != "start") return;
+            entered.TrySetResult();
+            await release.Task.WaitAsync(cancellation);
+        };
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio());
+        var settings = Settings();
+        await controller.StartAsync(Pod(), settings);
+        Task update;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            settings.MasterVolume = 37;
+            update = controller.UpdateSettingsAsync(settings);
+        }
+        finally { release.TrySetResult(); }
+        await update.WaitAsync(TimeSpan.FromSeconds(5));
+        var commands = process.Commands.Where(c => c.Command is "start" or "set_gain").ToArray();
+        Assert.Equal(new[] { "start", "set_gain" }, commands.Select(c => c.Command));
+        Assert.Equal(.1, commands[0].Parameters.Number("gain"));
+        Assert.Equal(.37, commands[1].Parameters.Number("gain"));
+    }
+
+    [Fact]
+    public async Task GainDuringHandshakeIsIncludedInStartWithoutAnEarlyCommand()
+    {
+        var process = new FakeConnection { RespondHello = false };
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio());
+        var settings = Settings();
+        await controller.StartAsync(Pod(), settings);
+        await Until(() => process.Commands.Any(c => c.Command == "hello"));
+        settings.MasterVolume = 42;
+        await controller.UpdateSettingsAsync(settings).WaitAsync(TimeSpan.FromSeconds(5));
+        process.EmitHello();
+        await process.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.DoesNotContain(process.Commands, c => c.Command == "set_gain");
+        Assert.Equal(.42, process.Commands.Single(c => c.Command == "start").Parameters.Number("gain"));
+    }
+
+    [Fact]
+    public async Task SavedVolumeFromAnEarlierOwnerCannotReachASameIdReplacement()
+    {
+        var first = new FakeConnection();
+        var replacement = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(first, replacement), new FakeAudio());
+        await controller.StartAsync(Pod(), Settings());
+        await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var owner = controller.CaptureAutomaticRequest().Generation;
+        await controller.StartAsync(Pod(), Settings());
+        await replacement.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await controller.ApplySavedMasterVolumeAsync(owner, 37);
+        Assert.DoesNotContain(replacement.Commands, c => c.Command == "set_gain");
+        await controller.SetMutedAsync(false);
+        Assert.Equal(.1, replacement.Commands.Single(c => c.Command == "set_gain").Parameters.Number("gain"));
+    }
+
     [Fact]
     public async Task GainPrecedesAudioAndIgnoresLegacyReceiverVolume()
     {
@@ -1355,6 +1578,44 @@ public sealed class SessionTests
         Assert.Equal("a", commands.Single(c => c.Command == "start").Parameters.GetProperty("peers")[0].Text("receiver_id"));
     }
     [Fact]
+    public async Task CapabilityProbeAndStartUseTheSameCapturedMembers()
+    {
+        var members = new[] { Pod("first") with { Address = "192.0.2.010", IsLeader = true },
+                              Pod("second") with { Address = "192.0.2.11", Port = 7001 } };
+        var group = new Receiver("stereo:test", "Stereo", members[0].Address) { Members = members };
+        var profiles = new[] { new { codec = "auto", transport = "auto", timing = "auto", sample_rate = 44100,
+            selected_codec = "alac", selected_transport = "realtime", selected_timing = "ptp" } };
+        var connection = new FakeConnection
+        {
+            ReceiverCapabilityResponse = new { @event = "receiver_capabilities", members = members.Select(member =>
+                new { receiver_id = member.Id, host = System.Net.IPAddress.Parse(member.Address).ToString(), port = member.Port, known = true, profiles }).ToArray() },
+            BeforeSend = (command, _) =>
+            {
+                if (command.Command == "hello") members[1] = members[1] with { Address = "192.0.2.99", Port = 7002 };
+                return Task.CompletedTask;
+            }
+        };
+        await using var controller = new SessionController(new FakeFactory(connection), new FakeAudio(),
+            timing: Fast, sessionRecords: _ => { });
+        await controller.StartAsync(group, Settings());
+        await connection.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        foreach (var command in new[] { "get_receiver_capabilities", "start" })
+        {
+            var peers = connection.Commands.Single(c => c.Command == command).Parameters.GetProperty("peers");
+            Assert.Equal(new[] { ("first", "192.0.2.8", 7000), ("second", "192.0.2.11", 7001) },
+                peers.EnumerateArray().Select(peer => (peer.Text("receiver_id"), peer.Text("host"), peer.GetProperty("port").GetInt32())));
+        }
+    }
+    [Fact]
+    public async Task CapabilityCatalogRejectsUnspecifiedAddressBeforeProbing()
+    {
+        var connection = new FakeConnection { ReceiverCapabilityResponse = new { @event = "receiver_capabilities", members = Array.Empty<object>() } };
+        var catalog = new ReceiverCapabilityCatalog(new FakeFactory(connection));
+        await Assert.ThrowsAsync<IOException>(() => catalog.QueryAsync(Pod("test") with { Address = "0.0.0.0" }));
+        Assert.DoesNotContain(connection.Commands, command => command.Command == "get_receiver_capabilities");
+    }
+    [Fact]
     public async Task SwitchingWaitsForPreviousCleanupAndRejectsStaleEvents()
     {
         var first = new FakeConnection(); var second = new FakeConnection(false); var factory = new FakeFactory(first, second); await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast);
@@ -1362,13 +1623,93 @@ public sealed class SessionTests
         await controller.StartAsync(Pod("b"), Settings()); await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(1)); Assert.True(first.Disposed);
         second.Emit("error", session: first.Session, message: "stale"); second.Emit("streaming"); await Until(() => controller.Snapshot.State == PlaybackState.Streaming); Assert.Equal("b", controller.Snapshot.Receiver!.Id);
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ShutdownDuringPairCleanupSkipsTheNextProcess(bool stereo)
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = new FakeConnection { BlockDispose = release };
+        var factory = new FakeFactory(first, new FakeConnection(), new FakeConnection());
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        var receiver = stereo ? Pod() with { StereoId = "pair", Members = [Pod(), Pod("b") with { Address = "127.0.0.2" }] } : Pod();
+        try
+        {
+            await controller.PairAsync(receiver, Settings(), (_, _) => Task.FromResult<string?>("1234"));
+            await first.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            controller.BeginShutdown();
+        }
+        finally { release.TrySetResult(); }
+        await Until(() => controller.Snapshot.State != PlaybackState.Pairing);
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        Assert.Equal(1, factory.OpenCount);
+    }
+    [Fact]
+    public async Task ShutdownDuringBackoffSkipsTheNextPlaybackProcess()
+    {
+        var first = new FakeConnection();
+        var factory = new FakeFactory(first, new FakeConnection());
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        var backoff = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var ended = new TaskCompletionSource<PlaybackState>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += state =>
+        {
+            if (state.State == PlaybackState.Connecting && state.Diagnostics?.LastFault is not null)
+            {
+                controller.BeginShutdown();
+                backoff.TrySetResult();
+            }
+            if (backoff.Task.IsCompleted && state.State is PlaybackState.Idle or PlaybackState.Streaming)
+                ended.TrySetResult(state.State);
+        };
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        first.EmitData(new { @event = "error", code = "clock_lost", retryable = true });
+        await backoff.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(PlaybackState.Idle, await ended.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1, factory.OpenCount);
+    }
+    [Fact]
+    public async Task ShutdownClosesAdmissionEvenWhenReplacementIsWaitingForCleanup()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = new FakeConnection { BlockDispose = release };
+        var factory = new FakeFactory(first, new FakeConnection(), new FakeConnection());
+        var limit = TimeSpan.FromSeconds(5);
+        await using var controller = new SessionController(factory, new FakeAudio(),
+            timing: Fast with { Read = limit }, sessionRecords: _ => { });
+        Task replacement;
+        try
+        {
+            await controller.StartAsync(Pod(), Settings());
+            await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            replacement = controller.StartAsync(Pod("next"), Settings());
+            await first.Disposing.Task.WaitAsync(limit);
+            controller.BeginShutdown();
+        }
+        finally { release.TrySetResult(); }
+        await replacement.WaitAsync(limit);
+        Assert.True(first.Disposed);
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        await controller.PairAsync(Pod(), Settings(), (_, _) => throw new InvalidOperationException("Unexpected prompt."));
+        Assert.False(await controller.TryStartAutomaticAsync(controller.CaptureAutomaticRequest(), Pod(), Settings()));
+        await controller.StartAsync(Pod(), Settings());
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        Assert.Equal(1, factory.OpenCount);
+    }
     [Fact]
     public async Task SwitchDuringFailureWaitsForDispose()
     {
         var first = new FakeConnection { BlockDispose = new(TaskCreationOptions.RunContinuationsAsynchronously) }; var second = new FakeConnection(); await using var controller = new SessionController(new FakeFactory(first, second), new FakeAudio(), timing: Fast);
-        await controller.StartAsync(Pod(), Settings()); await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
-        first.Emit("error", message: "peer disconnected"); await first.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(1));
-        var change = controller.StartAsync(Pod("b"), Settings()); Assert.False(second.Started.Task.IsCompleted); first.BlockDispose.SetResult(); await change; await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(1)); Assert.True(first.Disposed);
+        Task change;
+        try
+        {
+            await controller.StartAsync(Pod(), Settings()); await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            first.Emit("error", message: "peer disconnected"); await first.Disposing.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            change = controller.StartAsync(Pod("b"), Settings()); Assert.False(second.Started.Task.IsCompleted);
+        }
+        finally { first.BlockDispose.TrySetResult(); }
+        await change; await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(1)); Assert.True(first.Disposed);
     }
     [Fact]
     public async Task ReconnectCleansOldProcessAndUsesFreshSession()
@@ -1408,6 +1749,51 @@ public sealed class SessionTests
         await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
         Assert.False(controller.RequiresManualReconnect); Assert.Equal(2, factory.OpenCount);
         Assert.Equal("manual", second.Commands.Single(c => c.Command == "start").Parameters.Text("intent"));
+    }
+    [Theory]
+    [InlineData("preempted", false)]
+    [InlineData("ownership_unconfirmed", true)]
+    public async Task ReconnectRechecksAdmissionAfterCleanup(string code, bool stop)
+    {
+        var first = new FakeConnection(); var second = new FakeConnection();
+        var factory = new FakeFactory(first, second); var audio = new FakeAudio();
+        await using var controller = new SessionController(factory, audio, timing: Fast, sessionRecords: _ => { });
+        var receiver = Pod(); var settings = Settings();
+        await controller.StartAsync(receiver, settings);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        first.EmitData(new { @event = "error", code, channel = "preemption", retryable = false, message = "ownership test" });
+        await Until(() => controller.RequiresManualReconnect && !controller.Snapshot.IsActive);
+        var failed = controller.Snapshot;
+        var intent = controller.CaptureAutomaticRequest().ExplicitIntent;
+        var entered = audio.RestoreEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = audio.RestoreGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var eligible = true;
+        Task<bool> reconnect;
+        Task stopping = Task.CompletedTask;
+        try
+        {
+            reconnect = controller.TryReconnectAsync(failed, intent, receiver, settings, () => Volatile.Read(ref eligible));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            if (stop) stopping = controller.StopAsync();
+            else Volatile.Write(ref eligible, false);
+        }
+        finally { release.TrySetResult(); }
+        Assert.False(await reconnect.WaitAsync(TimeSpan.FromSeconds(3)));
+        await stopping.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(1, factory.OpenCount);
+        Assert.True(controller.RequiresManualReconnect);
+        Assert.False(await controller.TryReconnectAsync(failed, intent, receiver, settings, () => true));
+        if (stop)
+        {
+            Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+            return;
+        }
+        Assert.Equal(failed.State, controller.Snapshot.State);
+        Assert.Equal(failed.Message, controller.Snapshot.Message);
+        Assert.Equal(failed.Receiver, controller.Snapshot.Receiver);
+        Assert.True(await controller.TryReconnectAsync(controller.Snapshot, intent, receiver, settings, () => true));
+        await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal("manual", Assert.Single(second.Commands, c => c.Command == "start").Parameters.Text("intent"));
     }
     [Fact]
     public async Task ClockFaultLoopDoesNotReplenishRetriesFromStreamingUptime()
@@ -1518,6 +1904,132 @@ public sealed class SessionTests
     {
         var process = new FakeConnection(); var audio = new FakeAudio(); await using var controller = new SessionController(new FakeFactory(process), audio, timing: Fast);
         await controller.StartAsync(Pod(), Settings()); await Until(() => audio.Muted); process.Emit("error", message: "peer closed"); await Until(() => process.Disposed && controller.Snapshot.State == PlaybackState.Error); Assert.False(audio.Muted);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorkerDisposalFailureBlocksReplacementAndStopJoinsMuteRestoreBeforeRetry(bool originallyMuted)
+    {
+        var process = new FakeConnection(); var factory = new FakeFactory(process);
+        var audio = new FakeAudio { Muted = originallyMuted };
+        await using var controller = new SessionController(factory, audio, sessionRecords: _ => { });
+        var settings = Settings(); settings.MuteWhileStreaming = true;
+        var limit = TimeSpan.FromSeconds(5);
+        var streaming = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanupAtError = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += snapshot =>
+        {
+            if (snapshot.State == PlaybackState.Streaming) streaming.TrySetResult();
+            if (snapshot.State == PlaybackState.Error) cleanupAtError.TrySetResult(controller.NeedsCleanup);
+        };
+        await controller.StartAsync(Pod(), settings);
+        await streaming.Task.WaitAsync(limit);
+        var entered = audio.RestoreEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = audio.RestoreGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var attempts = 0; var restoredBeforeRetry = false;
+        process.BeforeDispose = () =>
+        {
+            var attempt = Interlocked.Increment(ref attempts);
+            if (attempt == 2) restoredBeforeRetry = audio.SavedMute is null && audio.Muted == originallyMuted;
+            if (attempt <= 2) throw new EngineShutdownException(process, new IOException("Synthetic disposal failure"));
+        };
+        Task? stop = null;
+        try
+        {
+            process.EmitData(new { @event = "error", code = "peer_closed", message = "Synthetic terminal fault", retryable = false });
+            Assert.True(await cleanupAtError.Task.WaitAsync(limit));
+            await entered.Task.WaitAsync(limit);
+            Assert.Equal("engine_cleanup_failed", controller.Snapshot.Diagnostics?.LastFault?.Code);
+            Assert.Equal(originallyMuted, audio.SavedMute);
+            Assert.True(audio.Muted);
+            Assert.False(await controller.TryStartAutomaticAsync(controller.CaptureAutomaticRequest(), Pod("b"), settings).WaitAsync(limit));
+            await Assert.ThrowsAsync<EngineShutdownException>(() => controller.StopForRestartAsync().WaitAsync(limit));
+            await Assert.ThrowsAsync<EngineShutdownException>(() => controller.StartAsync(Pod("b"), settings).WaitAsync(limit));
+            await Assert.ThrowsAsync<EngineShutdownException>(() => controller.PairAsync(Pod("b"), settings, (_, _) => Task.FromResult<string?>(null)).WaitAsync(limit));
+            Assert.Equal("a", controller.Snapshot.Receiver?.Id);
+
+            stop = controller.StopAsync();
+            Assert.False(stop.IsCompleted);
+            Assert.Equal(1, attempts);
+            release.TrySetResult();
+            await Assert.ThrowsAsync<EngineShutdownException>(() => stop.WaitAsync(limit));
+            stop = null;
+            Assert.Equal(2, attempts);
+            Assert.True(restoredBeforeRetry);
+            Assert.True(controller.NeedsCleanup);
+            Assert.False(process.Disposed);
+
+            await controller.StopAsync().WaitAsync(limit);
+            Assert.Equal(3, attempts);
+            Assert.True(process.Disposed);
+            Assert.False(controller.NeedsCleanup);
+            Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+            Assert.Equal(originallyMuted, audio.Muted);
+            Assert.Equal(1, factory.OpenCount);
+        }
+        finally
+        {
+            release.TrySetResult();
+            process.BeforeDispose = null;
+            try { await (stop ?? controller.StopAsync()).WaitAsync(limit); }
+            catch (EngineShutdownException) { await controller.StopAsync().WaitAsync(limit); }
+        }
+    }
+    [Fact]
+    public async Task ReplacementPublishesCleanupFailureWhenCancelledPairDisposalFails()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pair = new FakeConnection { BlockDispose = release };
+        var factory = new FakeFactory(pair);
+        await using var controller = new SessionController(factory, new FakeAudio(), sessionRecords: _ => { });
+        var limit = TimeSpan.FromSeconds(5);
+        var attempts = 0;
+        pair.BeforeDispose = () =>
+        {
+            if (++attempts == 1) throw new EngineShutdownException(pair, new IOException("Synthetic disposal failure"));
+        };
+        Task replacement;
+        try
+        {
+            await controller.PairAsync(Pod(), Settings(), (_, _) => Task.FromResult<string?>(null));
+            await pair.Disposing.Task.WaitAsync(limit);
+            Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+            replacement = controller.StartAsync(Pod("b"), Settings());
+            Assert.False(replacement.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+        await Assert.ThrowsAsync<EngineShutdownException>(() => replacement.WaitAsync(limit));
+        Assert.True(controller.NeedsCleanup);
+        Assert.Equal(PlaybackState.Error, controller.Snapshot.State);
+        Assert.Equal("engine_cleanup_failed", controller.Snapshot.Diagnostics?.LastFault?.Code);
+        Assert.Equal("a", controller.Snapshot.Receiver?.Id);
+        Assert.Equal(1, factory.OpenCount);
+        await controller.StopAsync().WaitAsync(limit);
+        Assert.Equal(2, attempts);
+        Assert.False(controller.NeedsCleanup);
+    }
+    [Fact]
+    public async Task StopSurfacesANewDisposalFailureBeforeRetryingOnTheNextStop()
+    {
+        var process = new FakeConnection(); var factory = new FakeFactory(process);
+        await using var controller = new SessionController(factory, new FakeAudio(), sessionRecords: _ => { });
+        var limit = TimeSpan.FromSeconds(5);
+        await controller.StartAsync(Pod(), Settings());
+        await process.Started.Task.WaitAsync(limit);
+        var attempts = 0;
+        process.BeforeDispose = () =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1)
+                throw new EngineShutdownException(process, new IOException("Synthetic disposal failure"));
+        };
+        await Assert.ThrowsAsync<EngineShutdownException>(() => controller.StopAsync().WaitAsync(limit));
+        Assert.True(controller.NeedsCleanup);
+        Assert.Equal(1, attempts);
+        await controller.StopAsync().WaitAsync(limit);
+        Assert.Equal(2, attempts);
+        Assert.True(process.Disposed);
+        Assert.False(controller.NeedsCleanup);
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
     }
     [Fact]
     public async Task TurningOffMuteWhileStreamingRestoresImmediately()
@@ -1803,6 +2315,63 @@ public sealed class SessionTests
         await Until(() => controller.Snapshot.Diagnostics?.Transport is not null); Assert.Equal(2, controller.Snapshot.Diagnostics!.TransportBeforeFault!.SenderLateRecoveries);
         await controller.StartAsync(Pod("new"), settings); await Until(() => factory.OpenCount == 3 && controller.Snapshot.State == PlaybackState.Streaming);
         Assert.Equal(0, controller.Snapshot.Diagnostics!.ReconnectCount); Assert.Null(controller.Snapshot.Diagnostics.LastFault);
+    }
+    [Fact]
+    public async Task RetryDetailsSurviveBackoffAndMetricsButExpireWhenPlaybackRecovers()
+    {
+        var first = new FakeConnection(false);
+        var second = new FakeConnection(false);
+        var factory = new FakeFactory(first, second);
+        var timeout = TimeSpan.FromSeconds(5);
+        await using var controller = new SessionController(factory, new FakeAudio(),
+            timing: Fast with { Connect = timeout, Read = timeout }, sessionRecords: _ => { });
+        var backoff = new TaskCompletionSource<SessionSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += snapshot =>
+        {
+            if (snapshot.State == PlaybackState.Connecting && snapshot.Diagnostics?.LastFault is not null && factory.OpenCount == 1)
+                backoff.TrySetResult(snapshot);
+        };
+        await controller.StartAsync(Pod(), Settings());
+        await first.Started.Task.WaitAsync(timeout);
+        first.Emit("streaming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        first.EmitData(new { @event = "error", code = "clock_lost", channel = "clock", message = "Synthetic clock failure", retryable = true });
+        var waiting = await backoff.Task.WaitAsync(timeout);
+        var fault = Assert.IsType<EngineNotice>(waiting.Diagnostics?.LastFault);
+        Assert.Equal(fault.Detail, ErrorDetailsText.For(waiting, ""));
+
+        await second.Started.Task.WaitAsync(timeout);
+        var status = controller.Snapshot.Message;
+        Assert.Equal(fault.Detail, ErrorDetailsText.For(controller.Snapshot, ""));
+        second.Emit("resuming");
+        second.Emit("capture_metrics", metrics: new { underrun_packets = 7 });
+        await Until(() => controller.Snapshot.Metrics?.Underruns == 7);
+        Assert.Equal(status, controller.Snapshot.Message);
+        Assert.Equal(fault.Detail, ErrorDetailsText.For(controller.Snapshot, ""));
+
+        second.Emit("streaming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Empty(ErrorDetailsText.For(controller.Snapshot, ""));
+        second.Emit("standby");
+        await Until(() => controller.Snapshot.State == PlaybackState.Standby);
+        second.Emit("resuming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Connecting);
+        Assert.Equal(L.Get("Audio detected; reconnecting…"), controller.Snapshot.Message);
+        Assert.Equal(fault, controller.Snapshot.Diagnostics?.LastFault);
+        Assert.Empty(ErrorDetailsText.For(controller.Snapshot, ""));
+    }
+    [Fact]
+    public async Task FirstAudioAfterWaitingIsAnInitialConnection()
+    {
+        var first = new FakeConnection(false);
+        await using var controller = new SessionController(new FakeFactory(first), new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        await controller.StartAsync(Pod(), Settings());
+        await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        first.Emit("standby");
+        await Until(() => controller.Snapshot.State == PlaybackState.Standby);
+        first.Emit("resuming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Connecting);
+        Assert.Equal(L.Get("Connecting…"), controller.Snapshot.Message);
     }
     [Fact]
     public async Task StructuredNonretryableFaultDoesNotDependOnMessageText()
@@ -2260,17 +2829,30 @@ public sealed class SessionTests
             if (Commands.Any(c => c.Command == "set_lead")) LeadReadStarted.TrySetResult();
             try { return await _events.Reader.ReadAsync(cancellation); } catch (ChannelClosedException) { return null; }
         }
-        public async ValueTask DisposeAsync() { Disposing.TrySetResult(); if (BlockDispose is not null) await BlockDispose.Task; Disposed = true; _events.Writer.TryComplete(); DisposedSignal.TrySetResult(); }
+        public Action? BeforeDispose;
+        public async ValueTask DisposeAsync()
+        {
+            Disposing.TrySetResult();
+            if (BlockDispose is not null) await BlockDispose.Task;
+            BeforeDispose?.Invoke();
+            Disposed = true; _events.Writer.TryComplete(); DisposedSignal.TrySetResult();
+        }
     }
     private sealed class FakeAudio : IAudioService
     {
         public bool Muted;
+        public bool? SavedMute;
         public int MuteCalls;
         public TaskCompletionSource? RestoreEntered, RestoreGate;
         public event Action? EndpointsChanged { add { } remove { } }
         public Task<string?> GetDefaultEndpointIdAsync() => Task.FromResult<string?>("default");
         public Task<IReadOnlyList<AudioEndpoint>> GetEndpointsAsync() => Task.FromResult<IReadOnlyList<AudioEndpoint>>([]);
-        public Task MuteAsync(string? endpointId) { ++MuteCalls; Muted = true; return Task.CompletedTask; }
-        public async Task RestoreAsync() { Muted = false; RestoreEntered?.TrySetResult(); if (RestoreGate is not null) await RestoreGate.Task; }
+        public Task MuteAsync(string? endpointId) { ++MuteCalls; SavedMute ??= Muted; Muted = true; return Task.CompletedTask; }
+        public async Task RestoreAsync()
+        {
+            RestoreEntered?.TrySetResult();
+            if (RestoreGate is not null) await RestoreGate.Task;
+            if (SavedMute is { } original) { Muted = original; SavedMute = null; }
+        }
     }
 }

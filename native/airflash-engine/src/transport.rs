@@ -175,6 +175,15 @@ pub struct HealthSnapshot {
     pub feedback_delayed: bool,
 }
 #[derive(Default)]
+enum Ownership {
+    #[default]
+    Confirmed,
+    /// A signal has arrived since the last drain, even if the bounded queue fills.
+    Pending,
+    /// Drained for a probe. Stop must still skip TEARDOWN until the result arrives.
+    Checking,
+}
+#[derive(Default)]
 struct HealthState {
     metrics: HealthSnapshot,
     failure: Option<Fault>,
@@ -187,8 +196,7 @@ struct HealthState {
     /// Control-plane symptoms of a takeover. They are evidence only: the
     /// session thread probes the receiver's live `statusFlags` before deciding.
     preemption_signals: Vec<Signal>,
-    /// Retained after draining signals so cancellation cannot lose cleanup safety.
-    ownership_uncertain: bool,
+    ownership: Ownership,
 }
 #[derive(Clone, Default)]
 pub struct Health(Arc<Mutex<HealthState>>);
@@ -269,7 +277,7 @@ impl Health {
     pub fn preemption_signal(&self, signal: Signal) {
         let mut state = self.0.lock().unwrap();
         if signal.ends_session() || matches!(signal, Signal::FeedbackLost | Signal::ClockLost) {
-            state.ownership_uncertain = true;
+            state.ownership = Ownership::Pending;
         }
         if state.preemption_signals.len() == 8 {
             state.preemption_signals.remove(0);
@@ -277,18 +285,29 @@ impl Health {
         state.preemption_signals.push(signal);
     }
     pub fn ownership_uncertain(&self) -> bool {
-        self.0.lock().unwrap().ownership_uncertain
+        !matches!(self.0.lock().unwrap().ownership, Ownership::Confirmed)
     }
     /// The ownership probe settled on `ours_active`: the receiver is still
     /// serving this session, so a timing or feedback symptom was not a
-    /// takeover. Clear the cleanup guard so an ordinary stop tears the session
-    /// down instead of leaking it.
+    /// takeover. A newer, undrained signal still requires its own probe.
     pub fn clear_ownership_uncertain(&self) {
-        self.0.lock().unwrap().ownership_uncertain = false;
+        self.try_clear_ownership_uncertain();
+    }
+    pub(crate) fn try_clear_ownership_uncertain(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if matches!(state.ownership, Ownership::Pending) {
+            return false;
+        }
+        state.ownership = Ownership::Confirmed;
+        true
     }
     /// Take the symptoms collected since the previous poll.
     pub fn take_preemption_signals(&self) -> Vec<Signal> {
-        std::mem::take(&mut self.0.lock().unwrap().preemption_signals)
+        let mut state = self.0.lock().unwrap();
+        if matches!(state.ownership, Ownership::Pending) {
+            state.ownership = Ownership::Checking;
+        }
+        std::mem::take(&mut state.preemption_signals)
     }
     fn notice(&self, host: &str, channel: &str, code: &str, message: &str, recovered: bool) {
         let mut state = self.0.lock().unwrap();
