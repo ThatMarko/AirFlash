@@ -237,6 +237,55 @@ mod tests {
         assert_eq!(p.history.len(), MAX_HISTORY);
     }
     #[test]
+    fn a_group_packet_remains_repairable_until_its_own_playout_deadline() {
+        for rate in SUPPORTED_RATES {
+            let mut sender = Packetizer::with_rate([7; 32], u16::MAX, 200, 1, rate);
+            sender.configure_latency(Duration::from_millis(120));
+            let start = Instant::now();
+            // A -500 ms peer adds 500 ms of group headroom. This peer is at +500 ms.
+            let deadline = start + Duration::from_millis(1120);
+            let pcm = [0; PCM_BYTES];
+            let original = sender.packet_at(&pcm, true, start, deadline).unwrap();
+            let later = start + Duration::from_millis(1050);
+            let check = |p: &Packetizer, at| {
+                let Retransmit::Packet(reply) = p.retransmit_packet(u16::MAX, at) else {
+                    panic!("playable packet lost at {at:?}");
+                };
+                assert_eq!(&reply[4..], &original);
+            };
+            check(&sender, later);
+            sender.packet_at(&pcm, false, later, deadline + Duration::from_secs(1)).unwrap();
+            check(&sender, later);
+            assert!(matches!(
+                sender.retransmit_packet(u16::MAX, deadline),
+                Retransmit::Expired
+            ));
+            sender.shift_playout(20_000, Duration::from_millis(20));
+            check(&sender, deadline);
+            sender.shift_playout(-20_000, Duration::ZERO);
+            assert!(matches!(
+                sender.retransmit_packet(u16::MAX, deadline),
+                Retransmit::Expired
+            ));
+            assert_eq!(sender.seq, 1);
+        }
+    }
+
+    #[test]
+    fn long_playout_deadlines_cannot_grow_the_repair_cache() {
+        let mut sender = Packetizer::new([5; 32], 0, 0, 1);
+        let start = Instant::now();
+        for _ in 0..=MAX_HISTORY {
+            sender
+                .packet_at(&[0; PCM_BYTES], false, start, start + Duration::from_secs(5))
+                .unwrap();
+        }
+        assert_eq!(sender.history.len(), MAX_HISTORY);
+        assert!(matches!(sender.retransmit_packet(0, start), Retransmit::Missing));
+        assert!(matches!(sender.retransmit_packet(1, start), Retransmit::Packet(_)));
+    }
+
+    #[test]
     fn audio_format_encodes_codec_and_rate() {
         assert_eq!(audio_format(false, 44100), 1 << 11);
         assert_eq!(audio_format(false, 48000), 1 << 15);
