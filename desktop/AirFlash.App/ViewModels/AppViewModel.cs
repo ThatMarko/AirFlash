@@ -497,16 +497,25 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         await _settingsGate.WaitAsync();
         try
         {
-            if (Obsolete()) return;
+            if (_closing || _resetting || IsStopping) return;
             var next = await _audio.GetDefaultEndpointIdAsync();
-            if (Obsolete()) return;
-            var restarted = false;
-            if (!IsStopping && _settings.CaptureMode == "loopback" && next != _defaultEndpoint && authority.Snapshot.IsActive)
-                restarted = await Session.TryRestartForEndpointAsync(_settings.Clone(), authority.Owner, authority.AutomaticIntent, CaptureSessionSettingsContext());
-            else if (!IsStopping && !authority.Snapshot.IsActive)
-                await Session.TryRestoreAudioIfInactiveAsync(authority.Owner, authority.AutomaticIntent);
-            // A new owner must still be able to observe a change that this request did not apply.
-            if (restarted || !Obsolete()) _defaultEndpoint = next;
+            if (_closing || _resetting || IsStopping) return;
+            // Pairing has not opened loopback capture yet. A default observed now
+            // is its starting point, even if the lookup began for the last owner.
+            // Once playback starts, only its own observation can consume a change.
+            if (Session.Capture().Snapshot.State == PlaybackState.Pairing)
+            {
+                _defaultEndpoint = next;
+            }
+            else if (!Obsolete())
+            {
+                var restarted = false;
+                if (_settings.CaptureMode == "loopback" && next != _defaultEndpoint && authority.Snapshot.IsActive)
+                    restarted = await Session.TryRestartForEndpointAsync(_settings.Clone(), authority.Owner, authority.AutomaticIntent, CaptureSessionSettingsContext());
+                else if (!authority.Snapshot.IsActive)
+                    await Session.TryRestoreAudioIfInactiveAsync(authority.Owner, authority.AutomaticIntent);
+                if (restarted || !Obsolete()) _defaultEndpoint = next;
+            }
         }
         catch (Exception) when (Obsolete()) { }
         catch (Exception error) { ShowError(error); }
