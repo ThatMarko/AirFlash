@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs::File,
     io::Write,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -62,6 +63,7 @@ const REBIND_STORM_WINDOW: Duration = Duration::from_secs(60);
 const REBIND_STORM_COUNT: usize = 3;
 const STORM_WARNING_GAP: Duration = Duration::from_secs(300);
 const WARNING_QUEUE_CAP: usize = 16;
+const QUEUE_CAPACITY_MS: usize = 60;
 
 #[derive(Clone, Copy)]
 struct Frame {
@@ -272,6 +274,20 @@ impl State {
         self.metrics.discontinuities += 1;
         self.metrics.last_discontinuity = Some(reason.into());
     }
+    fn trim_to_target(&mut self, cutoff: u64) -> bool {
+        let before = self.frames.len();
+        while self.frames.len() > self.target
+            || self
+                .frames
+                .front()
+                .is_some_and(|queued| queued.frame.qpc < cutoff)
+        {
+            self.frames.pop_front();
+        }
+        let dropped = before - self.frames.len();
+        self.metrics.dropped_frames += dropped as u64;
+        dropped != 0
+    }
     fn warn(&mut self, warning: CaptureWarning) {
         if self.warnings.len() == WARNING_QUEUE_CAP {
             self.warnings.pop_front();
@@ -339,7 +355,7 @@ impl Loopback {
         equalizer: crate::equalizer::Control,
         bit_exact: bool,
     ) -> Result<Self> {
-        let capacity = rate as usize * 60 / 1000;
+        let capacity = rate as usize * QUEUE_CAPACITY_MS / 1000;
         let queue_target = rate as usize * 20 / 1000;
         let state = Arc::new(Mutex::new(State {
             splice: crate::continuity::Splice::new(rate),
@@ -437,18 +453,39 @@ impl Loopback {
         Ok(s.frames.len() >= s.target)
     }
     pub fn packet(&self, gain: f32) -> Result<(Vec<u8>, Option<u64>)> {
-        self.packet_inner(gain, false)
+        self.packet_inner(gain, false, None)
+    }
+    pub(crate) fn first_live_packet(&self, gain: f32, now: u64) -> Result<(Vec<u8>, Option<u64>)> {
+        self.packet_inner(gain, false, Some(now))
     }
     pub fn silence_packet(&self, gain: f32) -> Result<(Vec<u8>, Option<u64>)> {
-        self.packet_inner(gain, true)
+        self.packet_inner(gain, true, None)
     }
-    fn packet_inner(&self, gain: f32, force_silence: bool) -> Result<(Vec<u8>, Option<u64>)> {
+    fn packet_inner(
+        &self,
+        gain: f32,
+        force_silence: bool,
+        start_qpc: Option<u64>,
+    ) -> Result<(Vec<u8>, Option<u64>)> {
         let mut s = self.state.lock().unwrap();
         if let Some((sequence, prepared)) = self.equalizer_control.latest() {
             s.equalizer.update(sequence, prepared);
         }
         if let Some(e) = &s.error {
             anyhow::bail!("capture stopped: {e}");
+        }
+        // Capture keeps running during setup. Start with a target-sized tail,
+        // never replaying samples older than the entire queue if capture stopped.
+        // Trim and pull under one lock so no burst can refill the gap in between.
+        if let Some(start) = start_qpc {
+            let cutoff = start.saturating_sub(QUEUE_CAPACITY_MS as u64 * 1_000_000);
+            if s.trim_to_target(cutoff) {
+                // An empty queue already transitions to missing audio below.
+                if !s.frames.is_empty() {
+                    s.boundary_pending = true;
+                }
+                s.metrics.last_discontinuity = Some("startup_trim".into());
+            }
         }
         let mut out = Vec::with_capacity(FRAMES * 4);
         let mut marker = None;
@@ -531,15 +568,7 @@ impl Loopback {
     pub fn discard_stale(&self) {
         let mut s = self.state.lock().unwrap();
         let cutoff = qpc_ns().saturating_sub(20_000_000);
-        while s
-            .frames
-            .front()
-            .is_some_and(|queued| queued.frame.qpc < cutoff)
-            || s.frames.len() > s.target
-        {
-            s.frames.pop_front();
-            s.metrics.dropped_frames += 1;
-        }
+        s.trim_to_target(cutoff);
         s.boundary_pending = true;
         s.metrics.last_discontinuity = Some("scheduler_recovery".into());
     }
@@ -1229,10 +1258,12 @@ impl Pipeline {
         self.slow_chunks = 0;
         self.started = Instant::now();
     }
-    /// Direct path: copy the chunk and apply at most one clock correction. The
-    /// returned flag says whether every frame is still the untouched 16-bit
-    /// capture value, which is what lets the packetiser skip the dither.
-    fn direct_chunk(&mut self, input: &[Vec<f32>], correction: f64) -> (Vec<[f32; 2]>, bool) {
+    /// Copy the chunk and return the output range that still needs dither.
+    fn direct_chunk(
+        &mut self,
+        input: &[Vec<f32>],
+        correction: f64,
+    ) -> (Vec<[f32; 2]>, Range<usize>) {
         let frames = input[0].len();
         self.debt += correction * frames as f64;
         let direction = if self.debt >= 1.0 {
@@ -1252,11 +1283,19 @@ impl Pipeline {
             self.slips += 1;
         }
         let mut out = Vec::with_capacity(frames + 1);
-        match slip {
+        let interpolated = match slip {
             Some(slip) => apply_slip(input, frames, slip, &mut out),
-            None => out.extend((0..frames).map(|i| [input[0][i], input[1][i]])),
-        }
-        (out, self.source_is_pcm16 && slip.is_none())
+            None => {
+                out.extend((0..frames).map(|i| [input[0][i], input[1][i]]));
+                0..0
+            }
+        };
+        let dither = if self.source_is_pcm16 {
+            interpolated
+        } else {
+            0..out.len()
+        };
+        (out, dither)
     }
     /// Give up bit-exactness when the clocks differ too much to absorb with a
     /// slip every second: hand the stream to the resampler for the rest of the
@@ -1331,7 +1370,7 @@ impl Pipeline {
                     });
                 }
             } else {
-                let (frames, clean) = self.direct_chunk(&input, correction);
+                let (frames, dither) = self.direct_chunk(&input, correction);
                 let mut shared = state.lock().unwrap();
                 shared.metrics.bit_exact = true;
                 shared.metrics.slips = self.slips;
@@ -1339,6 +1378,7 @@ impl Pipeline {
                 shared.metrics.slip_interval_s = (self.slips > 0)
                     .then(|| self.started.elapsed().as_secs_f64() / self.slips as f64);
                 for (i, [left, right]) in frames.into_iter().enumerate() {
+                    let clean = !dither.contains(&i);
                     shared.push_frame(Frame {
                         left,
                         right,
@@ -1368,6 +1408,24 @@ fn place_slip(input: &[Vec<f32>], frames: usize, direction: i32) -> Option<Slip>
     if frames < SLIP_WINDOW + 4 {
         return None;
     }
+    let make_slip: fn(usize) -> Slip = if direction > 0 {
+        Slip::Insert
+    } else {
+        Slip::Delete
+    };
+    // Prefer exact stereo silence across the whole interpolation span,
+    // including the extra sample on the left and two on the right used by Hermite.
+    let mut zeros = 0;
+    for i in 0..frames {
+        if input[0][i] == 0.0 && input[1][i] == 0.0 {
+            zeros += 1;
+            if zeros == SLIP_WINDOW + 3 {
+                return Some(make_slip(i - SLIP_WINDOW - 1));
+            }
+        } else {
+            zeros = 0;
+        }
+    }
     let last = frames - SLIP_WINDOW - 2;
     let mut best = (f32::INFINITY, 1usize);
     for n in 1..=last {
@@ -1378,16 +1436,17 @@ fn place_slip(input: &[Vec<f32>], frames: usize, direction: i32) -> Option<Slip>
             best = (score, n);
         }
     }
-    Some(if direction > 0 {
-        Slip::Insert(best.1)
-    } else {
-        Slip::Delete(best.1)
-    })
+    Some(make_slip(best.1))
 }
 
 /// Copy `frames` stereo frames, inserting or deleting exactly one frame inside
-/// the window at `slip`. Everything outside the window is untouched.
-fn apply_slip(input: &[Vec<f32>], frames: usize, slip: Slip, out: &mut Vec<[f32; 2]>) {
+/// the window at `slip`. Return the output range at fractional sample positions.
+fn apply_slip(
+    input: &[Vec<f32>],
+    frames: usize,
+    slip: Slip,
+    out: &mut Vec<[f32; 2]>,
+) -> Range<usize> {
     let (start, produced) = match slip {
         Slip::Insert(start) => (start, SLIP_WINDOW + 1),
         Slip::Delete(start) => (start, SLIP_WINDOW - 1),
@@ -1400,6 +1459,8 @@ fn apply_slip(input: &[Vec<f32>], frames: usize, slip: Slip, out: &mut Vec<[f32;
         out.push(hermite(input, index, (position - whole) as f32));
     }
     out.extend((start + SLIP_WINDOW..frames).map(|i| [input[0][i], input[1][i]]));
+    // j == 0 has no fractional offset and reproduces the original sample.
+    start + 1..start + produced
 }
 
 /// Catmull-Rom interpolation; `frac == 0` returns `input[index]` exactly.
@@ -2451,6 +2512,68 @@ pub(crate) mod tests {
         assert_eq!(source.sample_age_ms(), 0.0);
     }
     #[test]
+    fn first_live_packet_keeps_only_the_newest_target_after_setup() {
+        for rate in [44_100, 48_000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            let target = rate as usize * 20 / 1000;
+            let capacity = rate as usize * 60 / 1000;
+            enqueue(&source, capacity - target, -0.25);
+            enqueue(&source, target, 0.25);
+            let now = source.last_audio();
+            let (pcm, _) = source.first_live_packet(1.0, now).unwrap();
+            let last = i16::from_be_bytes(pcm[pcm.len() - 2..].try_into().unwrap());
+            assert!((8190..=8194).contains(&last), "played old PCM: {last}");
+            assert_eq!(source.depth().0, target - FRAMES);
+            assert_eq!(source.metrics().dropped_frames, (capacity - target) as u64);
+            assert_eq!(source.metrics().underrun_packets, 0);
+
+            // Once sending, ordinary pulls must not trim a burst above the target.
+            enqueue(&source, FRAMES * 2, -0.25);
+            source.packet(1.0).unwrap();
+            assert_eq!(source.depth().0, target);
+            assert_eq!(source.metrics().dropped_frames, (capacity - target) as u64);
+        }
+    }
+    #[test]
+    fn a_new_live_timeline_discards_aged_audio_even_below_the_target() {
+        for rate in [44_100, 48_000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            enqueue(&source, FRAMES, -0.25);
+            let now = source.last_audio() + 100_000_000;
+            let (pcm, marker) = source.first_live_packet(1.0, now).unwrap();
+            assert_eq!(marker, None);
+            assert!(pcm.iter().all(|&byte| byte == 0));
+            assert_eq!(source.metrics().dropped_frames, FRAMES as u64);
+            assert_eq!(
+                source.capture_metrics_report().padding.padded_frames,
+                FRAMES as u64
+            );
+
+            enqueue(&source, FRAMES, 0.25);
+            let fresh = source.last_audio();
+            let (_, marker) = source.first_live_packet(1.0, fresh + 20_000_000).unwrap();
+            assert_eq!(marker, Some(fresh));
+            assert_eq!(source.metrics().dropped_frames, FRAMES as u64);
+            assert_eq!(source.metrics().underrun_packets, 1);
+        }
+    }
+    #[test]
+    fn trimming_on_resume_splices_from_the_previous_output_only_when_needed() {
+        let source = source();
+        enqueue(&source, FRAMES, -0.25);
+        source.packet(1.0).unwrap();
+        let before = source.metrics().transition_count;
+        let target = source.state.lock().unwrap().target;
+        enqueue(&source, target + 1, 0.25);
+        let (pcm, _) = source.first_live_packet(1.0, source.last_audio()).unwrap();
+        let start = i16::from_be_bytes(pcm[..2].try_into().unwrap());
+        assert!((-8194..=-8190).contains(&start));
+        assert_eq!(source.metrics().transition_count, before + 1);
+        source.first_live_packet(1.0, source.last_audio()).unwrap();
+        assert_eq!(source.metrics().transition_count, before + 1);
+        assert_eq!(source.metrics().dropped_frames, 1);
+    }
+    #[test]
     fn padding_counts_missing_output_frames_at_both_rates() {
         for rate in [44100, 48000] {
             for count in [0, FRAMES - 1, FRAMES] {
@@ -2543,6 +2666,71 @@ pub(crate) mod tests {
             assert_eq!(report.metrics.last_audio_qpc_ns, last_audio);
         }
     }
+    #[test]
+    fn concealment_returns_to_a_ringing_filter_without_a_step() {
+        for rate in [44100, 48000] {
+            let mut settings = crate::equalizer::Settings {
+                enabled: true,
+                ..Default::default()
+            };
+            settings.band_gains_db[0] = 12.0;
+            let source = source_with(rate, settings);
+            // End a low tone near its peak, with a substantial filter tail.
+            for i in (1..=20 * FRAMES).rev() {
+                let phase = std::f64::consts::TAU * 31.25 * i as f64 / f64::from(rate);
+                enqueue(&source, 1, 0.8 * phase.cos() as f32);
+                if (i - 1) % FRAMES == 0 {
+                    source.packet(1.0).unwrap();
+                }
+            }
+            let mut pcm = source.packet(1.0).unwrap().0;
+            pcm.extend(source.packet(1.0).unwrap().0);
+            let left: Vec<_> = pcm
+                .chunks_exact(4)
+                .map(|p| i16::from_be_bytes([p[0], p[1]]))
+                .collect();
+            let end = rate as usize / 100;
+            assert!(left[end].unsigned_abs() > 1000, "the EQ tail must survive");
+            let step = left[end / 2..]
+                .windows(2)
+                .map(|pair| pair[0].abs_diff(pair[1]))
+                .max()
+                .unwrap();
+            assert!(step < 330, "{rate} Hz: step of {step} PCM codes");
+            assert_eq!(
+                source.capture_metrics_report().padding.fully_padded_packets,
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn one_final_packet_fades_to_exact_silence_even_during_a_gap() {
+        for rate in [44100, 48000] {
+            for missing in [0, 32] {
+                let source = source_with(rate, crate::equalizer::Settings::default());
+                enqueue(&source, FRAMES * 2 - missing, -0.8);
+                source.packet(1.0).unwrap();
+                let (previous, _) = source.packet(1.0).unwrap();
+                enqueue(&source, FRAMES, 0.8);
+                let (fade, marker) = source.silence_packet(0.0).unwrap();
+                let last = i16::from_be_bytes([
+                    previous[previous.len() - 4],
+                    previous[previous.len() - 3],
+                ]);
+                let first = i16::from_be_bytes([fade[0], fade[1]]);
+                assert!(last < -20000 && last.abs_diff(first) <= 3);
+                assert!(fade[rate as usize / 200 * 4..].iter().all(|&b| b == 0));
+                assert_eq!(source.depth().0, FRAMES);
+                assert!(marker.is_none());
+                assert_eq!(
+                    source.capture_metrics_report().padding.padded_frames,
+                    missing as u64
+                );
+            }
+        }
+    }
+
     #[test]
     fn padding_counters_saturate_and_serialize_without_wrapping_or_counting_reads() {
         for rate in [44100, 48000] {
@@ -2955,8 +3143,11 @@ pub(crate) mod tests {
             "1:1 must not build a resampler"
         );
         let input = direct(441);
-        let (out, clean) = pipeline.direct_chunk(&input, 0.0);
-        assert!(clean, "an untouched chunk stays eligible for exact output");
+        let (out, dither) = pipeline.direct_chunk(&input, 0.0);
+        assert!(
+            dither.is_empty(),
+            "an untouched chunk stays eligible for exact output"
+        );
         assert_eq!(out, stereo(&input, 441));
     }
 
@@ -3006,8 +3197,9 @@ pub(crate) mod tests {
                 Slip::Insert(start) | Slip::Delete(start) => start,
             };
             let mut out = Vec::new();
-            apply_slip(&input, frames, slip, &mut out);
+            let interpolated = apply_slip(&input, frames, slip, &mut out);
             let produced = SLIP_WINDOW + usize::from(direction > 0) - usize::from(direction < 0);
+            assert_eq!(interpolated, start + 1..start + produced);
             assert_eq!(
                 out.len(),
                 (frames as i32 + direction) as usize,
@@ -3031,6 +3223,101 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_slip_preserves_isolated_transients_when_stereo_silence_is_available() {
+        for frames in [441, 480] {
+            let mut input = vec![vec![0.0; frames]; 2];
+            input[0][32] = 0.75;
+            input[1][80] = -0.5;
+            for direction in [-1, 1] {
+                let slip = place_slip(&input, frames, direction).unwrap();
+                let mut out = Vec::new();
+                let _ = apply_slip(&input, frames, slip, &mut out);
+                let mut expected = stereo(&input, frames);
+                expected.resize((frames as i32 + direction) as usize, [0.0; 2]);
+                assert_eq!(out, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_slip_keeps_pcm16_codes_outside_the_interpolation_window() {
+        for rate in [44_100, 48_000] {
+            for direction in [-1, 1] {
+                let source = source_with(rate, crate::equalizer::Settings::default());
+                let format = Format {
+                    tag: 1,
+                    channels: 2,
+                    bits: 16,
+                    rate,
+                };
+                let mut pipeline = Pipeline::new(rate, format, true).unwrap();
+                let input = direct(pipeline.chunk);
+                let frames = stereo(&input, pipeline.chunk);
+                let start = match place_slip(&input, pipeline.chunk, direction).unwrap() {
+                    Slip::Insert(i) | Slip::Delete(i) => i,
+                };
+                // Just below a slip. The queue depth determines the sign of the next correction.
+                pipeline.debt = 0.99 * f64::from(direction);
+                let warmup = if direction > 0 { 1 } else { 4 };
+                enqueue(&source, warmup * FRAMES, 0.0);
+                for &[left, right] in &frames {
+                    pipeline.push(0, left, right);
+                }
+                pipeline
+                    .pump(
+                        &source.state,
+                        &source.servo,
+                        &source.drift,
+                        &mut crate::servo::QueueRegulator::default(),
+                        &mut Instant::now(),
+                    )
+                    .unwrap();
+                assert_eq!(pipeline.slips, 1);
+                for _ in 0..warmup {
+                    source.packet(1.0).unwrap();
+                }
+                let changed = (SLIP_WINDOW as i32 + direction - 1) as usize;
+                let queued = source.state.lock().unwrap();
+                assert_eq!(
+                    queued.frames.iter().filter(|f| !f.frame.clean).count(),
+                    changed
+                );
+                drop(queued);
+                let mut bytes = source.packet(1.0).unwrap().0;
+                bytes.extend(source.packet(1.0).unwrap().0);
+                for (i, frame) in frames.iter().enumerate() {
+                    if (start + 1..start + SLIP_WINDOW).contains(&i) {
+                        continue;
+                    }
+                    let slot = if i <= start {
+                        i
+                    } else {
+                        (i as i32 + direction) as usize
+                    };
+                    for (channel, &sample) in frame.iter().enumerate() {
+                        let offset = slot * 4 + channel * 2;
+                        let code = crate::continuity::Quantizer::exact(sample);
+                        assert_eq!(bytes[offset..offset + 2], code.to_be_bytes(), "frame {i}");
+                    }
+                }
+                let mut float = Pipeline::new(
+                    rate,
+                    Format {
+                        tag: 3,
+                        bits: 32,
+                        ..format
+                    },
+                    true,
+                )
+                .unwrap();
+                float.debt = 0.99 * f64::from(direction);
+                let (samples, dither) = float.direct_chunk(&input, 0.0002 * f64::from(direction));
+                assert_eq!(dither, 0..samples.len());
+            }
+        }
+    }
+
+    #[test]
     fn the_direct_path_turns_twenty_ppm_into_about_one_slip_per_second() {
         let mut pipeline = Pipeline::new(
             44_100,
@@ -3047,9 +3334,9 @@ pub(crate) mod tests {
         let chunks = 1000; // ten seconds of 10 ms chunks
         let mut produced = 0;
         for _ in 0..chunks {
-            let (out, clean) = pipeline.direct_chunk(&input, 20e-6);
+            let (out, dither) = pipeline.direct_chunk(&input, 20e-6);
             produced += out.len();
-            assert_eq!(out.len(), if clean { 441 } else { 442 });
+            assert_eq!(out.len(), if dither.is_empty() { 441 } else { 442 });
             assert!(pipeline.debt.abs() < 1.0, "debt {}", pipeline.debt);
         }
         let slips = pipeline.slips;
@@ -3123,10 +3410,10 @@ pub(crate) mod tests {
             let mut pipeline = Pipeline::new(rate, format(old_pcm16), true).unwrap();
             let mut mixer = Mixer::new(rate);
             let input = direct((rate / 100) as usize);
-            assert_eq!(pipeline.direct_chunk(&input, 0.0).1, old_pcm16);
+            assert_eq!(pipeline.direct_chunk(&input, 0.0).1.is_empty(), old_pcm16);
             clear_pipeline(&mut pipeline, Some(&mut mixer));
             rebind_pipeline(&mut pipeline, &mut mixer, format(!old_pcm16), true).unwrap();
-            let (frames, clean) = pipeline.direct_chunk(&input, 0.0);
+            let (frames, dither) = pipeline.direct_chunk(&input, 0.0);
             let source = source_with(rate, crate::equalizer::Settings::default());
             {
                 let mut state = source.state.lock().unwrap();
@@ -3134,12 +3421,12 @@ pub(crate) mod tests {
                     state.splice.frame([0.0; 2], 1.0, false);
                 }
                 assert!(state.splice.transparent());
-                for [left, right] in frames.into_iter().take(FRAMES) {
+                for (i, [left, right]) in frames.into_iter().take(FRAMES).enumerate() {
                     state.push_frame(Frame {
                         left,
                         right,
                         qpc: qpc_ns(),
-                        clean,
+                        clean: !dither.contains(&i),
                     });
                 }
             }
@@ -3162,7 +3449,7 @@ pub(crate) mod tests {
                     .collect();
                 assert_eq!(pcm, expected, "reopened PCM16 must pass through exactly");
             }
-            assert_eq!(clean, !old_pcm16);
+            assert_eq!(dither.is_empty(), !old_pcm16);
             assert!(pipeline.resampler.is_none());
         }
     }

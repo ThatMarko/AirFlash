@@ -92,7 +92,7 @@ internal static class UiPairing
             // Bypass only the fake dialog's disabled button to exercise the
             // final submission guard independently from its enablement rule.
             await CaseAsync(new string('界', 86), null, checks, password: true, forceSubmit: true);
-            foreach (var password in new[] { " ", "\t", " \t ", "\u00a0", "  raw-pässword-12-34 \t", "12-AB-34",
+            foreach (var password in new[] { " ", "\t", " \t ", "\u00a0", " \t\u00a0", "  raw-pässword-12-34 \t", "12-AB-34",
                 new string('界', 85), new string('é', 128), string.Concat(Enumerable.Repeat("😀", 64)) })
                 await CaseAsync(password, password, checks, password: true);
             // The plaintext getter loses the NUL suffix, while SecurePassword
@@ -100,7 +100,7 @@ internal static class UiPairing
             // submission may silently authenticate with that shortened secret.
             await CaseAsync("before\0after", null, checks, password: true, inserted: "before");
             await CaseAsync("before\0after", null, checks, password: true, inserted: "before", forceSubmit: true);
-            foreach (var password in new[] { "", new string('x', 257), "before\rafter", "before\nafter", "\ud800", "\udc00" })
+            foreach (var password in new[] { "", new string('x', 257), new string('é', 129), "before\rafter", "before\nafter", "\ud800", "\udc00" })
                 await CaseAsync(password, null, checks, password: true);
             await CaseAsync(new string('x', 256), new string('x', 256), checks, password: true, input: InputMode.Typed);
             foreach (var completion in new[] { Completion.Cancel, Completion.Stop, Completion.Timeout,

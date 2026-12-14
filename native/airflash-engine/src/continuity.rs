@@ -45,9 +45,7 @@ impl Quantizer {
         }
         self.dither_frames += 1;
         let dither = self.tpdf();
-        (value * 32767.0 + dither)
-            .round()
-            .clamp(-32768.0, 32767.0) as i16
+        (value * 32767.0 + dither).round().clamp(-32768.0, 32767.0) as i16
     }
     /// Bit-exact 16-bit conversion for a stream that never left the 16-bit grid.
     ///
@@ -137,10 +135,13 @@ impl Splice {
             self.gain_target = gain;
             self.gain_initialized = true;
         }
-        if missing != self.missing {
+        // A stop supplies only one packet. Fade from the last output to zero
+        // within the normal splice, even if a longer gap tail is in flight.
+        let fade_to_zero = missing && gain == 0.0;
+        if missing != self.missing || (fade_to_zero && self.gain_target != 0.0) {
             self.boundary();
             self.missing = missing;
-            if missing {
+            if missing && !fade_to_zero {
                 self.conceal = self.conceal_length;
                 self.conceal_from = self.last;
             } else {
@@ -169,13 +170,24 @@ impl Splice {
         } else {
             self.gain = self.gain_target;
         }
-        let mut out = input.map(|s| (s * self.gain).clamp(-1.0, 1.0));
+        let mut out = if fade_to_zero {
+            [0.0; 2]
+        } else {
+            input.map(|s| (s * self.gain).clamp(-1.0, 1.0))
+        };
         if self.conceal > 0 {
-            // About -52 dB at the end of the tail, then exact silence takes over.
+            // The EQ can still be ringing after 10 ms of zero input. Blend
+            // back over the last 5 ms instead of exposing that tail in one step.
             let elapsed = (self.conceal_length - self.conceal) as f32 + 1.0;
             let level = (-6.0 * elapsed / self.conceal_length as f32).exp();
+            let mix = if self.conceal > self.length {
+                0.0
+            } else {
+                let t = 1.0 - (self.conceal - 1) as f32 / self.length as f32;
+                0.5 - 0.5 * (std::f32::consts::PI * t).cos()
+            };
             for (i, sample) in out.iter_mut().enumerate() {
-                *sample = self.conceal_from[i] * level;
+                *sample = self.conceal_from[i] * level * (1.0 - mix) + *sample * mix;
             }
             self.conceal -= 1;
         }
@@ -324,7 +336,10 @@ mod tests {
             previous = out[0].abs();
             samples += 1;
         }
-        assert!(samples >= rate / 100, "the tail must span the conceal window");
+        assert!(
+            samples >= rate / 100,
+            "the tail must span the conceal window"
+        );
         assert!(previous < 0.01, "tail reaches silence, got {previous}");
         assert_eq!(
             s.frame([0.0; 2], 1.0, true),

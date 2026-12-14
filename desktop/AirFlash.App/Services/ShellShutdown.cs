@@ -3,6 +3,14 @@ namespace AirFlash.App.Services;
 
 internal static class ShellShutdown
 {
+    internal static async Task QuitAsync(Action<Exception> report, Action shutdown,
+        Action beginShutdown, Func<Task> waitForApply, params Func<ValueTask>[] cleanup)
+    {
+        try { await RunAsync(beginShutdown, waitForApply, cleanup); }
+        catch (Exception error) { report(error); }
+        finally { shutdown(); }
+    }
+
     internal static async Task RunAsync(Action beginShutdown, Func<Task> waitForApply,
         params Func<ValueTask>[] cleanup)
     {

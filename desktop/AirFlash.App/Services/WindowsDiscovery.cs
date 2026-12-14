@@ -331,6 +331,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                     ResolveSequence = ++_resolveSequence
                 };
                 advertisement.LastToken = operation.Token;
+                advertisement.LastResolveSequence = owner.ResolveSequence;
                 RegisterLocked(owner); _pending[advertisement.Name] = owner; work.Starts.Add(owner); _capacityReported = false;
                 advertisement.ConcurrencyDeferredSince = null; _concurrencyReported = false;
             }
@@ -733,7 +734,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                         if (_disposed || (owner?.Epoch ?? adapterEpoch) is { } epoch && epoch != _epoch) return false;
                         if (owner is null) return true;
                         return owner.Resolve
-                            ? _advertised.TryGetValue(owner.Name, out var ad) && ad.LastToken == owner.Operation.Token
+                            ? _advertised.TryGetValue(owner.Name, out var ad) && ad.Expires > Now && ad.LastToken == owner.Operation.Token
                             : _browsers[owner.Type].LastToken == owner.Operation.Token;
                     }
                 }
@@ -744,6 +745,16 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         finally { DrainDeferredNative(); }
     }
 
+    internal bool IsCurrent(DiscoveryResolveAttempt attempt)
+    {
+        lock (_sync) return IsCurrentLocked(attempt);
+    }
+
+    private bool IsCurrentLocked(DiscoveryResolveAttempt attempt) =>
+        !_disposed && attempt.Epoch == _epoch && _advertised.TryGetValue(attempt.Instance, out var ad)
+        && ad.Expires > Now && ad.LastResolveSequence == attempt.Sequence
+        && ad.Type.Equals(attempt.ServiceType, StringComparison.OrdinalIgnoreCase);
+
     private void PublishResolution(DiscoveryResolveAttempt resolution)
     {
         try
@@ -752,7 +763,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             {
                 bool Current()
                 {
-                    lock (_sync) return !_disposed && resolution.Epoch == _epoch && _records.TryGetValue(resolution.Instance, out var cached)
+                    lock (_sync) return IsCurrentLocked(resolution) && _records.TryGetValue(resolution.Instance, out var cached)
                         && cached.ResolveSequence == resolution.Sequence && cached.Expires > Now
                         && cached.Record.ServiceType.Equals(resolution.ServiceType, StringComparison.OrdinalIgnoreCase);
                 }
@@ -852,6 +863,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         public TimeSpan Expires { get; set; } = expires;
         public TimeSpan NextAttempt { get; set; } = nextAttempt;
         public long LastToken { get; set; }
+        public long LastResolveSequence { get; set; }
         public TimeSpan? ConcurrencyDeferredSince { get; set; }
         public int Failures { get; set; }
     }

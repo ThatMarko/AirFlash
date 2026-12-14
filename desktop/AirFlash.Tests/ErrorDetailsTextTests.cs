@@ -10,12 +10,12 @@ public sealed class ErrorDetailsTextTests
     private static readonly EngineNotice Fault = new("clock_lost", "", "clock", "Synthetic clock failure", true);
 
     [Theory]
-    [InlineData(PlaybackState.Connecting, true)]
-    [InlineData(PlaybackState.Error, false)]
-    [InlineData(PlaybackState.Preempted, false)]
-    public void IndependentNoticeDoesNotReplacePlaybackFault(PlaybackState state, bool retrying)
+    [InlineData(PlaybackState.Connecting)]
+    [InlineData(PlaybackState.Error)]
+    [InlineData(PlaybackState.Preempted)]
+    public void IndependentNoticeDoesNotReplacePlaybackFault(PlaybackState state)
     {
-        var snapshot = new SessionSnapshot(state, Message: "Status summary", Diagnostics: new(LastFault: Fault)) { IsRetrying = retrying };
+        var snapshot = new SessionSnapshot(state, Message: "Status summary", Diagnostics: new(LastFault: Fault)) { CurrentFault = Fault };
 
         Assert.Equal(Fault.Detail + Environment.NewLine + Environment.NewLine + Warning, ErrorDetailsText.For(snapshot, Warning));
         Assert.Equal(Fault.Detail, ErrorDetailsText.For(snapshot, Fault.Detail));
@@ -37,7 +37,7 @@ public sealed class ErrorDetailsTextTests
     [InlineData(PlaybackState.Error)]
     [InlineData(PlaybackState.Preempted)]
     public void TerminalSummaryIsAvailableWithoutStructuredFault(PlaybackState state)
-        => Assert.Equal("Synthetic terminal summary", ErrorDetailsText.For(new(state, Message: "Synthetic terminal summary"), ""));
+        => Assert.Equal("Synthetic terminal summary", ErrorDetailsText.For(new(state, Message: "Synthetic terminal summary", Diagnostics: new(LastFault: Fault)), ""));
 
     [Fact]
     public void WhitespaceDoesNotShowAnEmptyDetailsPanel()

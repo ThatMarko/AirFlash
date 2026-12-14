@@ -45,6 +45,22 @@ public sealed class ShellShutdownTests
         else Assert.Same(admissionError, error);
     }
 
+    [Fact]
+    public async Task QuitStillShutsDownWhenReportingAnEarlierFailureThrows()
+    {
+        var failure = new IOException("Synthetic recovery failure");
+        var logFailure = new IOException("Synthetic log failure");
+        var exited = false;
+        Exception? reported = null;
+        var error = await Assert.ThrowsAsync<IOException>(() => ShellShutdown.QuitAsync(
+            exception => { reported = exception; throw logFailure; },
+            () => exited = true, () => { }, () => Task.CompletedTask,
+            ShellShutdown.Sync(() => throw failure)));
+        Assert.Same(failure, reported);
+        Assert.Same(logFailure, error);
+        Assert.True(exited);
+    }
+
     [Theory]
     [InlineData("save")]
     [InlineData("settings")]

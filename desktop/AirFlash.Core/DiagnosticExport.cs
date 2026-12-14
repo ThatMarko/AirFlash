@@ -29,6 +29,13 @@ public static class DiagnosticExport
         return controller.CaptureDiagnosticsAsync(cancellation);
     }
 
+    public static async Task<string> ComposeAsync(string appVersion, string engineVersion, SessionController controller,
+        CancellationToken cancellation = default)
+    {
+        var capture = await CaptureAsync(controller, cancellation).ConfigureAwait(false);
+        return Compose(appVersion, engineVersion, capture.Summary, capture.CounterHistory);
+    }
+
     /// <summary>Build a bundle from runtime information and a redacted snapshot.</summary>
     public static string Compose(string appVersion, string engineVersion, JsonElement? snapshot)
         => Compose(appVersion, engineVersion, snapshot, null, null);

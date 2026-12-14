@@ -27,7 +27,7 @@ public sealed class PinDialog : Window
         {
             var format = args.FormatToApply;
             if ((format != DataFormats.UnicodeText && format != DataFormats.Text)
-                || args.DataObject.GetData(format) is not string text || !PasswordInput.IsValid(text)
+                || args.DataObject.GetData(format) is not string text || !ReceiverPassword.IsValid(text)
                 || text.IndexOfAny(['\t', '\v', '\f', '\u0085', '\u2028', '\u2029']) >= 0)
                 args.CancelCommand();
         });
@@ -73,6 +73,6 @@ public sealed class PinDialog : Window
         var password = _password.Password;
         using var securePassword = _password.SecurePassword;
         // WPF's plaintext getter can stop at NUL. Reject a truncated prefix.
-        return securePassword.Length == password.Length && PasswordInput.IsValid(password) ? password : null;
+        return securePassword.Length == password.Length && ReceiverPassword.IsValid(password) ? password : null;
     }
 }

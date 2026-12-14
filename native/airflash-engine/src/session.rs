@@ -1240,6 +1240,12 @@ impl Member {
                 )
             }
             preemption::ProbeAction::FallThrough => {
+                // Only the sender drains signals, and never while a probe is in flight.
+                // A new loss belongs to the next round. Preserve the original deadline.
+                if !self.health.try_clear_ownership_uncertain() {
+                    self.ownership_uncertain = true;
+                    return (PreemptionPoll::Waiting, media_healthy);
+                }
                 if liveness.verdict == preemption::Verdict::Unknown {
                     self.preemption.await_liveness(now);
                 }
@@ -1247,12 +1253,6 @@ impl Member {
                 // the clock/feedback symptom was not a takeover. Clear the
                 // cleanup guard (an ordinary stop may send TEARDOWN again) and
                 // the 15 s deadline so the clock-fault path can recover.
-                if !self.health.clear_ownership_uncertain_if_current() {
-                    // A signal received during the background probe belongs to
-                    // another round. Keep media and cleanup guarded until then.
-                    self.ownership_uncertain = true;
-                    return (PreemptionPoll::Waiting, media_healthy);
-                }
                 self.ownership_uncertain = false;
                 self.ownership_check_started = None;
                 (PreemptionPoll::None, media_healthy)
@@ -2318,20 +2318,18 @@ fn send_packets(
         })
         .collect::<Vec<_>>();
     let metadata_peers: Vec<_> = members
-            .iter()
-            .zip(&positions)
-            .map(|(m, position)| crate::sound_glow::Peer {
-                host: m.peer.host.to_string(),
-                uri: m.uri.clone(),
-                session: m.rtsp_session.clone(),
-                connection: m.conn.clone(),
-                position: position.clone(),
-            })
-            .collect();
-    let glow_worker = crate::sound_glow::Worker::start(
-        metadata_peers.clone(),
-        options.sound_glow.clone(),
-    );
+        .iter()
+        .zip(&positions)
+        .map(|(m, position)| crate::sound_glow::Peer {
+            host: m.peer.host.to_string(),
+            uri: m.uri.clone(),
+            session: m.rtsp_session.clone(),
+            connection: m.conn.clone(),
+            position: position.clone(),
+        })
+        .collect();
+    let glow_worker =
+        crate::sound_glow::Worker::start(metadata_peers.clone(), options.sound_glow.clone());
     let glow_worker = match glow_worker {
         Ok(worker) => Some(worker),
         Err(error) => {
@@ -2344,27 +2342,35 @@ fn send_packets(
         .iter()
         .map(|m| (m.peer.host.to_string(), m.uri.clone(), m.conn.clone()))
         .collect::<Vec<_>>();
-    let volume_workers = if options.group_mode == "software_stereo" || options.group_mode == "multi_room" {
-        let mut rooms = std::collections::BTreeMap::<String, (Vec<crate::volume::Peer>, Option<u8>)>::new();
-        for (member, peer) in members.iter().zip(volume_peers.iter().cloned()) {
-            let scope = member.peer.group_id.as_ref()
-                .filter(|_| options.group_mode == "multi_room")
-                .map_or_else(|| peer.0.clone(), |id| format!("stereo:{id}"));
-            let (room_peers, initial) = rooms.entry(scope).or_default();
-            room_peers.push(peer);
-            *initial = initial.or(member.peer.volume);
-        }
-        rooms.into_iter().map(|(scope, (peers, initial))|
-            crate::volume::Worker::start_scoped(peers, volume.clone(), scope, initial)
-        ).collect::<Result<Vec<_>>>()?
-    } else {
-        let initial = members.iter().find_map(|member| member.peer.volume);
-        vec![crate::volume::Worker::start(
-            volume_peers.clone(),
-            volume,
-            initial,
-        )?]
-    };
+    let volume_workers =
+        if options.group_mode == "software_stereo" || options.group_mode == "multi_room" {
+            let mut rooms =
+                std::collections::BTreeMap::<String, (Vec<crate::volume::Peer>, Option<u8>)>::new();
+            for (member, peer) in members.iter().zip(volume_peers.iter().cloned()) {
+                let scope = member
+                    .peer
+                    .group_id
+                    .as_ref()
+                    .filter(|_| options.group_mode == "multi_room")
+                    .map_or_else(|| peer.0.clone(), |id| format!("stereo:{id}"));
+                let (room_peers, initial) = rooms.entry(scope).or_default();
+                room_peers.push(peer);
+                *initial = initial.or(member.peer.volume);
+            }
+            rooms
+                .into_iter()
+                .map(|(scope, (peers, initial))| {
+                    crate::volume::Worker::start_scoped(peers, volume.clone(), scope, initial)
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            let initial = members.iter().find_map(|member| member.peer.volume);
+            vec![crate::volume::Worker::start(
+                volume_peers.clone(),
+                volume,
+                initial,
+            )?]
+        };
     let metadata_timeline =
         crate::metadata::Timeline::new(members[0].media.packetizer.timestamp, rate);
     let metadata_worker = crate::metadata::Worker::start(
@@ -2403,6 +2409,7 @@ fn send_packets(
     let mut next_sync = start;
     let mut silence_packets = 0u64;
     let mut recovery_left = 0u64;
+    let mut first_live_pull = options.duration_ms == 0;
     emit(with_lead(
         json!({"event":"streaming","members":members.len(),"clock_id":clock_id,"first_send_unix_ns":clock.now_ns(),"first_send_qpc_ns":crate::wasapi::qpc_ns(),"requested_latency_ms":options.latency_ms,"sample_rate":rate,"measured_latency_ms":null,"qualified":false}),
         &lead,
@@ -2784,6 +2791,8 @@ fn send_packets(
                 let current_gain = f32::from_bits(gain.load(Ordering::Relaxed));
                 let (packet, marker) = if recovery_left > 0 {
                     source.silence_packet(current_gain)?
+                } else if std::mem::take(&mut first_live_pull) {
+                    source.first_live_packet(current_gain, crate::wasapi::qpc_ns())?
                 } else {
                     source.packet(current_gain)?
                 };
@@ -4874,6 +4883,54 @@ mod tests {
     }
 
     #[test]
+    fn finished_ownership_probe_preserves_newer_loss_until_the_next_poll() {
+        use preemption::Signal;
+        for (signal, pending) in [
+            (Signal::ConnectionClose, false),
+            (Signal::FeedbackLost, true),
+            (Signal::ClockLost, true),
+            (Signal::UnexpectedTeardown, true),
+        ] {
+            let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let (mut member, worker, methods) =
+                local_member_with(receiver.local_addr().unwrap(), None);
+            let now = Instant::now();
+            member.health.preemption_signal(Signal::ClockLost);
+            member.ownership_uncertain = true;
+            member.ownership_check_started = Some(now);
+            let round = PreemptionRound {
+                media_healthy: true,
+                signals: member.health.take_preemption_signals(),
+                probe: Some(RoundProbe {
+                    liveness: preemption::ReceiverLiveness::Alive,
+                    result: Ok(preemption::ProbeReport {
+                        outcome: preemption::ProbeOutcome::OursActive,
+                        status_flags: Some(preemption::RECEIVER_SESSION_ACTIVE),
+                    }),
+                    we_hold_session: true,
+                }),
+            };
+            // A worker reports a new symptom after the probe took its inputs.
+            member.health.preemption_signal(signal);
+            let (poll, _) = member.apply_preemption(round, now, &|_| {}, false);
+            // Stop before the sender has another chance to drain the signal.
+            member.close();
+            let health = member.health.clone();
+            let started = member.ownership_check_started;
+            drop(member);
+            worker.join().unwrap();
+            assert_eq!(
+                methods.lock().unwrap().iter().any(|m| m == "TEARDOWN"),
+                !pending,
+                "{signal:?}"
+            );
+            assert_eq!(matches!(poll, PreemptionPoll::Waiting), pending);
+            assert_eq!(started, pending.then_some(now));
+            assert_eq!(health.ownership_uncertain(), pending);
+            assert_eq!(health.take_preemption_signals(), vec![signal]);
+        }
+    }
+    #[test]
     fn fresh_ptp_resumes_only_after_the_ownership_latch_is_cleared() {
         let (mut member, receiver, server) = local_member();
         member.compat = crate::profile::CompatProfile::derive(
@@ -4901,8 +4958,13 @@ mod tests {
             .preemption_signal(preemption::Signal::ClockLost);
         assert!(!clock_may_resume(&timer, &members, true));
         members[0].ownership_uncertain = false;
-        members[0].health.take_preemption_signals();
-        assert!(members[0].health.clear_ownership_uncertain_if_current());
+        members[0].health.clear_ownership_uncertain();
+        assert!(!clock_may_resume(&timer, &members, true));
+        assert_eq!(
+            members[0].health.take_preemption_signals(),
+            vec![preemption::Signal::ClockLost]
+        );
+        assert!(members[0].health.try_clear_ownership_uncertain());
         assert!(clock_may_resume(&timer, &members, true));
         drop(members);
         drop(receiver);
@@ -5408,7 +5470,7 @@ mod tests {
                         health.take_preemption_signals(),
                         signal.into_iter().collect::<Vec<_>>()
                     );
-                    assert!(health.clear_ownership_uncertain_if_current());
+                    assert!(health.try_clear_ownership_uncertain());
                 }
                 parsed.send(()).unwrap();
                 // Hold the control lock through the final media checks. A media

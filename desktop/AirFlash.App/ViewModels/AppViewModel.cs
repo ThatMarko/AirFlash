@@ -57,6 +57,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private Task? _stopTask;
     private long _automaticEligibilityRevision;
     private int _pendingEligibilityChanges;
+    private TaskCompletionSource? _eligibilitySettled;
+    private bool _disposing;
     private bool _controlledScheduling;
     public bool IsStopping { get; private set; }
     private DiscoveryFailure? _discoveryNotice;
@@ -289,6 +291,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             notifications.FailureReported += DiscoveryFailed;
             notifications.ResolveSucceeded += resolution => _dispatcher.BeginInvoke(() =>
             {
+                if (_discovery is WindowsDiscovery windows && !windows.IsCurrent(resolution)) return;
                 if (!_closing && _discoveryNotice is { Attempt: { } failure } && failure.Epoch <= resolution.Epoch
                     && failure.Sequence < resolution.Sequence && failure.SameService(resolution)) Notice = "";
             });
@@ -313,8 +316,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             _discoverySearchTimer!.Stop(); _searchSettled = true; Notify(nameof(DiscoveryEmptyTitle));
         }, dispatcher);
         _discoverySearchTimer.Stop();
-        StopCommand = new(() => StopAsync(), ShowError, () => !IsStopping && (_snapshot.IsActive || Session.NeedsCleanup));
-        ReconnectCommand = new(() => FindReconnectReceiver() is { } receiver ? ToggleAsync(receiver) : Task.CompletedTask, ShowError, () => CanReconnect);
+        StopCommand = new(() => StopAsync(), ShowError, () => !_disposing && !IsStopping && (_snapshot.IsActive || Session.NeedsCleanup));
+        ReconnectCommand = new(() => _snapshot.Receiver is { } receiver ? ToggleAsync(receiver) : Task.CompletedTask, ShowError, () => CanReconnect);
         MuteCommand = new(ToggleMuteAsync, ShowError);
         MergeManualReceivers();
         RefreshLatencyChoices();
@@ -396,7 +399,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         var attempt = context is not null ? Session.CaptureStreamingAttempt()?.Attempt : null;
         _dispatcher.BeginInvoke(() =>
         {
-            if (_closing) return;
+            if (_closing || failure.Attempt is { } lookup && _discovery is WindowsDiscovery windows && !windows.IsCurrent(lookup)) return;
             if (context is not null && attempt is { } original && Session.CaptureStreamingAttempt() is { } current
                 && current.Attempt == original && DiscoveryFailureAttribution.IsOtherReceiver(context, current.Receiver, _known.Values, _settings.ReceiverAliases)) return;
             SetNotice(failure.Message, failure.Reason is DiscoveryFailureReason.ResolveTimeout or DiscoveryFailureReason.ResolveFailed ? failure : null);
@@ -485,24 +488,27 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     {
         if (_closing || _resetting) return;
         var authority = Session.Capture();
+        bool Obsolete()
+        {
+            var current = Session.Capture();
+            return _closing || _resetting || IsStopping || current.Owner != authority.Owner
+                || current.AutomaticIntent != authority.AutomaticIntent;
+        }
         await _settingsGate.WaitAsync();
         try
         {
-            if (_closing || _resetting) return;
+            if (Obsolete()) return;
             var next = await _audio.GetDefaultEndpointIdAsync();
-            if (_closing || _resetting) return;
+            if (Obsolete()) return;
             var restarted = false;
             if (!IsStopping && _settings.CaptureMode == "loopback" && next != _defaultEndpoint && authority.Snapshot.IsActive)
                 restarted = await Session.TryRestartForEndpointAsync(_settings.Clone(), authority.Owner, authority.AutomaticIntent, CaptureSessionSettingsContext());
             else if (!IsStopping && !authority.Snapshot.IsActive)
                 await Session.TryRestoreAudioIfInactiveAsync(authority.Owner, authority.AutomaticIntent);
-            var current = Session.Capture();
-            // Pairing has not opened loopback capture yet. Once another owner is
-            // playing, its next observation must still see an unhandled change.
-            if (restarted || !current.Snapshot.IsActive || current.Snapshot.State == PlaybackState.Pairing
-                || (current.Owner == authority.Owner && current.AutomaticIntent == authority.AutomaticIntent))
-                _defaultEndpoint = next;
+            // A new owner must still be able to observe a change that this request did not apply.
+            if (restarted || !Obsolete()) _defaultEndpoint = next;
         }
+        catch (Exception) when (Obsolete()) { }
         catch (Exception error) { ShowError(error); }
         finally { _settingsGate.Release(); }
         try { await RefreshMuteRecoveryAsync(); } catch (Exception error) { RecoveryFailed(error); }
@@ -515,7 +521,11 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
 
     private void EndEligibilityChange()
     {
-        if (Interlocked.Decrement(ref _pendingEligibilityChanges) == 0) ScheduleAutoConnect();
+        if (Interlocked.Decrement(ref _pendingEligibilityChanges) != 0) return;
+        var settled = _eligibilitySettled;
+        _eligibilitySettled = null;
+        settled?.TrySetResult();
+        ScheduleAutoConnect();
     }
 
     internal async Task ApplyDiscoveryAsync(IReadOnlyList<Receiver> list)
@@ -546,6 +556,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         {
             var revision = _editRevision;
             var volumeWasDirty = _volumeDirty;
+            var savedOwner = Session.Capture();
             await SaveSettingsAsync(reconciliation.Settings, reconciliation.NeedsBackup);
             _volumeApplyPending |= volumeWasDirty;
             var live = _settings.Clone(); var baseline = originalSettings.Clone();
@@ -553,6 +564,9 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             ReceiverCatalog.ApplyMigrations(baseline, reconciliation.Migrations, currentSnapshot.Receiver?.Id);
             _settings = SettingsMerge.Merge(baseline, live, reconciliation.Settings);
             _volumeDirty = revision != _editRevision;
+            if (volumeWasDirty && !_volumeDirty && !_closing && !_resetting && Session.IsIntentCurrent(savedOwner.AutomaticIntent)
+                && await Session.ApplySavedMasterVolumeAsync(savedOwner.Owner, reconciliation.Settings.MasterVolume))
+                _volumeApplyPending = false;
             Notify(nameof(Settings)); SettingsChanged?.Invoke();
             var migrated = reconciliation.Migrations.Where(p => p.Key != p.Value && (originalSettings.Receivers.ContainsKey(p.Key) || currentSnapshot.Receiver?.Id == p.Key)).ToArray();
             if (migrated.Length > 0) AppPaths.Log("Receiver identity migrated: " + System.Text.Json.JsonSerializer.Serialize(migrated));
@@ -661,7 +675,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private void ApplySessionSnapshot(SessionSnapshot snapshot)
     {
         // The panel stays open while Quit waits for an Apply or engine cleanup.
-        if (!ReferenceEquals(snapshot, Session.Snapshot)) return;
+        if (_disposing || !ReferenceEquals(snapshot, Session.Snapshot)) return;
         var title = StatusTitle; var detail = StatusDetail; var errors = ErrorDetails; var hint = ActionHint;
         var previous = _snapshot;
         _snapshot = snapshot;
@@ -717,11 +731,16 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     }
     public async Task ToggleAsync(Receiver receiver)
     {
+        if (_closing || IsStopping) return;
         var intent = Session.BeginExplicitIntent();
         var current = Session.Capture().Snapshot;
-        if (_closing || IsStopping) return;
         if (current.IsActive && current.Receiver?.Id == receiver.Id) { await StopAsync(); return; }
         if (!CanStartPlayback) return;
+        if (Session.RequiresManualReconnect && _snapshot.Receiver?.Id == receiver.Id)
+        {
+            await ReconnectAsync(_snapshot, intent);
+            return;
+        }
         receiver = ResolvePlayback(receiver);
         _autoSuppressed = false;
         await FlushVolumeAsync();
@@ -758,11 +777,37 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
 
     private Receiver? FindReconnectReceiver()
     {
-        if (!CanStartPlayback || _snapshot.IsActive || !Session.RequiresManualReconnect || _snapshot.Receiver is not { } receiver) return null;
-        var catalog = AllReceivers;
-        var selected = ReceiverSelection.ResolvePlayback(receiver, catalog);
-        return selected is not null && FindCurrentPlaybackReceiver(selected, catalog) is { Online: true, Complete: true } current
-            && !_settings.ReadOptions(current.Id).Hidden ? current : null;
+        if (!CanStartPlayback || !Session.RequiresManualReconnect || _snapshot.State is not (PlaybackState.Error or PlaybackState.Preempted)
+            || _snapshot.Receiver is not { } previous) return null;
+        return ReceiverSelection.ResolveReconnect(previous, AllReceivers, ReceiverMigrations, _settings);
+    }
+
+    private async Task ReconnectAsync(SessionSnapshot expected, long intent)
+    {
+        var revision = Volatile.Read(ref _automaticEligibilityRevision);
+        // Finish already queued settings changes, but reject this click if a later change arrives.
+        if (Volatile.Read(ref _pendingEligibilityChanges) != 0)
+            await (_eligibilitySettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        if (!Current()) return;
+        await FlushVolumeAsync();
+        await _settingsGate.WaitAsync();
+        try
+        {
+            if (!Current() || FindReconnectReceiver() is null) return;
+            var endpoint = _settings.CaptureMode == "loopback" ? await _audio.GetDefaultEndpointIdAsync() : _defaultEndpoint;
+            if (!Current() || FindReconnectReceiver() is not { } receiver) return;
+            if (!await Session.TryReconnectAsync(expected, intent, receiver, _settings.Clone(), StillEligible)) return;
+            if (!Session.IsIntentCurrent(intent)) return;
+            _defaultEndpoint = endpoint;
+            _autoSuppressed = false;
+            RecordAdmittedStart(receiver, intent);
+        }
+        finally { _settingsGate.Release(); }
+        await FlushVolumeAsync();
+
+        bool Current() => CanStartExplicit(intent) && ReferenceEquals(expected, _snapshot) && StillEligible();
+        bool StillEligible() => Volatile.Read(ref _pendingEligibilityChanges) == 0
+            && Volatile.Read(ref _automaticEligibilityRevision) == revision;
     }
 
     private void RefreshReconnect()
@@ -947,7 +992,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         using (UiPerformance.Measure("apply.queue")) await _settingsGate.WaitAsync();
         try
         {
-            if (_closing || _resetting) throw new InvalidOperationException(L.Get("The application is closing."));
+            // Quit waits for Apply requests accepted before admission closed.
+            if (_disposing || _resetting || _resetCompleted) throw new InvalidOperationException(L.Get("The application is closing."));
             _volumeTimer.Stop();
             ReceiverCatalog.ApplyMigrations(baseline, ReceiverMigrations, Session.Snapshot.Receiver?.Id);
             ReceiverCatalog.ApplyMigrations(draft, ReceiverMigrations, Session.Snapshot.Receiver?.Id);
@@ -1002,6 +1048,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
                 SettingsChanged?.Invoke();
                 if (!CatalogEqual(oldCatalog, AllReceivers)) CatalogChanged?.Invoke();
             }
+            if (_closing) return new(merged, null);
             progress?.Invoke(L.Get("Updating audio…"));
             string? audioError = null;
             try
@@ -1059,7 +1106,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             Notify(nameof(Settings)); Notify(nameof(MasterVolume)); Notify(nameof(LatencyMode));
             _restart.Schedule();
             _resetCompleted = true;
-            _closing = true;
+            BeginShutdown();
             SettingsChanged?.Invoke(); CatalogChanged?.Invoke();
         }
         catch (Exception error)
@@ -1094,7 +1141,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     {
         if (_closing) return;
         _closing = true;
-        Session.InvalidateAutomaticIntent();
+        Session.BeginShutdown();
+        _eligibilitySettled?.TrySetResult();
         Interlocked.Increment(ref _automaticEligibilityRevision);
         _volumeTimer.Stop(); _autoTimer.Stop(); _startupDiscoveryTimer.Stop(); _discoverySearchTimer.Stop();
         RefreshReconnect();
@@ -1102,7 +1150,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     }
     private async Task DisposeCoreAsync()
     {
-        BeginShutdown(); Updates.Dispose(); _discovery.Dispose();
+        _disposing = true;
+        BeginShutdown();
+        StopCommand.Refresh();
+        Updates.Dispose(); _discovery.Dispose();
         if (_recovery is not null) _recovery.RecoveryChanged -= RecoveryChanged;
         _nowPlayingStop.Cancel();
         await _nowPlayingWork;
@@ -1113,6 +1164,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         try { await Endpoints.DrainAsync(); } catch (Exception error) { AppPaths.Log(error.ToString()); }
         await _settingsGate.WaitAsync(); _settingsGate.Release();
         try { await FlushVolumeAsync(); } catch (Exception error) { AppPaths.Log(error.ToString()); }
+        if (_stopTask is { } stopping)
+            try { await stopping; } catch (Exception error) { AppPaths.Log(error.ToString()); }
         try { await Session.DisposeAsync(); }
         finally
         {

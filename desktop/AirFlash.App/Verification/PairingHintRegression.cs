@@ -18,7 +18,7 @@ internal static class PairingHintRegression
     public static async Task RunAsync(List<string> checks, string directory)
     {
         var receiver = new Receiver("hint-manual", "Pairing hint test", "192.0.2.10") { IsManual = true };
-        var engine = new MockFactory { AutoReady = false };
+        var engine = new MockFactory { AutoReady = false, PeriodicMetrics = false };
         var store = new MemoryStore();
         var initial = store.Load();
         initial.ManualReceivers.Add(new(receiver.Id, receiver.Name, receiver.Address, receiver.Port));
@@ -109,6 +109,22 @@ internal static class PairingHintRegression
             await Until(() => app.Snapshot.State == PlaybackState.Error);
             Check(app.ActionHint.Length == 0 && hint.Visibility == Visibility.Collapsed,
                 "another authentication error does not reuse the TLV 2 guidance", checks);
+
+            await app.StopAsync();
+            await StartAttempt(false);
+            var first = engine.EmitEvent;
+            var clock = new EngineNotice("clock_lost", receiver.Address, "clock", "Synthetic clock failure", true);
+            EmitFault(clock);
+            await Until(() => engine.EmitEvent is not null && engine.EmitEvent != first && app.Snapshot.State == PlaybackState.Connecting);
+            details.IsExpanded = true;
+            await Pump();
+            Check(hint.Visibility == Visibility.Collapsed && Descendants(details).OfType<TextBlock>().Any(t => t.IsVisible && t.Text == clock.Detail),
+                "retry details show the current failure without stale pairing guidance", checks);
+            engine.EmitEvent!(new { @event = "streaming" });
+            await Until(() => app.Snapshot.State == PlaybackState.Streaming);
+            Check(details.Visibility == Visibility.Collapsed && app.MonitorLastFault == clock.Detail,
+                "recovery clears the panel failure and keeps the monitor history", checks);
+            await app.StopAsync();
         }
         finally { panel.ShutdownPanel(); }
 
