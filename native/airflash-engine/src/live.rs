@@ -2331,6 +2331,71 @@ pub(crate) mod tests {
         }
     }
     #[test]
+    fn concealment_returns_to_a_ringing_filter_without_a_step() {
+        for rate in [44100, 48000] {
+            let mut settings = crate::equalizer::Settings {
+                enabled: true,
+                ..Default::default()
+            };
+            settings.band_gains_db[0] = 12.0;
+            let source = source_with(rate, settings);
+            // End a low tone near its peak, with a substantial filter tail.
+            for i in (1..=20 * FRAMES).rev() {
+                let phase = std::f64::consts::TAU * 31.25 * i as f64 / f64::from(rate);
+                enqueue(&source, 1, 0.8 * phase.cos() as f32);
+                if (i - 1) % FRAMES == 0 {
+                    source.packet(1.0).unwrap();
+                }
+            }
+            let mut pcm = source.packet(1.0).unwrap().0;
+            pcm.extend(source.packet(1.0).unwrap().0);
+            let left: Vec<_> = pcm
+                .chunks_exact(4)
+                .map(|p| i16::from_be_bytes([p[0], p[1]]))
+                .collect();
+            let end = rate as usize / 100;
+            assert!(left[end].unsigned_abs() > 1000, "the EQ tail must survive");
+            let step = left[end / 2..]
+                .windows(2)
+                .map(|pair| pair[0].abs_diff(pair[1]))
+                .max()
+                .unwrap();
+            assert!(step < 330, "{rate} Hz: step of {step} PCM codes");
+            assert_eq!(
+                source.capture_metrics_report().padding.fully_padded_packets,
+                2
+            );
+        }
+    }
+
+    #[test]
+    fn one_final_packet_fades_to_exact_silence_even_during_a_gap() {
+        for rate in [44100, 48000] {
+            for missing in [0, 32] {
+                let source = source_with(rate, crate::equalizer::Settings::default());
+                enqueue(&source, FRAMES * 2 - missing, -0.8);
+                source.packet(1.0).unwrap();
+                let (previous, _) = source.packet(1.0).unwrap();
+                enqueue(&source, FRAMES, 0.8);
+                let (fade, marker) = source.silence_packet(0.0).unwrap();
+                let last = i16::from_be_bytes([
+                    previous[previous.len() - 4],
+                    previous[previous.len() - 3],
+                ]);
+                let first = i16::from_be_bytes([fade[0], fade[1]]);
+                assert!(last < -20000 && last.abs_diff(first) <= 3);
+                assert!(fade[rate as usize / 200 * 4..].iter().all(|&b| b == 0));
+                assert_eq!(source.depth().0, FRAMES);
+                assert!(marker.is_none());
+                assert_eq!(
+                    source.capture_metrics_report().padding.padded_frames,
+                    missing as u64
+                );
+            }
+        }
+    }
+
+    #[test]
     fn padding_counters_saturate_and_serialize_without_wrapping_or_counting_reads() {
         for rate in [44100, 48000] {
             let source = source_with(rate, crate::equalizer::Settings::default());
