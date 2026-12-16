@@ -10,6 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 LINK_RE = re.compile(r'(?<!!)\[[^\]]*\]\(([^)]+)\)')
 
 
+def _lf_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def test_tracked_markdown_relative_links_resolve():
     files = subprocess.run(
         ["git", "ls-files", "*.md"],
@@ -44,7 +48,7 @@ def test_upstream_draft_manifest_hashes_match():
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     for record in manifest.get("records", []):
         if record.get("draft") and record.get("sha256"):
-            digest = hashlib.sha256((root / record["draft"]).read_bytes()).hexdigest()
+            digest = _lf_sha256(root / record["draft"])
             assert digest == record["sha256"], record["draft"]
     consolidated = manifest["publication_reconciliation_2026_10_20"][
         "consolidated_draft_sha256_lf"
@@ -53,5 +57,16 @@ def test_upstream_draft_manifest_hashes_match():
         ("issue", "reliability-current-issue.md"),
         ("pr", "reliability-current-pr.md"),
     ):
-        digest = hashlib.sha256((root / name).read_bytes()).hexdigest()
+        digest = _lf_sha256(root / name)
         assert digest == consolidated[key], name
+
+
+def test_manifest_hash_normalizes_crlf_newlines(tmp_path):
+    content = b"# Draft\n\nLine one\nLine two\n"
+    lf = tmp_path / "lf.md"
+    crlf = tmp_path / "crlf.md"
+    lf.write_bytes(content)
+    crlf.write_bytes(content.replace(b"\n", b"\r\n"))
+    expected = hashlib.sha256(content).hexdigest()
+    assert _lf_sha256(lf) == expected
+    assert _lf_sha256(crlf) == expected
