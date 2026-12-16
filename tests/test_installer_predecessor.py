@@ -72,6 +72,140 @@ def test_selects_only_latest_strictly_lower_stable_version(current, releases, ex
 
 
 @pytest.mark.parametrize(
+    ("current", "releases", "expected"),
+    [
+        (
+            "0.3.1",
+            [
+                release("v0.3.0-rc.1", prerelease=True),
+                release("v0.4.0-rc.1", prerelease=True),
+            ],
+            "v0.3.0-rc.1",
+        ),
+        (
+            "0.4.1",
+            [
+                release("v0.3.0-rc.1", prerelease=True),
+                release("v0.4.0-rc.1", prerelease=True),
+                release("v0.3.1-rc.1", prerelease=True),
+            ],
+            "v0.4.0-rc.1",
+        ),
+        (
+            "0.3.1",
+            [
+                release("v0.3.1-rc.1", prerelease=True),
+                release("v0.4.0-rc.1", prerelease=True),
+            ],
+            None,
+        ),
+        (
+            "0.3.11",
+            [
+                release("v0.3.9-rc.1", prerelease=True),
+                release("v0.3.10-rc.1", prerelease=True),
+            ],
+            "v0.3.10-rc.1",
+        ),
+        (
+            "0.3.1",
+            [
+                release("v0.3.0-rc.1", prerelease=True, draft=True),
+                release("v0.2.9-rc.1", prerelease=True),
+            ],
+            "v0.2.9-rc.1",
+        ),
+        (
+            "0.3.1",
+            [
+                release("v0.3.0-rc.1"),
+                release("v0.2.9-rc.1", prerelease=True),
+            ],
+            "v0.2.9-rc.1",
+        ),
+        (
+            "0.3.1",
+            [
+                release("v0.3.0-rc.1", prerelease=True, draft="false"),
+                release("v0.2.8-rc.1", prerelease=True),
+            ],
+            "v0.2.8-rc.1",
+        ),
+        (
+            "0.3.1",
+            [
+                release("v0.3.0-rc.1", prerelease="true"),
+                release("v0.3.0-rc.1", prerelease=True, draft=True),
+            ],
+            None,
+        ),
+        (
+            "0.3.1",
+            [
+                release("v00.3.0-rc.1", prerelease=True),
+                release("v0.3.0-rc.01", prerelease=True),
+                release("v0.3.0-rc.2", prerelease=True),
+                release("v0.3.0-rc.1.0", prerelease=True),
+                release("v0.3.0", prerelease=True),
+                release("v0.3.0-RC.1", prerelease=True),
+                release("v0.3.0-rc.1\n", prerelease=True),
+                release("v0.2.9-rc.1", prerelease=True),
+            ],
+            "v0.2.9-rc.1",
+        ),
+        (
+            "0.3.1",
+            [None, {}, release(None), release(["v0.3.0-rc.1"], prerelease=True)],
+            None,
+        ),
+        (
+            "0.3.1",
+            [
+                release("v999999999999.0.0-rc.1", prerelease=True),
+                release("v0.3.0-rc.1", prerelease=True),
+            ],
+            "v0.3.0-rc.1",
+        ),
+        (
+            "0.3.1",
+            [release("v0.3.0-rc.1", prerelease=True, extra={"ignored": 1})],
+            "v0.3.0-rc.1",
+        ),
+        ("0.3.1", [], None),
+    ],
+)
+def test_selects_only_latest_strictly_lower_preview_rc1(current, releases, expected):
+    result = subprocess.run(
+        [
+            PWSH,
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference='Stop'; Set-StrictMode -Version Latest; "
+            "$case=$env:AIRFLASH_SELECTION_CASE|ConvertFrom-Json; "
+            ". $env:AIRFLASH_SELECTION_SCRIPT; "
+            "$selected=Select-AirFlashPreviewPredecessor -Releases @($case.releases) "
+            "-CurrentVersion $case.current; "
+            "@{tag=if($null -eq $selected){$null}else{$selected.tag_name}}"
+            "|ConvertTo-Json -Compress",
+        ],
+        env={
+            **os.environ,
+            "AIRFLASH_SELECTION_SCRIPT": str(ROOT / "scripts/installer-test-common.ps1"),
+            "AIRFLASH_SELECTION_CASE": json.dumps(
+                {"current": current, "releases": releases}
+            ),
+        },
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert json.loads(result.stdout)["tag"] == expected
+
+
+@pytest.mark.parametrize(
     ("current", "expected"),
     [
         ("0.3.1", "0.2.3"),

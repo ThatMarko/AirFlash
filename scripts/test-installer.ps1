@@ -75,7 +75,7 @@ Run-Msi @('/x',"`"$msi`"") 'final-uninstall'
 if ((Test-Path $installed) -or @(Entries).Count -ne 0) { throw 'Uninstall left application or registration.' }
 # After distributing a preview, the next stable MSI must upgrade it cleanly.
 if ($env:RELEASE_CHANNEL -eq 'stable') {
-    $preview = $releases | Where-Object { $_.prerelease -and $_.tag_name -match '^v(\d+\.\d+\.\d+)-rc\.1$' -and [Version]$Matches[1] -lt $current } | Select-Object -First 1
+    $preview = Select-AirFlashPreviewPredecessor -Releases $releases -CurrentVersion $current
     if ($preview) {
         $previewDir = Join-Path $root 'artifacts/installer-test/preview'
         New-Item $previewDir -ItemType Directory -Force | Out-Null
