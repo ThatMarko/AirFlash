@@ -1,6 +1,8 @@
 //! Device volume is receiver state, independent of PCM gain. All RTSP I/O stays
 //! off the media thread and shares the feedback connection's transaction lock.
-use crate::rtsp::{Cancellation, Connection};
+use crate::rtsp::{
+    Cancellation, Connection, WORKER_JOIN_BUDGET, join_bounded, lock_with_cancel,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -55,8 +57,10 @@ pub fn from_db(db: f64) -> Result<u8> {
         ((db + 30.0) / 0.3).round() as u8
     })
 }
-fn read(connection: &mut Connection) -> Result<u8> {
-    let info = connection.request("GET", "/info", &[], &[])?.plist()?;
+fn read(connection: &mut Connection, stop: &Cancellation) -> Result<u8> {
+    let info = connection
+        .request_cancellable("GET", "/info", &[], &[], Some(stop))?
+        .plist()?;
     let value = info
         .as_dictionary()
         .and_then(|d| d.get("initialVolume"))
@@ -67,13 +71,19 @@ fn read(connection: &mut Connection) -> Result<u8> {
         .context("invalid initialVolume type")?;
     from_db(db)
 }
-fn write(connection: &mut Connection, uri: &str, percent: u8) -> Result<()> {
+fn write(
+    connection: &mut Connection,
+    uri: &str,
+    percent: u8,
+    stop: &Cancellation,
+) -> Result<()> {
     connection
-        .request(
+        .request_cancellable(
             "SET_PARAMETER",
             uri,
             &[("Content-Type", "text/parameters".into())],
             format!("volume: {:.6}\r\n", to_db(percent)).as_bytes(),
+            Some(stop),
         )
         .map(|_| ())
 }
@@ -120,7 +130,15 @@ impl Worker {
     /// The initial volume, when present, is written before this call returns so
     /// the receiver is already at the remembered level when streaming starts.
     pub fn start(peers: Vec<Peer>, control: Control, initial: Option<u8>) -> Result<Self> {
-        Self::start_scoped(peers, control, String::new(), initial)
+        Self::start_with_cancel(peers, control, initial, None)
+    }
+    pub fn start_with_cancel(
+        peers: Vec<Peer>,
+        control: Control,
+        initial: Option<u8>,
+        parent: Option<Cancellation>,
+    ) -> Result<Self> {
+        Self::start_scoped_with_cancel(peers, control, String::new(), initial, parent)
     }
     pub fn start_scoped(
         peers: Vec<Peer>,
@@ -128,15 +146,43 @@ impl Worker {
         scope: String,
         initial: Option<u8>,
     ) -> Result<Self> {
+        Self::start_scoped_with_cancel(peers, control, scope, initial, None)
+    }
+    pub fn start_scoped_with_cancel(
+        peers: Vec<Peer>,
+        control: Control,
+        scope: String,
+        initial: Option<u8>,
+        parent: Option<Cancellation>,
+    ) -> Result<Self> {
         ensure!(!peers.is_empty(), "volume worker requires a receiver");
         control.register(&scope);
-        let stop = Cancellation::default();
+        let stop = parent.map_or_else(Cancellation::default, |parent| parent.child());
         let done = stop.clone();
         let (tx, events) = mpsc::sync_channel(32);
         let mut initial_errors = Vec::new();
         if let Some(percent) = initial {
             for (host, uri, connection) in &peers {
-                if let Err(error) = write(&mut connection.lock().unwrap(), uri, percent) {
+                if done.is_cancelled() {
+                    break;
+                }
+                let mut connection = match lock_with_cancel(connection.as_ref(), &done) {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        if done.is_cancelled() {
+                            break;
+                        }
+                        initial_errors.push(format!("{host}: {error:#}"));
+                        continue;
+                    }
+                };
+                if done.is_cancelled() {
+                    break;
+                }
+                if let Err(error) = write(&mut connection, uri, percent, &done) {
+                    if done.is_cancelled() {
+                        break;
+                    }
                     initial_errors.push(format!("{host}: {error:#}"));
                 }
             }
@@ -170,7 +216,18 @@ impl Worker {
                     if let Some(command) = command {
                         for (host, uri, connection) in &peers {
                             if done.is_cancelled() { return; }
-                            if let Err(error) = write(&mut connection.lock().unwrap(), uri, command.percent) {
+                            let mut connection = match lock_with_cancel(connection.as_ref(), &done) {
+                                Ok(connection) => connection,
+                                Err(error) => {
+                                    if done.is_cancelled() { return; }
+                                    pending.write_failed = true;
+                                    errors.push(format!("{host}: {error:#}"));
+                                    continue;
+                                }
+                            };
+                            if done.is_cancelled() { return; }
+                            if let Err(error) = write(&mut connection, uri, command.percent, &done) {
+                                if done.is_cancelled() { return; }
                                 pending.write_failed = true;
                                 errors.push(format!("{host}: {error:#}"));
                             }
@@ -181,10 +238,27 @@ impl Worker {
                 let mut values = Vec::new();
                 for (host, _, connection) in &peers {
                     if done.is_cancelled() { return; }
-                    match read(&mut connection.lock().unwrap()) {
+                    let mut connection = match lock_with_cancel(connection.as_ref(), &done) {
+                        Ok(connection) => connection,
+                        Err(error) => {
+                            if done.is_cancelled() { return; }
+                            values.push(None);
+                            errors.push(format!("{host}: {error:#}"));
+                            continue;
+                        }
+                    };
+                    if done.is_cancelled() { return; }
+                    match read(&mut connection, &done) {
                         Ok(value) => values.push(Some(value)),
-                        Err(error) => { values.push(None); errors.push(format!("{host}: {error:#}")); }
+                        Err(error) => {
+                            if done.is_cancelled() { return; }
+                            values.push(None);
+                            errors.push(format!("{host}: {error:#}"));
+                        }
                     }
+                }
+                if done.is_cancelled() {
+                    return;
                 }
                 let status = pending.status(&values, Instant::now());
                 let event = json!({"event":"device_volume", "host":peers[0].0, "volume_scope":scope,
@@ -207,7 +281,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.cancel();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = join_bounded(worker, WORKER_JOIN_BUDGET);
         }
     }
 }

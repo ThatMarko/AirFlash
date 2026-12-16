@@ -184,3 +184,121 @@ fn multi_room_mute_and_restore_use_both_peers_of_one_pair() {
     for stop in [stop_l, stop_r, stop_ol, stop_or] { stop.cancel(); }
     for server in [server_l, server_r, server_ol, server_or] { server.join().unwrap(); }
 }
+
+#[test]
+fn dropping_worker_cancels_a_pending_volume_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut connection = Connection::from_stream(socket, Cancellation::default()).unwrap();
+        let request = connection.read().unwrap();
+        assert!(request.first.starts_with("GET /info "), "{}", request.first);
+        seen_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        assert!(
+            connection
+                .read_for(Duration::from_millis(100), None)
+                .unwrap()
+                .is_none(),
+            "no second request may be written after cancellation"
+        );
+    });
+    let connection = Arc::new(Mutex::new(
+        Connection::connect(addr, Cancellation::default()).unwrap(),
+    ));
+    let peer = (
+        "127.0.0.1".into(),
+        "rtsp://127.0.0.1/test".into(),
+        Arc::clone(&connection),
+    );
+    let worker = Worker::start(vec![peer], Control::default(), None).unwrap();
+    seen_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("volume /info request");
+    let started = std::time::Instant::now();
+    drop(worker);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    release_tx.send(()).unwrap();
+    server.join().unwrap();
+    drop(connection);
+}
+
+#[test]
+fn cancelled_parent_stops_the_initial_volume_write() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connection = Arc::new(Mutex::new(
+        Connection::connect(addr, Cancellation::default()).unwrap(),
+    ));
+    let peer = (
+        "127.0.0.1".into(),
+        "rtsp://127.0.0.1/test".into(),
+        Arc::clone(&connection),
+    );
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut connection = Connection::from_stream(socket, Cancellation::default()).unwrap();
+        let request = connection.read().unwrap();
+        assert!(
+            request.first.starts_with("SET_PARAMETER "),
+            "{}",
+            request.first
+        );
+        seen_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    let parent = Cancellation::default();
+    let cancel = parent.clone();
+    let signaler = thread::spawn(move || {
+        seen_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        cancel.cancel();
+    });
+    let started = std::time::Instant::now();
+    let worker = Worker::start_scoped_with_cancel(
+        vec![peer],
+        Control::default(),
+        String::new(),
+        Some(40),
+        Some(parent),
+    )
+    .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(worker.events.try_recv().is_err());
+    drop(worker);
+    release_tx.send(()).unwrap();
+    signaler.join().unwrap();
+    server.join().unwrap();
+    drop(connection);
+}
+
+#[test]
+fn dropping_volume_worker_is_bounded_while_connection_lock_is_held() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let connection = Arc::new(Mutex::new(
+        Connection::connect(listener.local_addr().unwrap(), Cancellation::default()).unwrap(),
+    ));
+    let _peer = listener.accept().unwrap();
+    let guard = connection.lock().unwrap();
+    let peer = (
+        "127.0.0.1".into(),
+        "rtsp://127.0.0.1/test".into(),
+        Arc::clone(&connection),
+    );
+    let worker = Worker::start(vec![peer], Control::default(), None).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    let (done, finished) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        drop(worker);
+        let _ = done.send(());
+    });
+    finished
+        .recv_timeout(Duration::from_secs(1))
+        .expect("volume worker drop must not wait for a held connection lock");
+    drop(guard);
+    drop(connection);
+}

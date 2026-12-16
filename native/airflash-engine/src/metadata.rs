@@ -25,7 +25,9 @@
 #[cfg(test)]
 use crate::rtsp::Connection;
 use crate::{
-    rtsp::{Cancellation, WireError},
+    rtsp::{
+        Cancellation, WireError, WORKER_JOIN_BUDGET, join_bounded, lock_with_cancel,
+    },
     sound_glow::Peer,
 };
 use anyhow::{Result, ensure};
@@ -175,6 +177,20 @@ impl Timeline {
     }
 }
 
+fn set_parameter_headers<'a>(
+    peer: &Peer,
+    content_type: &'a str,
+    stamp: (&'a str, String),
+) -> Vec<(&'a str, String)> {
+    let mut headers = vec![("Content-Type", content_type.to_owned()), stamp];
+    if let Some(session) = &peer.session
+        && !session.is_empty()
+    {
+        headers.push(("Session", session.clone()));
+    }
+    headers
+}
+
 pub struct Worker {
     stop: Cancellation,
     worker: Option<JoinHandle<()>>,
@@ -238,7 +254,18 @@ impl Worker {
                             return;
                         }
                         let (host, uri) = (&peer.host, &peer.uri);
-                        let mut connection = peer.connection.lock().unwrap();
+                        let mut connection = match lock_with_cancel(peer.connection.as_ref(), &done) {
+                            Ok(connection) => connection,
+                            Err(error) => {
+                                if done.is_cancelled() {
+                                    return;
+                                }
+                                errors.push(format!("{host}: {error:#}"));
+                                progress_enabled[index] = false;
+                                tags_enabled[index] = false;
+                                continue;
+                            }
+                        };
                         // Check again under the transaction lock so an in-flight
                         // normal update cannot overwrite the experiment's tags.
                         if done.is_cancelled() {
@@ -255,13 +282,18 @@ impl Worker {
                         );
                         let stamp = ("RTP-Info", format!("rtptime={current}"));
                         if progress_enabled[index] {
+                            let headers =
+                                set_parameter_headers(peer, "text/parameters", stamp.clone());
                             if let Err(error) = connection.request_cancellable(
                                 "SET_PARAMETER",
                                 uri,
-                                &[("Content-Type", "text/parameters".into()), stamp.clone()],
+                                &headers,
                                 progress.as_bytes(),
                                 Some(&done),
                             ) {
+                                if done.is_cancelled() {
+                                    return;
+                                }
                                 errors.push(format!("{host}: progress: {error:#}"));
                                 // A complete rejection is persistent for this session. An I/O
                                 // failure must not monopolise the shared control connection.
@@ -315,13 +347,21 @@ impl Worker {
                             && !tags.is_empty()
                             && tags_sent[index].as_ref() != Some(&tags)
                         {
+                            let headers = set_parameter_headers(
+                                peer,
+                                "application/x-dmap-tagged",
+                                stamp,
+                            );
                             if let Err(error) = connection.request_cancellable(
                                 "SET_PARAMETER",
                                 uri,
-                                &[("Content-Type", "application/x-dmap-tagged".into()), stamp],
+                                &headers,
                                 &tags,
                                 Some(&done),
                             ) {
+                                if done.is_cancelled() {
+                                    return;
+                                }
                                 errors.push(format!("{host}: tags: {error:#}"));
                                 tags_enabled[index] = false;
                             } else {
@@ -362,7 +402,7 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.stop.cancel();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = join_bounded(worker, WORKER_JOIN_BUDGET);
         }
     }
 }
@@ -579,6 +619,8 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("content-type: text/parameters")
         );
+        assert!(first.0.contains("Session: test-session"));
+        assert!(first.0.contains("RTP-Info: "));
         assert!(
             String::from_utf8_lossy(&first.1).starts_with("progress: "),
             "{:?}",
@@ -593,6 +635,8 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("content-type: application/x-dmap-tagged")
         );
+        assert!(second.0.contains("Session: test-session"));
+        assert!(second.0.contains("RTP-Info: "));
         assert_eq!(&second.1[..4], b"mlit");
         // Same track, new position: progress is re-sent, tags are not.
         let mut moved = sample();
@@ -657,6 +701,71 @@ mod tests {
         drop(worker);
         drop(received);
         let _ = server.join();
+    }
+
+    #[test]
+    fn session_header_is_sent_for_progress_and_tags_only_with_a_session() {
+        for session in [None, Some("")] {
+            let (addr, received, server) = recording_server();
+            let control = Control::default();
+            control.set(1, sample());
+            let connection = connect(addr);
+            let peers = vec![Peer {
+                host: "127.0.0.1".into(),
+                uri: "/stream".into(),
+                session: session.map(str::to_owned),
+                connection: Arc::clone(&connection),
+                position: Arc::new(0.into()),
+            }];
+            let worker = Worker::start(
+                peers,
+                control,
+                Timeline::new(0, 44100),
+                crate::sound_glow::Control::default(),
+            )
+            .unwrap();
+            for payload in ["progress", "tags"] {
+                let (header, _) = received
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_else(|_| panic!("{payload} payload"));
+                assert!(header.contains("RTP-Info: "), "{header}");
+                assert!(
+                    !header.to_ascii_lowercase().contains("\r\nsession:"),
+                    "unexpected Session header: {header}"
+                );
+            }
+            drop(worker);
+            drop(connection);
+            drop(received);
+            let _ = server.join();
+        }
+    }
+
+    #[test]
+    fn dropping_the_worker_is_bounded_while_the_connection_lock_is_held() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connection = connect(listener.local_addr().unwrap());
+        let _peer = listener.accept().unwrap();
+        let guard = connection.lock().unwrap();
+        let control = Control::default();
+        control.set(1, sample());
+        let worker = Worker::start(
+            peer(&connection),
+            control,
+            Timeline::new(0, 44100),
+            crate::sound_glow::Control::default(),
+        )
+        .unwrap();
+        thread::sleep(Duration::from_millis(20));
+        let (done, finished) = mpsc::channel();
+        thread::spawn(move || {
+            drop(worker);
+            let _ = done.send(());
+        });
+        finished
+            .recv_timeout(Duration::from_secs(1))
+            .expect("metadata worker drop must not wait for a held connection lock");
+        drop(guard);
     }
 
     #[test]

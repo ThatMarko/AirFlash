@@ -1,4 +1,4 @@
-use airflash_engine::rtsp::{Cancellation, Connection};
+use airflash_engine::rtsp::{Cancellation, Connection, WireError};
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -216,5 +216,103 @@ fn delayed_reply_from_timed_out_volume_query_is_not_next_response() {
     assert!(connection.request("GET", "/info", &[], &[]).is_err());
     connection.set_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(connection.request("POST", "/feedback", &[], &[]).unwrap().body, b"new");
+    server.join().unwrap();
+}
+
+#[test]
+fn cancelling_a_pending_request_keeps_the_connection_usable_for_the_next_cseq() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut peer = Connection::from_stream(socket, Cancellation::default()).unwrap();
+        let first = peer.read().unwrap();
+        assert!(first.first.starts_with("GET /info "), "{}", first.first);
+        let first_seq = first.headers["cseq"].clone();
+        seen_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        peer.write(
+            format!(
+                "RTSP/1.0 200 OK\r\nCSeq: {first_seq}\r\nContent-Length: 3\r\n\r\nold"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let second = peer.read().unwrap();
+        assert!(
+            second.first.starts_with("POST /feedback "),
+            "{}",
+            second.first
+        );
+        let second_seq = &second.headers["cseq"];
+        peer.write(
+            format!(
+                "RTSP/1.0 200 OK\r\nCSeq: {second_seq}\r\nContent-Length: 3\r\n\r\nnew"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    });
+    let mut client = Connection::connect(addr, Cancellation::default()).unwrap();
+    let stop = Cancellation::default();
+    let worker_stop = stop.clone();
+    let worker = thread::spawn(move || {
+        let result = client.request_cancellable("GET", "/info", &[], &[], Some(&worker_stop));
+        (client, result)
+    });
+    seen_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("first request");
+    let started = std::time::Instant::now();
+    stop.cancel();
+    let (mut client, result) = worker.join().unwrap();
+    let error = result.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<WireError>(),
+        Some(WireError::Cancelled)
+    ));
+    assert!(started.elapsed() < Duration::from_secs(1));
+    release_tx.send(()).unwrap();
+    let response = client.request("POST", "/feedback", &[], &[]).unwrap();
+    assert_eq!(response.body, b"new");
+    server.join().unwrap();
+}
+
+#[test]
+fn cancellation_before_write_leaves_connection_unpoisoned() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let mut peer = Connection::from_stream(socket, Cancellation::default()).unwrap();
+        peer.encrypt([2; 32], [1; 32]);
+        let request = peer.read().unwrap();
+        assert!(
+            request.first.starts_with("POST /feedback "),
+            "{}",
+            request.first
+        );
+        let seq = &request.headers["cseq"];
+        peer.write(
+            format!("RTSP/1.0 200 OK\r\nCSeq: {seq}\r\nContent-Length: 2\r\n\r\nok").as_bytes(),
+        )
+        .unwrap();
+    });
+    let mut client = Connection::connect(addr, Cancellation::default()).unwrap();
+    client.encrypt([1; 32], [2; 32]);
+    let stop = Cancellation::default();
+    stop.cancel();
+    let error = client
+        .request_cancellable("GET", "/info", &[], &[], Some(&stop))
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<WireError>(),
+        Some(WireError::Cancelled)
+    ));
+    assert!(!client.is_poisoned());
+    let response = client.request("POST", "/feedback", &[], &[]).unwrap();
+    assert_eq!(response.body, b"ok");
     server.join().unwrap();
 }

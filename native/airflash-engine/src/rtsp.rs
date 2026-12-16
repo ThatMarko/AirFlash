@@ -6,19 +6,30 @@ use std::{
     io::{Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+#[derive(Default)]
+struct CancelState {
+    stopped: AtomicBool,
+    parent: Option<Arc<CancelState>>,
+}
 #[derive(Clone, Default)]
 pub struct Cancellation {
-    stopped: Arc<AtomicBool>,
+    state: Arc<CancelState>,
 }
 impl Cancellation {
     pub fn is_cancelled(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+        fn cancelled(state: &CancelState) -> bool {
+            state.stopped.load(Ordering::Acquire)
+                || state.parent.as_deref().is_some_and(cancelled)
+        }
+        cancelled(&self.state)
     }
     pub fn check(&self) -> Result<()> {
         if self.is_cancelled() {
@@ -26,8 +37,18 @@ impl Cancellation {
         }
         Ok(())
     }
+    /// A child observes both its own flag and this token, while cancelling the
+    /// child never cancels the parent.
+    pub fn child(&self) -> Self {
+        Self {
+            state: Arc::new(CancelState {
+                stopped: AtomicBool::new(false),
+                parent: Some(self.state.clone()),
+            }),
+        }
+    }
     pub fn cancel(&self) {
-        self.stopped.store(true, Ordering::Release);
+        self.state.stopped.store(true, Ordering::Release);
     }
 }
 #[derive(Debug, Clone, Copy)]
@@ -87,6 +108,41 @@ pub(crate) fn is_teardown_request(method: &str) -> bool {
 }
 const MAX_HEADER: usize = 16 * 1024;
 const MAX_BODY: usize = 1024 * 1024;
+const IO_POLL: Duration = Duration::from_millis(2);
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const WORKER_JOIN_BUDGET: Duration = Duration::from_millis(200);
+
+pub(crate) fn lock_with_cancel<'a, T>(
+    mutex: &'a Mutex<T>,
+    stop: &Cancellation,
+) -> Result<MutexGuard<'a, T>> {
+    loop {
+        stop.check()?;
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::WouldBlock) => thread::sleep(IO_POLL),
+            Err(TryLockError::Poisoned(error)) => {
+                anyhow::bail!("control lock poisoned: {error}")
+            }
+        }
+    }
+}
+pub(crate) fn join_bounded<T>(
+    worker: JoinHandle<T>,
+    budget: Duration,
+) -> Option<thread::Result<T>> {
+    let deadline = Instant::now() + budget;
+    while !worker.is_finished() {
+        let now = Instant::now();
+        if now >= deadline {
+            drop(worker);
+            return None;
+        }
+        thread::sleep(IO_POLL.min(deadline.saturating_duration_since(now)));
+    }
+    Some(worker.join())
+}
+
 pub struct Connection {
     socket: TcpStream,
     pending: Vec<u8>,
@@ -104,9 +160,26 @@ pub struct Connection {
 }
 impl Connection {
     pub fn connect(addr: SocketAddr, cancel: Cancellation) -> Result<Self> {
+        Self::connect_timeout(addr, CONNECT_TIMEOUT, cancel)
+    }
+    /// Connect with a caller-owned timeout while remaining interruptible. The
+    /// OS connect attempt runs on a named helper thread bounded by `timeout`,
+    /// so cancellation returns without waiting out the connect deadline.
+    pub fn connect_timeout(
+        addr: SocketAddr,
+        timeout: Duration,
+        cancel: Cancellation,
+    ) -> Result<Self> {
         cancel.check()?;
-        let socket = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
-            .with_context(|| format!("connect {addr}"))?;
+        let (sender, receiver) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("airplay-connect".into())
+            .spawn(move || {
+                let _ = sender.send(TcpStream::connect_timeout(&addr, timeout));
+            })
+            .context("connect helper")?;
+        let result = await_connect(&receiver, &cancel)?;
+        let socket = result.with_context(|| format!("connect {addr}"))?;
         Self::from_stream(socket, cancel)
     }
     pub fn from_stream(socket: TcpStream, cancel: Cancellation) -> Result<Self> {
@@ -150,45 +223,74 @@ impl Connection {
     pub fn is_poisoned(&self) -> bool {
         self.poisoned
     }
-    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+    fn check_stop(&self, stop: Option<&Cancellation>) -> Result<()> {
         self.cancel.check()?;
+        if let Some(stop) = stop {
+            stop.check()?;
+        }
+        Ok(())
+    }
+    pub fn write(&mut self, bytes: &[u8]) -> Result<()> {
+        self.write_cancellable(bytes, None)
+    }
+    pub(crate) fn write_cancellable(
+        &mut self,
+        bytes: &[u8],
+        stop: Option<&Cancellation>,
+    ) -> Result<()> {
+        self.check_stop(stop)?;
         if self.poisoned {
             return Err(WireError::Poisoned.into());
         }
-        let encoded = if let Some(tx) = &mut self.tx {
-            tx.records(bytes)?
-        } else {
-            bytes.to_vec()
-        };
-        let result = (|| -> Result<()> {
-            let deadline = Instant::now() + self.timeout;
-            let mut offset = 0;
-            while offset < encoded.len() {
-                self.cancel.check()?;
-                if Instant::now() >= deadline {
-                    return Err(WireError::WriteTimeout.into());
-                }
-                match self.socket.write(&encoded[offset..]) {
-                    Ok(0) => return Err(WireError::PeerClosed.into()),
-                    Ok(n) => offset += n,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        std::thread::sleep(Duration::from_millis(2))
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+        let records = self.tx.as_mut().map(|tx| tx.records(bytes));
+        let encoded = match records {
+            Some(Ok(encoded)) => encoded,
+            Some(Err(error)) => {
+                // Part of the record stream may already have consumed nonces.
+                self.poisoned = true;
+                return Err(error);
             }
-            Ok(())
-        })();
+            None => bytes.to_vec(),
+        };
+        let encrypted = self.tx.is_some();
+        let deadline = Instant::now() + self.timeout;
+        let mut offset = 0;
+        let result = loop {
+            if offset >= encoded.len() {
+                break Ok(());
+            }
+            if let Err(error) = self.check_stop(stop) {
+                break Err(error);
+            }
+            if Instant::now() >= deadline {
+                break Err(WireError::WriteTimeout.into());
+            }
+            match self.socket.write(&encoded[offset..]) {
+                Ok(0) => break Err(WireError::PeerClosed.into()),
+                Ok(n) => offset += n,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    thread::sleep(IO_POLL);
+                }
+                Err(e) => break Err(e.into()),
+            }
+        };
         // A partial encrypted write cannot be retried as a fresh record/nonce.
-        if result.is_err() {
-            self.poisoned = true;
+        // A cancellation before any plaintext byte is sent leaves framing intact.
+        if let Err(error) = result {
+            let cancelled = error
+                .downcast_ref::<WireError>()
+                .is_some_and(|wire| matches!(wire, WireError::Cancelled));
+            if !cancelled || encrypted || offset != 0 {
+                self.poisoned = true;
+            }
+            return Err(error);
         }
-        result
+        Ok(())
     }
     fn receive_available(&mut self) -> Result<bool> {
         let mut block = [0; 8192];
@@ -346,6 +448,17 @@ impl Connection {
         headers: &[(&str, String)],
         body: &[u8],
     ) -> Result<()> {
+        self.begin_request_cancellable(method, path, headers, body, None)
+    }
+    pub(crate) fn begin_request_cancellable(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        stop: Option<&Cancellation>,
+    ) -> Result<()> {
+        self.check_stop(stop)?;
         self.cseq = self.cseq.checked_add(1).context("CSeq exhausted")?;
         let protocol = if path.starts_with("/pair-") {
             "HTTP/1.1"
@@ -364,7 +477,7 @@ impl Connection {
         req.push_str("\r\n");
         let mut bytes = req.into_bytes();
         bytes.extend(body);
-        self.write(&bytes)
+        self.write_cancellable(&bytes, stop)
     }
     pub fn stale_response(&self, response: &Message) -> bool {
         response
@@ -397,7 +510,7 @@ impl Connection {
         body: &[u8],
         cancellation: Option<&Cancellation>,
     ) -> Result<Message> {
-        self.begin_request(method, path, headers, body)?;
+        self.begin_request_cancellable(method, path, headers, body, cancellation)?;
         let deadline = Instant::now() + self.timeout;
         let response = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -459,5 +572,129 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         let _ = self.socket.shutdown(Shutdown::Both);
+    }
+}
+
+fn await_connect<T>(
+    receiver: &mpsc::Receiver<std::io::Result<T>>,
+    cancel: &Cancellation,
+) -> Result<std::io::Result<T>> {
+    loop {
+        cancel.check()?;
+        match receiver.recv_timeout(IO_POLL) {
+            Ok(result) => return Ok(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("connect worker stopped before reporting")
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_cancellation_is_composed_without_cancelling_its_parent() {
+        let parent = Cancellation::default();
+        let child = parent.child();
+        child.cancel();
+        assert!(child.is_cancelled());
+        assert!(!parent.is_cancelled());
+        parent.cancel();
+        let grandchild = child.child();
+        assert!(grandchild.is_cancelled());
+    }
+
+    #[test]
+    fn connect_wait_honours_cancellation_and_preserves_completion_errors() {
+        let (sender, receiver) = mpsc::sync_channel::<std::io::Result<()>>(1);
+        let parent = Cancellation::default();
+        let child = parent.child();
+        let helper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(20));
+            let _ = sender.send(Err(std::io::Error::from(std::io::ErrorKind::TimedOut)));
+        });
+        let started = Instant::now();
+        parent.cancel();
+        let error = await_connect(&receiver, &child).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<WireError>(),
+            Some(WireError::Cancelled)
+        ));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        helper.join().unwrap();
+
+        let (sender, receiver) = mpsc::sync_channel::<std::io::Result<()>>(1);
+        sender
+            .send(Err(std::io::Error::from(std::io::ErrorKind::TimedOut)))
+            .unwrap();
+        let error = await_connect(&receiver, &Cancellation::default())
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn connection_lock_wait_can_be_cancelled() {
+        let mutex = Arc::new(Mutex::new(()));
+        let guard = mutex.lock().unwrap();
+        let parent = Cancellation::default();
+        let child = parent.child();
+        let (ready, entered) = mpsc::sync_channel(1);
+        let worker_mutex = mutex.clone();
+        let worker = thread::spawn(move || {
+            ready.send(()).unwrap();
+            lock_with_cancel(worker_mutex.as_ref(), &child).map(|_| ())
+        });
+        entered.recv_timeout(Duration::from_secs(1)).unwrap();
+        parent.cancel();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<WireError>(),
+            Some(WireError::Cancelled)
+        ));
+        drop(guard);
+        let guard = lock_with_cancel(mutex.as_ref(), &Cancellation::default()).unwrap();
+        drop(guard);
+    }
+
+    #[test]
+    fn connect_timeout_connects_locally_and_honours_pre_cancellation() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let connection =
+            Connection::connect_timeout(addr, Duration::from_secs(1), Cancellation::default())
+                .unwrap();
+        let _peer = listener.accept().unwrap();
+        drop(connection);
+        let canceled = Cancellation::default();
+        canceled.cancel();
+        let error = match Connection::connect_timeout(addr, Duration::from_secs(1), canceled) {
+            Ok(_) => panic!("cancelled connect must not succeed"),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error.downcast_ref::<WireError>(),
+            Some(WireError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn join_bounded_detaches_only_after_its_budget() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let worker = thread::spawn(move || {
+            let _ = receiver.recv();
+        });
+        assert!(join_bounded(worker, Duration::from_millis(10)).is_none());
+        sender.send(()).unwrap();
+        let worker = thread::spawn(|| 7);
+        assert_eq!(
+            join_bounded(worker, Duration::from_millis(100))
+                .unwrap()
+                .unwrap(),
+            7
+        );
     }
 }
