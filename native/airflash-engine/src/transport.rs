@@ -1,9 +1,12 @@
 //! Session health and bounded media recovery, shared by production and localhost tests.
 use crate::{
+    buffered::Error as BufferedError,
     crypto::derive,
     preemption::{self, Signal},
     rtp::{self, FRAMES, Packetizer, Retransmit},
-    rtsp::{Cancellation, Connection, WireError},
+    rtsp::{
+        Cancellation, Connection, WireError, WORKER_JOIN_BUDGET, join_bounded, lock_with_cancel,
+    },
 };
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -26,6 +29,7 @@ const RETRANSMIT_BUDGET: Duration = Duration::from_millis(1);
 const MAX_REQUESTS: usize = 16;
 const MAX_RESENDS: usize = 32;
 const MAX_PENDING: usize = 512;
+const FEEDBACK_RETRY_CAP: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Fault {
@@ -198,6 +202,14 @@ struct HealthState {
     preemption_signals: Vec<Signal>,
     ownership: Ownership,
 }
+impl HealthState {
+    fn notice(&mut self, host: &str, channel: &str, code: &str, message: &str, recovered: bool) {
+        if self.notices.len() == 16 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(json!({"event":"warning","host":host,"channel":channel,"code":code,"message":message,"recovered":recovered}));
+    }
+}
 #[derive(Clone, Default)]
 pub struct Health(Arc<Mutex<HealthState>>);
 impl Health {
@@ -312,11 +324,10 @@ impl Health {
         std::mem::take(&mut state.preemption_signals)
     }
     fn notice(&self, host: &str, channel: &str, code: &str, message: &str, recovered: bool) {
-        let mut state = self.0.lock().unwrap();
-        if state.notices.len() == 16 {
-            state.notices.pop_front();
-        }
-        state.notices.push_back(json!({"event":"warning","host":host,"channel":channel,"code":code,"message":message,"recovered":recovered}));
+        self.0
+            .lock()
+            .unwrap()
+            .notice(host, channel, code, message, recovered);
     }
 }
 pub struct EventWorker {
@@ -347,13 +358,13 @@ impl EventWorker {
         health: Health,
         stop: Cancellation,
     ) -> Result<Self> {
+        // Clear the previous channel fault before this worker can record a new
+        // one; the caller must not erase an immediate reconnect failure.
+        health.clear_degraded_channel("events");
         let done = stop.clone();
         let worker = thread::Builder::new()
             .name("airplay-events".into())
             .spawn(move || {
-                // Clear the previous channel fault before this worker can record a
-                // new one; the caller must not erase an immediate reconnect failure.
-                health.clear_degraded_channel("events");
                 if let Err(error) = event_loop(&mut connection, &health, &done) {
                     if !done.is_cancelled() {
                         let fault = Fault::from_error(host, "events", &error);
@@ -392,9 +403,10 @@ fn event_loop(connection: &mut Connection, health: &Health, stop: &Cancellation)
             .get("cseq")
             .map(|v| format!("CSeq: {v}\r\n"))
             .unwrap_or_default();
-        connection.write(
+        connection.write_cancellable(
             format!("{protocol} 200 OK\r\n{cseq}Content-Length: 0\r\nAudio-Latency: 0\r\n\r\n")
                 .as_bytes(),
+            Some(stop),
         )?;
         {
             let mut state = health.0.lock().unwrap();
@@ -414,7 +426,7 @@ impl Drop for EventWorker {
     fn drop(&mut self) {
         self.stop.cancel();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = join_bounded(worker, WORKER_JOIN_BUDGET);
         }
     }
 }
@@ -450,14 +462,36 @@ impl FeedbackWorker {
         let worker = thread::Builder::new()
             .name("airplay-feedback".into())
             .spawn(move || {
-                if let Err(error) = feedback_loop(&connection, &host, &health, &done, timing) {
-                    if !done.is_cancelled() {
-                        let fault = Fault::from_error(host, "feedback", &error);
-                        if fault.code == "feedback_rejected" {
-                            // Q34: a running `/feedback` rejection is a control-plane
-                            // symptom, never a media failure. WAC keeps the healthy
-                            // media session for every rejection status; `degrade()`
-                            // lets the live loop escalate only if media also fails.
+                let base = timing.hard.max(timing.interval);
+                let mut backoff = base;
+                loop {
+                    if done.is_cancelled() {
+                        break;
+                    }
+                    let error = match feedback_loop(&connection, &host, &health, &done, timing) {
+                        Ok(()) => break,
+                        Err(error) => error,
+                    };
+                    if done.is_cancelled() {
+                        break;
+                    }
+                    let fault = Fault::from_error(&host, "feedback", &error);
+                    let episode_start = health.degraded_channel("feedback").is_none();
+                    if episode_start {
+                        backoff = base;
+                    }
+                    let restartable = if matches!(
+                        fault.code.as_str(),
+                        "authentication_failed" | "session_rejected"
+                    ) {
+                        health.fail(fault);
+                        false
+                    } else if fault.code == "feedback_rejected" {
+                        // Q34: a running `/feedback` rejection is a control-plane
+                        // symptom, never a media failure. WAC keeps the healthy
+                        // media session for every rejection status; `degrade()`
+                        // lets the live loop escalate only if media also fails.
+                        if episode_start {
                             health.notice(
                                 &fault.host,
                                 "feedback",
@@ -465,17 +499,14 @@ impl FeedbackWorker {
                                 &fault.message,
                                 false,
                             );
-                            health.degrade(fault);
-                        } else if matches!(
-                            fault.code.as_str(),
-                            "authentication_failed" | "session_rejected"
-                        ) {
-                            health.fail(fault);
-                        } else {
-                            // Feedback is a health probe, not the audio path: keep
-                            // sending and let `check_control` decide when to give up.
+                        }
+                        health.degrade(fault);
+                        true
+                    } else {
+                        // Feedback is a health probe, not the audio path: keep
+                        // sending and let `check_control` decide when to give up.
+                        if episode_start {
                             health.preemption_signal(Signal::FeedbackLost);
-                            health.0.lock().unwrap().metrics.feedback_failures += 1;
                             health.notice(
                                 &fault.host,
                                 "feedback",
@@ -486,9 +517,19 @@ impl FeedbackWorker {
                                 ),
                                 false,
                             );
-                            health.degrade(fault);
                         }
+                        health.0.lock().unwrap().metrics.feedback_failures += 1;
+                        let restartable = fault.code == "feedback_timeout";
+                        health.degrade(fault);
+                        restartable
+                    };
+                    if !restartable {
+                        break;
                     }
+                    if !wait_until(&done, Instant::now() + backoff) {
+                        break;
+                    }
+                    backoff = backoff.saturating_mul(2).min(FEEDBACK_RETRY_CAP);
                 }
             })?;
         Ok(Self {
@@ -496,6 +537,16 @@ impl FeedbackWorker {
             worker: Some(worker),
         })
     }
+}
+fn wait_until(stop: &Cancellation, deadline: Instant) -> bool {
+    while !stop.is_cancelled() {
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        thread::sleep(POLL.min(deadline.saturating_duration_since(now)));
+    }
+    false
 }
 fn feedback_loop(
     connection: &Mutex<Connection>,
@@ -507,16 +558,18 @@ fn feedback_loop(
     let mut failures = 0;
     let mut next = Instant::now() + timing.interval;
     while !stop.is_cancelled() {
-        if let Some(fault) = observe_queued_ownership_signals(connection, host, health) {
+        if let Some(fault) =
+            observe_queued_ownership_signals_cancellable(connection, host, health, stop)?
+        {
             return Err(fault.into());
         }
         if Instant::now() < next {
             thread::sleep(POLL.min(next.saturating_duration_since(Instant::now())));
             continue;
         }
-        let mut connection = connection.lock().unwrap();
+        let mut connection = lock_with_cancel(connection, stop)?;
         let started = Instant::now();
-        connection.begin_request("POST", "/feedback", &[], &[])?;
+        connection.begin_request_cancellable("POST", "/feedback", &[], &[], Some(stop))?;
         let response = loop {
             stop.check()?;
             let elapsed = started.elapsed();
@@ -576,16 +629,14 @@ fn feedback_loop(
         let status = response.status()?;
         if status == 200 {
             failures = 0;
-            let recovered = {
-                let mut s = health.0.lock().unwrap();
-                s.metrics.feedback_successes += 1;
-                s.metrics.feedback_rtt_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
-                let recovered = s.metrics.feedback_delayed;
-                s.metrics.feedback_delayed = false;
-                recovered
-            };
-            if recovered {
-                health.notice(
+            let mut s = health.0.lock().unwrap();
+            s.metrics.feedback_successes += 1;
+            s.metrics.feedback_rtt_ms = Some(started.elapsed().as_secs_f64() * 1000.0);
+            let recovered = s.metrics.feedback_delayed;
+            s.metrics.feedback_delayed = false;
+            let degraded = s.degraded.remove("feedback").is_some();
+            if recovered || degraded {
+                s.notice(
                     host,
                     "feedback",
                     "feedback_recovered",
@@ -650,33 +701,44 @@ pub(crate) fn observe_queued_ownership_signals(
     host: &str,
     health: &Health,
 ) -> Option<Fault> {
-    let mut connection = connection.lock().unwrap();
+    let stop = Cancellation::default();
+    observe_queued_ownership_signals_cancellable(connection, host, health, &stop)
+        .ok()
+        .flatten()
+}
+fn observe_queued_ownership_signals_cancellable(
+    connection: &Mutex<Connection>,
+    host: &str,
+    health: &Health,
+    stop: &Cancellation,
+) -> Result<Option<Fault>> {
+    let mut connection = lock_with_cancel(connection, stop)?;
     if connection.drain_unsolicited(|| health.preemption_signal(Signal::UnexpectedTeardown)) {
-        return Some(Fault::new(
+        return Ok(Some(Fault::new(
             host,
             "feedback",
             "peer_teardown",
             true,
             "Receiver ended the session with an unexpected TEARDOWN",
-        ));
+        )));
     }
     if connection.take_close_requested() {
         health.preemption_signal(Signal::ConnectionClose);
-        return Some(Fault::new(
+        return Ok(Some(Fault::new(
             host,
             "feedback",
             "peer_closed",
             true,
             "Receiver asked to close the control connection",
-        ));
+        )));
     }
-    None
+    Ok(None)
 }
 impl Drop for FeedbackWorker {
     fn drop(&mut self) {
         self.stop.cancel();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = join_bounded(worker, WORKER_JOIN_BUDGET);
         }
     }
 }
@@ -720,6 +782,42 @@ where
                 }
                 Err(_) => Err(first),
             }
+        }
+    }
+}
+fn buffered_fault(host: impl ToString, error: BufferedError) -> Fault {
+    let host = host.to_string();
+    match error {
+        BufferedError::DeadlineMissed => Fault::new(
+            host,
+            "buffered",
+            "timeline_expired",
+            true,
+            "buffered frame missed its presentation deadline",
+        ),
+        BufferedError::QueueFull => Fault::new(
+            host,
+            "buffered",
+            "buffered_queue_full",
+            true,
+            "buffered media queue full",
+        ),
+        BufferedError::PeerClosed => Fault::new(
+            host,
+            "buffered",
+            "peer_closed",
+            true,
+            "buffered peer closed connection",
+        ),
+        BufferedError::FrameTooLarge => Fault::new(
+            host,
+            "buffered",
+            "protocol_error",
+            false,
+            "buffered frame exceeds the 16-bit length prefix",
+        ),
+        BufferedError::Io(error) => {
+            Fault::from_error(host, "buffered", &anyhow::Error::new(error))
         }
     }
 }
@@ -804,9 +902,7 @@ impl MediaTransport {
                 self.last_success = now;
                 self.metrics.packets_sent += completed as u64;
             }
-            result.map_err(|e| {
-                Fault::new(self.remote.ip(), "buffered", "timeline_expired", true, e)
-            })?;
+            result.map_err(|e| buffered_fault(self.remote.ip(), e))?;
         }
         Ok(())
     }
@@ -861,9 +957,7 @@ impl MediaTransport {
         if let Some(sender) = &mut self.buffered {
             sender
                 .enqueue(packet, media_time + self.latency)
-                .map_err(|e| {
-                    Fault::new(self.remote.ip(), "buffered", "timeline_expired", true, e)
-                })?;
+                .map_err(|e| buffered_fault(self.remote.ip(), e))?;
             self.service_buffered(now)
         } else {
             let audio = &self.audio;
@@ -1002,6 +1096,12 @@ pub enum LateAction {
     Reanchor,
 }
 
+/// Exact floor of `frames * 1e9 / rate` without overflowing `u64`.
+pub fn frames_duration(frames: u64, rate: u32) -> Duration {
+    let rate = u64::from(rate);
+    Duration::from_secs(frames / rate)
+        + Duration::from_nanos((frames % rate) * 1_000_000_000 / rate)
+}
 /// The timeline advances for intentionally dropped slots and sent packets alike.
 pub struct MediaSchedule {
     pub start: Instant,
@@ -1052,9 +1152,13 @@ impl MediaSchedule {
         Duration::from_nanos(FRAMES as u64 * 1_000_000_000 / self.rate as u64)
     }
     pub fn deadline(&self) -> Instant {
-        self.start
-            + self.shift
-            + Duration::from_nanos(self.frames * 1_000_000_000 / self.rate as u64)
+        self.start + self.shift + frames_duration(self.frames, self.rate)
+    }
+    /// Media-clock span in nanoseconds for the frames sent so far, saturating
+    /// instead of overflowing for extremely long-lived schedules.
+    pub fn timeline_ns(&self) -> u64 {
+        let ns = u128::from(self.frames) * 1_000_000_000 / u128::from(self.rate);
+        u64::try_from(ns).unwrap_or(u64::MAX)
     }
     /// The sync anchor moves with the timeline: callers add this to the session's
     /// base network time before publishing `networkTime`.
@@ -1164,17 +1268,29 @@ impl MediaSchedule {
     /// Slew the extra lead back to zero one frame per second whenever the sender
     /// is comfortably on time, so a re-anchor does not raise latency forever.
     pub fn relax(&mut self, now: Instant, late: Duration) {
-        self.relax_to(now, late, Duration::ZERO);
+        let _ = self.relax_step(now, late, Duration::ZERO);
     }
     pub fn relax_to(&mut self, now: Instant, late: Duration, floor: Duration) {
+        let _ = self.relax_step(now, late, floor);
+    }
+    /// Apply at most one frame of relaxation and return the exact removed shift
+    /// so callers can move cached packet deadlines with the schedule.
+    pub fn relax_step(
+        &mut self,
+        now: Instant,
+        late: Duration,
+        floor: Duration,
+    ) -> Option<Duration> {
         if self.shift.is_zero() || late >= self.frame_duration() {
-            return;
+            return None;
         }
         if self.next_relax.is_some_and(|at| now < at) {
-            return;
+            return None;
         }
+        let before = self.shift;
         self.shift = self.shift.saturating_sub(self.frame_duration()).max(floor);
         self.next_relax = Some(now + RELAX_INTERVAL);
+        (self.shift < before).then_some(before - self.shift)
     }
     /// Apply an operator-requested lead change (adaptive latency ladder) in whole
     /// milliseconds. Kept for callers that think in the IPC unit; see
@@ -1423,12 +1539,215 @@ mod schedule_tests {
             .unwrap()
             .enqueue(vec![43], expired)
             .unwrap();
-        assert!(media.service_buffered(expired).is_err());
+        let error = media.service_buffered(expired).unwrap_err();
+        let fault = error.downcast_ref::<Fault>().unwrap();
+        assert_eq!(fault.code, "timeline_expired");
+        assert!(fault.retryable);
         assert_eq!(media.metrics.packets_sent, 2);
         assert!(
             health
                 .check_control(media.media_healthy(expired, window))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn buffered_fault_mapping_preserves_distinct_causes() {
+        let cases = vec![
+            (
+                BufferedError::QueueFull,
+                "buffered_queue_full",
+                true,
+                "buffered media queue full",
+            ),
+            (
+                BufferedError::FrameTooLarge,
+                "protocol_error",
+                false,
+                "16-bit length prefix",
+            ),
+            (
+                BufferedError::DeadlineMissed,
+                "timeline_expired",
+                true,
+                "presentation deadline",
+            ),
+            (
+                BufferedError::PeerClosed,
+                "peer_closed",
+                true,
+                "peer closed",
+            ),
+            (
+                BufferedError::Io(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "reset",
+                )),
+                "connection_reset",
+                true,
+                "reset",
+            ),
+            (
+                BufferedError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken",
+                )),
+                "socket_error",
+                true,
+                "broken",
+            ),
+        ];
+        for (error, code, retryable, message) in cases {
+            let fault = buffered_fault("127.0.0.1", error);
+            assert_eq!(fault.host, "127.0.0.1");
+            assert_eq!(fault.channel, "buffered");
+            assert_eq!(fault.code, code);
+            assert_eq!(fault.retryable, retryable);
+            assert!(fault.message.contains(message), "{}", fault.message);
+        }
+    }
+
+    #[test]
+    fn buffered_send_reports_queue_full_without_collapsing_to_deadline_expired() {
+        use std::net::TcpListener;
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut media = MediaTransport::new(
+            Packetizer::new([1; 32], 7, 1000, 42),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            addr,
+        )
+        .unwrap();
+        media.connect_buffered(addr).unwrap();
+        let _peer = server.accept().unwrap();
+        let now = Instant::now();
+        let far = now + Duration::from_secs(10);
+        while media
+            .buffered
+            .as_mut()
+            .unwrap()
+            .enqueue(vec![1], far)
+            .is_ok()
+        {}
+        let error = media
+            .send(
+                &vec![0; rtp::PCM_BYTES],
+                false,
+                now,
+                now,
+                &Health::default(),
+            )
+            .unwrap_err();
+        let fault = error.downcast_ref::<Fault>().unwrap();
+        assert_eq!(fault.channel, "buffered");
+        assert_eq!(fault.code, "buffered_queue_full");
+        assert!(fault.retryable);
+        assert!(fault.message.contains("buffered media queue full"));
+    }
+
+    #[test]
+    fn event_worker_start_clears_events_degradation_before_spawning() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let health = Health::default();
+        health.degrade(Fault::new(
+            "127.0.0.1",
+            "events",
+            "old_event_fault",
+            true,
+            "old",
+        ));
+        health.degrade(Fault::new(
+            "127.0.0.1",
+            "feedback",
+            "feedback_timeout",
+            true,
+            "timeout",
+        ));
+        let connection = Connection::connect(address, Cancellation::default()).unwrap();
+        let worker = EventWorker::start(
+            connection,
+            address.ip().to_string(),
+            health.clone(),
+            Cancellation::default(),
+        )
+        .unwrap();
+        assert!(health.degraded_channel("events").is_none());
+        assert!(health.degraded_channel("feedback").is_some());
+        drop(worker);
+        drop(listener);
+    }
+
+    #[test]
+    fn media_schedule_deadline_does_not_overflow_after_five_days() {
+        let start = Instant::now();
+        let five_days = 5 * 24 * 3600u64;
+        for rate in [44_100, 48_000] {
+            let mut schedule = MediaSchedule::new(start, rate);
+            schedule.frames = five_days * u64::from(rate);
+            assert_eq!(schedule.deadline(), start + Duration::from_secs(five_days));
+            assert_eq!(schedule.timeline_ns(), five_days * 1_000_000_000);
+            let lead = Duration::from_millis(120);
+            schedule.playout_lead = lead;
+            schedule.shift = Duration::from_millis(250);
+            assert_eq!(
+                schedule.deadline(),
+                start + Duration::from_millis(250) + Duration::from_secs(five_days)
+            );
+            assert_eq!(schedule.playout_deadline(), schedule.deadline() + lead);
+        }
+        let boundary = u64::MAX / 1_000_000_000 + 1;
+        let duration = frames_duration(boundary, 44_100);
+        assert!(duration >= Duration::from_secs(boundary / 44_100));
+        assert!(duration - Duration::from_secs(boundary / 44_100) < Duration::from_secs(1));
+        let mut huge = MediaSchedule::new(start, 44_100);
+        huge.frames = u64::MAX;
+        assert_eq!(huge.timeline_ns(), u64::MAX);
+    }
+
+    #[test]
+    fn relax_step_returns_the_exact_removed_shift_once_per_interval() {
+        let start = Instant::now();
+        let frame = Duration::from_nanos(FRAMES as u64 * 1_000_000_000 / 44_100);
+        let mut schedule = MediaSchedule::new(start, 44_100);
+        schedule
+            .reanchor(start + Duration::from_millis(300))
+            .unwrap();
+        let before = schedule.shift;
+        let now = start + Duration::from_secs(10);
+        assert_eq!(
+            schedule.relax_step(now, Duration::ZERO, Duration::ZERO),
+            Some(frame)
+        );
+        assert_eq!(schedule.shift, before - frame);
+        assert_eq!(
+            schedule.relax_step(now, Duration::ZERO, Duration::ZERO),
+            None
+        );
+        let next = now + Duration::from_secs(1);
+        assert_eq!(
+            schedule.relax_step(next, frame, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            schedule.relax_step(next, Duration::ZERO, Duration::ZERO),
+            Some(frame)
+        );
+
+        let mut floored = MediaSchedule::new(start, 44_100);
+        floored.shift = Duration::from_millis(2);
+        let floor = Duration::from_millis(1);
+        assert_eq!(
+            floored.relax_step(now, Duration::ZERO, floor),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(floored.shift, floor);
+        let mut zero = MediaSchedule::new(start, 44_100);
+        assert_eq!(
+            zero.relax_step(now, Duration::ZERO, Duration::ZERO),
+            None
         );
     }
 

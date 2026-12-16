@@ -78,10 +78,16 @@ impl Packetizer {
     /// Already sent packets follow the same retimed playback anchor as new ones.
     /// Their encrypted bytes and RTP identity remain unchanged.
     pub fn shift_playout(&mut self, delta_us: i64, extra: Duration) {
-        let delta = Duration::from_micros(delta_us.unsigned_abs());
+        self.shift_playout_ns(delta_us.saturating_mul(1_000), extra);
+    }
+    /// Nanosecond form used when the schedule's exact shift is propagated to
+    /// cached packets. Positive deltas move playout later; negative deltas clamp
+    /// at the packet's send instant so an expired packet cannot become negative.
+    pub fn shift_playout_ns(&mut self, delta_ns: i64, extra: Duration) {
+        let delta = Duration::from_nanos(delta_ns.unsigned_abs());
         for packet in &mut self.history {
-            packet.deadline = if delta_us >= 0 {
-                packet.deadline + delta
+            packet.deadline = if delta_ns >= 0 {
+                packet.deadline.checked_add(delta).unwrap_or(packet.deadline)
             } else {
                 packet.deadline.checked_sub(delta).unwrap_or(packet.sent_at)
             };
@@ -308,6 +314,59 @@ mod tests {
         assert_eq!(&p[4..8], &20000u32.to_be_bytes());
         assert_eq!(&p[20..], &456u64.to_be_bytes());
     }
+    #[test]
+    fn shift_playout_ns_moves_cached_deadlines_in_both_directions_exactly() {
+        let mut sender = Packetizer::new([7; 32], 100, 200, 1);
+        sender.configure_latency(Duration::from_millis(120));
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(120);
+        let original = sender
+            .packet_at(&vec![0; PCM_BYTES], true, start, deadline)
+            .unwrap();
+        let delta_ns = 125_500_000i64;
+        sender.shift_playout_ns(delta_ns, Duration::from_secs(2));
+        let raised = deadline + Duration::from_nanos(delta_ns as u64);
+        assert!(matches!(
+            sender.retransmit_packet(100, raised - Duration::from_nanos(1)),
+            Retransmit::Packet(_)
+        ));
+        assert!(matches!(
+            sender.retransmit_packet(100, raised),
+            Retransmit::Expired
+        ));
+        assert_eq!(sender.retention, Duration::from_millis(2_370));
+
+        let back_ns = 90_000_000i64;
+        sender.shift_playout_ns(-back_ns, Duration::ZERO);
+        let lowered = raised - Duration::from_nanos(back_ns as u64);
+        assert!(matches!(
+            sender.retransmit_packet(100, start),
+            Retransmit::Packet(_)
+        ));
+        assert!(matches!(
+            sender.retransmit_packet(100, lowered - Duration::from_nanos(1)),
+            Retransmit::Packet(_)
+        ));
+        assert!(matches!(
+            sender.retransmit_packet(100, lowered),
+            Retransmit::Expired
+        ));
+        let Retransmit::Packet(reply) = sender.retransmit_packet(100, start) else {
+            panic!("cached packet disappeared")
+        };
+        assert_eq!(&reply[4..], &original);
+        assert_eq!(sender.seq, 101);
+        assert_eq!(sender.timestamp, 200 + FRAMES as u32);
+        assert_eq!(sender.retention, Duration::from_secs(1));
+
+        // A large negative shift clamps at the send instant, never before it.
+        sender.shift_playout_ns(-10_000_000_000, Duration::ZERO);
+        assert!(matches!(
+            sender.retransmit_packet(100, start),
+            Retransmit::Expired
+        ));
+    }
+
     #[test]
     fn retiming_extends_cached_packet_expiry_without_reencrypting() {
         let mut sender = Packetizer::new([7; 32], 100, 200, 1);

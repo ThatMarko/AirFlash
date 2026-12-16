@@ -655,3 +655,225 @@ fn retransmit_requests_record_how_far_behind_the_live_edge_they_reach() {
     assert!((m.rtx_gap.percentile_ms(1.0) - 3.0 * packet_ms).abs() < 1e-9);
     assert!((m.rtx_gap.mean_ms() - 2.0 * packet_ms).abs() < 1e-9);
 }
+
+#[test]
+fn feedback_timeout_restarts_and_clears_degradation() {
+    let (conn, peer) = pair();
+    let health = Health::default();
+    let stop = Cancellation::default();
+    let server_stop = stop.clone();
+    let server = thread::spawn(move || {
+        let mut c = Connection::from_stream(peer, server_stop.clone()).unwrap();
+        let first = c.read().unwrap();
+        assert!(first.first.starts_with("POST /feedback"));
+        let second = c
+            .read_for(Duration::from_secs(2), Some(&server_stop))
+            .unwrap()
+            .expect("feedback retry after timeout");
+        assert!(second.first.starts_with("POST /feedback"));
+        let seq = &second.headers["cseq"];
+        c.write(
+            format!("RTSP/1.0 200 OK\r\nCSeq: {seq}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+        while !server_stop.is_cancelled() {
+            match c.read_for(Duration::from_millis(20), Some(&server_stop)) {
+                Ok(Some(msg)) => {
+                    let seq = &msg.headers["cseq"];
+                    if c.write(
+                        format!("RTSP/1.0 200 OK\r\nCSeq: {seq}\r\nContent-Length: 0\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    let worker = FeedbackWorker::start(
+        Arc::new(Mutex::new(conn)),
+        "test".into(),
+        health.clone(),
+        fast(),
+    )
+    .unwrap();
+    until(|| health.control_degraded().is_some());
+    assert_eq!(
+        health.control_degraded().unwrap().code,
+        "feedback_timeout"
+    );
+    until(|| health.snapshot().feedback_successes > 0);
+    assert!(health.control_degraded().is_none());
+    assert!(health.check().is_ok());
+    let notices = health.notices();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n["code"] == "feedback_lost")
+            .count(),
+        1,
+        "one feedback_lost warning per episode: {notices:?}"
+    );
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n["code"] == "feedback_recovered")
+            .count(),
+        1,
+        "one recovery warning: {notices:?}"
+    );
+    assert_eq!(health.take_preemption_signals().len(), 1);
+    drop(worker);
+    stop.cancel();
+    server.join().unwrap();
+}
+
+#[test]
+fn feedback_rejection_retries_with_backoff_and_recovers_on_200() {
+    let (conn, peer) = pair();
+    let health = Health::default();
+    let stop = Cancellation::default();
+    let server_stop = stop.clone();
+    let server = thread::spawn(move || {
+        let mut c = Connection::from_stream(peer, server_stop.clone()).unwrap();
+        let mut count = 0usize;
+        while !server_stop.is_cancelled() {
+            let msg = match c.read_for(Duration::from_millis(20), Some(&server_stop)) {
+                Ok(Some(msg)) => msg,
+                Ok(None) => continue,
+                Err(_) => break,
+            };
+            count += 1;
+            let status = if count <= 3 {
+                "503 Service Unavailable"
+            } else {
+                "200 OK"
+            };
+            let seq = &msg.headers["cseq"];
+            if c.write(
+                format!("RTSP/1.0 {status}\r\nCSeq: {seq}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+            )
+            .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let worker = FeedbackWorker::start(
+        Arc::new(Mutex::new(conn)),
+        "test".into(),
+        health.clone(),
+        fast(),
+    )
+    .unwrap();
+    until(|| health.snapshot().feedback_failures >= 3 && health.control_degraded().is_some());
+    let fault = health.control_degraded().unwrap();
+    assert_eq!(fault.code, "feedback_rejected");
+    assert!(fault.retryable);
+    assert!(health.check().is_ok());
+    assert!(health.take_preemption_signals().is_empty());
+    let notices = health.notices();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n["code"] == "feedback_rejected")
+            .count(),
+        1,
+        "{notices:?}"
+    );
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n["code"] == "feedback_lost")
+            .count(),
+        0,
+        "{notices:?}"
+    );
+    until(|| health.snapshot().feedback_successes > 0);
+    assert!(health.control_degraded().is_none());
+    let notices = health.notices();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n["code"] == "feedback_rejected")
+            .count(),
+        0,
+        "no duplicate rejection notice after recovery: {notices:?}"
+    );
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n["code"] == "feedback_recovered")
+            .count(),
+        1,
+        "{notices:?}"
+    );
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|n| n["code"] == "feedback_lost")
+            .count(),
+        0,
+        "{notices:?}"
+    );
+    drop(worker);
+    stop.cancel();
+    server.join().unwrap();
+}
+
+#[test]
+fn feedback_terminal_peer_close_does_not_spin() {
+    let (conn, peer) = pair();
+    let health = Health::default();
+    let (extra_tx, extra_rx) = std::sync::mpsc::channel();
+    let stop = Cancellation::default();
+    let server_stop = stop.clone();
+    let server = thread::spawn(move || {
+        let mut c = Connection::from_stream(peer, server_stop.clone()).unwrap();
+        let first = c.read().unwrap();
+        assert!(first.first.starts_with("POST /feedback"));
+        let seq = &first.headers["cseq"];
+        c.write(
+            format!(
+                "RTSP/1.0 200 OK\r\nCSeq: {seq}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        while !server_stop.is_cancelled() {
+            match c.read_for(Duration::from_millis(20), Some(&server_stop)) {
+                Ok(Some(msg)) => {
+                    let _ = extra_tx.send(msg.first);
+                }
+                Ok(None) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    let worker = FeedbackWorker::start(
+        Arc::new(Mutex::new(conn)),
+        "test".into(),
+        health.clone(),
+        FeedbackTiming {
+            interval: Duration::from_millis(5),
+            soft: Duration::from_millis(10),
+            hard: Duration::from_millis(20),
+        },
+    )
+    .unwrap();
+    until(|| health.control_degraded().is_some());
+    assert_eq!(health.control_degraded().unwrap().code, "peer_closed");
+    assert!(
+        extra_rx.recv_timeout(Duration::from_millis(150)).is_err(),
+        "terminal peer close must not restart feedback"
+    );
+    let started = Instant::now();
+    drop(worker);
+    assert!(started.elapsed() < Duration::from_millis(250));
+    stop.cancel();
+    server.join().unwrap();
+}
