@@ -285,10 +285,185 @@ def test_desktop_clipboard_cell_requires_paste_proof(has_paste, tmp_path):
     assert actual["accepted"] == has_paste, actual
 
 
-_USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>\S+)(?:\s+#.*)?\s*$")
 _PINNED_REMOTE_ACTION = re.compile(
     r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}"
 )
+_BLOCK_SCALAR_HEADER = re.compile(
+    r"^\s*(?:-\s+)*(?:[^\s:#][^:#]*:\s*)?[|>][0-9+-]*$"
+)
+
+
+def _quote_starts_scalar(line, index):
+    before = index - 1
+    while before >= 0 and line[before] in " \t":
+        before -= 1
+    return before < 0 or line[before] in ":{,[-"
+
+
+def _strip_yaml_comment(line):
+    quote = None
+    index = 0
+    while index < len(line):
+        char = line[index]
+        if quote == '"':
+            if char == "\\":
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+        elif quote == "'":
+            if char == "'":
+                if index + 1 < len(line) and line[index + 1] == "'":
+                    index += 2
+                    continue
+                quote = None
+        elif char in "\"'" and _quote_starts_scalar(line, index):
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1] in " \t"):
+            return line[:index]
+        index += 1
+    return line
+
+
+def _yaml_scan_lines(text):
+    cleaned = []
+    block_indent = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        if block_indent is not None:
+            if stripped and indent <= block_indent:
+                block_indent = None
+            else:
+                cleaned.append("")
+                continue
+        without_comment = _strip_yaml_comment(line)
+        if (
+            stripped
+            and not stripped.startswith("#")
+            and _BLOCK_SCALAR_HEADER.fullmatch(without_comment.rstrip())
+        ):
+            block_indent = indent
+            cleaned.append("")
+            continue
+        cleaned.append(without_comment)
+    return cleaned
+
+
+def _is_key_position(line, index):
+    before = index - 1
+    while before >= 0 and line[before] in " \t":
+        before -= 1
+    if before < 0 or line[before] in "{,":
+        return True
+    if line[before] == "-":
+        start = before - 1
+        while start >= 0 and line[start] in " \t":
+            start -= 1
+        return start < 0
+    return False
+
+
+def _read_quoted_scalar(line, start):
+    quote = line[start]
+    index = start + 1
+    chars = []
+    while index < len(line):
+        char = line[index]
+        if quote == '"' and char == "\\" and index + 1 < len(line):
+            chars.append(line[index + 1])
+            index += 2
+            continue
+        if char == quote:
+            if quote == "'" and index + 1 < len(line) and line[index + 1] == "'":
+                chars.append("'")
+                index += 2
+                continue
+            return "".join(chars), index + 1
+        chars.append(char)
+        index += 1
+    return "".join(chars), index
+
+
+def _uses_refs_in_yaml(text):
+    refs = []
+    for line in _yaml_scan_lines(text):
+        if not line:
+            continue
+        index = 0
+        quote = None
+        while index < len(line):
+            char = line[index]
+            if quote == '"':
+                if char == "\\" and index + 1 < len(line):
+                    index += 2
+                    continue
+                if char == '"':
+                    quote = None
+                index += 1
+                continue
+            if quote == "'":
+                if char == "'":
+                    if index + 1 < len(line) and line[index + 1] == "'":
+                        index += 2
+                        continue
+                    quote = None
+                index += 1
+                continue
+            if char in "\"'" and _quote_starts_scalar(line, index):
+                quote = char
+                index += 1
+                continue
+            if line.startswith("uses", index) and _is_key_position(line, index):
+                match = re.match(r"uses[ \t]*:", line[index:])
+                if match:
+                    value_index = index + match.end()
+                    while value_index < len(line) and line[value_index] in " \t":
+                        value_index += 1
+                    if value_index < len(line) and line[value_index] in "\"'":
+                        ref, index = _read_quoted_scalar(line, value_index)
+                    else:
+                        end = value_index
+                        while end < len(line) and line[end] not in ",}]":
+                            end += 1
+                        ref = line[value_index:end].strip()
+                        index = end
+                    refs.append(ref)
+                    continue
+            index += 1
+    return refs
+
+
+def _action_files(root):
+    workflows_dir = root / ".github" / "workflows"
+    actions_dir = root / ".github" / "actions"
+    workflows = sorted(
+        path
+        for pattern in ("*.yml", "*.yaml")
+        for path in workflows_dir.glob(pattern)
+        if path.is_file()
+    )
+    actions = sorted(
+        path
+        for pattern in ("**/action.yml", "**/action.yaml")
+        for path in actions_dir.glob(pattern)
+        if path.is_file()
+    )
+    return workflows, actions
+
+
+def _ref_is_pinned(ref):
+    return ref.startswith("./") or bool(_PINNED_REMOTE_ACTION.fullmatch(ref))
+
+
+def _unpinned_action_refs(root):
+    workflows, actions = _action_files(root)
+    violations = []
+    for path in [*workflows, *actions]:
+        for ref in _uses_refs_in_yaml(path.read_text(encoding="utf-8")):
+            if not _ref_is_pinned(ref):
+                violations.append(f"{path.relative_to(root).as_posix()}: {ref}")
+    return violations
 
 
 def _indent(line):
@@ -346,22 +521,114 @@ def _step_env_for_run(name, command):
 
 
 def test_every_remote_workflow_action_is_pinned_to_a_full_commit():
-    workflows = sorted((SOURCE / ".github" / "workflows").glob("*.yml"))
+    workflows, _ = _action_files(SOURCE)
     assert workflows
-    unpinned = []
     for workflow in workflows:
-        refs = []
-        for line in workflow.read_text(encoding="utf-8").splitlines():
-            match = _USES_LINE.match(line)
-            if match:
-                refs.append(match.group("ref"))
+        refs = _uses_refs_in_yaml(workflow.read_text(encoding="utf-8"))
         assert refs, f"{workflow.name} has no uses: references"
-        for ref in refs:
-            if ref.startswith("./"):
-                continue
-            if not _PINNED_REMOTE_ACTION.fullmatch(ref):
-                unpinned.append(f"{workflow.name}: {ref}")
-    assert not unpinned, "Remote actions must pin full lowercase SHAs:\n" + "\n".join(unpinned)
+    violations = _unpinned_action_refs(SOURCE)
+    assert not violations, "Remote actions must pin full lowercase SHAs:\n" + "\n".join(violations)
+
+
+PINNED_ACTION = "actions/checkout@" + "a" * 40
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "expected"),
+    [
+        ("block-pinned", f"steps:\n  - uses: {PINNED_ACTION} # v4\n", [PINNED_ACTION]),
+        ("block-unpinned", "steps:\n  - uses: actions/checkout@v4\n", ["actions/checkout@v4"]),
+        ("quoted-double-pinned", f'steps:\n  - uses: "{PINNED_ACTION}"\n', [PINNED_ACTION]),
+        (
+            "quoted-single-unpinned",
+            "steps:\n  - uses: 'actions/checkout@v4'\n",
+            ["actions/checkout@v4"],
+        ),
+        ("flow-unpinned", "steps:\n  - { uses: actions/checkout@v4 }\n", ["actions/checkout@v4"]),
+        (
+            "flow-named-pinned",
+            f"steps:\n  - {{ name: x, uses: {PINNED_ACTION} }}\n",
+            [PINNED_ACTION],
+        ),
+        (
+            "flow-quoted-pinned",
+            f"steps:\n  - {{ name: x, uses: '{PINNED_ACTION}' }}\n",
+            [PINNED_ACTION],
+        ),
+        ("local", "steps:\n  - uses: ./local-action\n", ["./local-action"]),
+        ("comment-only", "# - uses: actions/checkout@v4\n", []),
+        (
+            "inline-comment",
+            f"steps:\n  - uses: {PINNED_ACTION} # uses: actions/other@v4\n",
+            [PINNED_ACTION],
+        ),
+        ("block-scalar", "steps:\n  - run: |\n      echo uses: actions/checkout@v4\n", []),
+        ("folded-scalar", "steps:\n  - run: >-\n      echo uses: actions/checkout@v4\n", []),
+        ("inline-run", "steps:\n  - run: echo uses: actions/checkout@v4\n", []),
+        ("quoted-text", 'name: "uses: actions/checkout@v4"\n', []),
+    ],
+)
+def test_uses_scanner_handles_block_flow_quoted_and_ignored_forms(name, text, expected):
+    assert _uses_refs_in_yaml(text) == expected, name
+
+
+@pytest.mark.parametrize(
+    ("ref", "pinned"),
+    [
+        (PINNED_ACTION, True),
+        ("actions/checkout@v4", False),
+        ("actions/checkout@" + "A" * 40, False),
+        ("./local-action", True),
+        ("docker://alpine:3.20", False),
+        (PINNED_ACTION + " ", False),
+    ],
+)
+def test_remote_uses_pin_policy(ref, pinned):
+    assert _ref_is_pinned(ref) is pinned
+
+
+@pytest.mark.parametrize(
+    ("relative", "content", "expected"),
+    [
+        (
+            ".github/workflows/validate.yaml",
+            f"jobs:\n  check:\n    steps:\n      - {{ uses: {PINNED_ACTION} }}\n",
+            [],
+        ),
+        (
+            ".github/workflows/validate.yaml",
+            "jobs:\n  check:\n    steps:\n      - { uses: actions/checkout@v4 }\n",
+            [".github/workflows/validate.yaml: actions/checkout@v4"],
+        ),
+        (
+            ".github/workflows/validate.yml",
+            f'jobs:\n  check:\n    steps:\n      - uses: "{PINNED_ACTION}"\n',
+            [],
+        ),
+        (
+            ".github/actions/build/action.yaml",
+            "runs:\n  using: composite\n  steps:\n    - { uses: actions/cache@v4 }\n",
+            [".github/actions/build/action.yaml: actions/cache@v4"],
+        ),
+        (
+            ".github/actions/build/action.yml",
+            "runs:\n  using: composite\n  steps:\n    - uses: 'actions/cache@v4'\n",
+            [".github/actions/build/action.yml: actions/cache@v4"],
+        ),
+        (
+            ".github/actions/build/action.yml",
+            f"runs:\n  using: composite\n  steps:\n    - uses: '{PINNED_ACTION}'\n",
+            [],
+        ),
+    ],
+)
+def test_pin_guard_covers_yaml_workflows_and_composite_actions(
+    tmp_path, relative, content, expected
+):
+    path = tmp_path / relative
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+    assert _unpinned_action_refs(tmp_path) == expected
 
 
 def test_fork_integration_passes_package_channel_to_installer_lifecycle():
