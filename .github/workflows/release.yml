@@ -26,11 +26,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
       - name: Verify selected .NET SDK before reservation
@@ -51,7 +51,7 @@ jobs:
       - name: Verify generated icons
         shell: pwsh
         run: pwsh -NoProfile -STA -File scripts/generate-icons.ps1 -Check
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: '0.8.22'
           python-version: '3.12'
@@ -84,7 +84,7 @@ jobs:
         run: ./scripts/test-installer.ps1
       - name: Preserve compatibility evidence and diagnostic collector
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: airflash-compatibility-${{ steps.version.outputs.version }}
           path: |
@@ -105,7 +105,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Preserve verified stable assets for maintainer publication
         if: github.ref == 'refs/heads/main' && !inputs.publish
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: airflash-release-${{ steps.version.outputs.version }}-${{ github.sha }}
           path: |
@@ -116,7 +116,7 @@ jobs:
           retention-days: 14
       - name: Preserve verified preview assets for maintainer publication
         if: github.ref == 'refs/heads/codex/nic-discovery-preview'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: airflash-preview-${{ steps.version.outputs.version }}-${{ github.sha }}
           path: |
@@ -126,7 +126,7 @@ jobs:
           retention-days: 14
       - name: Preserve failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-failure-logs
           path: artifacts/installer-test/*.log

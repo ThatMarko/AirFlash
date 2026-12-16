@@ -9,17 +9,17 @@ jobs:
   test:
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Verify generated icons
         shell: pwsh
         run: pwsh -NoProfile -STA -File scripts/generate-icons.ps1 -Check
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
         with:
           dotnet-version: '10.0.x'
       - name: Verify selected .NET SDK
         shell: pwsh
         run: ./scripts/check-dotnet.ps1
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
           version: '0.8.22'
           python-version: '3.12'
@@ -44,7 +44,7 @@ jobs:
         run: ./scripts/dotnet.ps1 run --project AirFlash.App/AirFlash.App.csproj --no-restore -- --stability-check --output ../artifacts/discovery-stability.json
       - name: Preserve failed discovery stability report
         if: failure() && steps.discovery.outcome == 'failure'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: discovery-stability-failure
           path: artifacts/discovery-stability.json
@@ -67,7 +67,7 @@ jobs:
           $audit | ConvertTo-Json -Depth 20 | Set-Content artifacts/compatibility/bundle-audit.json -Encoding utf8
       - name: Preserve compatibility audit
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-compatibility-audit
           path: artifacts/compatibility/*.json

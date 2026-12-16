@@ -35,7 +35,7 @@ jobs:
       EXPECTED_EXE_SHA256: ${{ inputs.exe_sha256 }}
       EXPECTED_MSI_SHA256: ${{ inputs.msi_sha256 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - name: Validate reservation and fetch exact draft assets
@@ -78,7 +78,7 @@ jobs:
         run: ./scripts/test-installer.ps1
       - name: Preserve installer verification evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: airflash-existing-assets-${{ inputs.version }}-${{ github.run_id }}
           path: artifacts/installer-test/

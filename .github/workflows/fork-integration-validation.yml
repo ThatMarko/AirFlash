@@ -204,6 +204,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_CHANNEL: ${{ inputs.package_channel || 'stable' }}
         run: ./scripts/test-installer.ps1
       - name: Record exact source and package provenance
         shell: pwsh
