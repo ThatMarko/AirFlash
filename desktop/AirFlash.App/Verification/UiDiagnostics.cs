@@ -319,12 +319,13 @@ internal static class UiDiagnostics
     private static async Task VerifyDesktopDiagnosticsExportAsync(AppViewModel app, Factory factory, List<string> checks)
     {
         const string host = "synthetic-diagnostics.local";
+        const string redactedAddress = "198.51.100.77";
         var userPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AirFlashSynthetic", "config.json");
         var connection = factory.Latest;
         connection.Emit(new { @event = "peer_info", host, model = "SyntheticModel2,1", source_version = "354.54.6" });
         connection.Emit(new { @event = "negotiated", receiver_id = "synthetic-receiver-id", host, port = 7000, codec = "alac", transport = "realtime", timing = "ptp", clock_role = "sender", sample_rate = 48000, effective_latency_ms = 200, requested_latency_ms = 200 });
         connection.Emit(new { @event = "clock_status", phase = "ready", engine_path = "C:/Synthetic/engine/airflash-engine.exe", network = new { last_receive_error = new { kind = "timeout", os_code = 110 } }, members = new[] { new { host, local_address = "192.0.2.44", mode = "sender", ready = true, exchanges = 2, offset_ns = 1000 } } });
-        connection.Emit(new { @event = "warning", code = "automatic_start_probe", channel = "preemption", host, status_flags = 131072UL, status_flags_state = "not_read", round = 1, outcome = "Free", probe_error = $"Synthetic probe error host {host} at 192.0.2.44 path {userPath}", recovered = false, message = $"Synthetic probe host {host} at 192.0.2.44 path {userPath}" });
+        connection.Emit(new { @event = "warning", code = "automatic_start_probe", channel = "preemption", host, status_flags = 131072UL, status_flags_state = "not_read", round = 1, outcome = "Free", probe_error = $"Synthetic probe error host {host} at {redactedAddress} path {userPath}", recovered = false, message = $"Synthetic probe host {host} at {redactedAddress} path {userPath}" });
         await Snapshot(app.Session, snapshot => snapshot.Diagnostics is
         {
             Negotiated: { Count: > 0 }, PeerInfo: { Count: > 0 }, Warnings: { Count: > 0 },
@@ -355,6 +356,7 @@ internal static class UiDiagnostics
             && !clock.TryGetProperty("engine_path", out _) && clock.GetProperty("members").GetArrayLength() == 1,
             "saved diagnostics retain the redacted clock status summary", checks);
         Check(!text.Contains(host, StringComparison.Ordinal) && !text.Contains("192.0.2.44", StringComparison.Ordinal)
+            && !text.Contains(redactedAddress, StringComparison.Ordinal)
             && !text.Contains("engine_path", StringComparison.Ordinal) && !text.Contains("synthetic-receiver-id", StringComparison.Ordinal)
             && !text.Contains(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), StringComparison.OrdinalIgnoreCase),
             "saved desktop diagnostics omit raw hosts, addresses, paths and receiver identities", checks);
