@@ -4,8 +4,8 @@
 
 Base fork `main` is `4419b9da0b1eb79262eea0a42163cf4bbe4953c2`. The
 `fix/ulw-audit-remediation` branch carries the remediation, review-fix, and
-enhancement commits ahead of that base; at handoff its tip is the commit that
-introduced this update (the earlier 20-commit intermediate tip
+enhancement commits ahead of that base; use `git log`/`git rev-parse` for the
+live branch tip (the earlier 20-commit intermediate tip
 `2f377b8ef5e36d63d8146a86ec039464440ce295` remains historical). The dated
 sections below retain their recorded source and qualification states; the
 "Current field repair — 2026-10-22" section is historical relative to this
