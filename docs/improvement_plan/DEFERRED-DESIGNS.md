@@ -560,9 +560,9 @@ RAOP 没有 PTP、没有 buffered（type 103）、没有 `SETPEERS`；不要在 
 ## 相关文档
 
 - [`PROGRESS.md`](PROGRESS.md)：三项的「暂缓」说明与其余条目的进度。
-- [`report/10-改造路线图.md`](report/10-改造路线图.md)：§P1-10、§P3-4、§P3-5 的
+- `report/10-改造路线图.md`（仅本地）：§P1-10、§P3-4、§P3-5 的
   原始计划与验收口径。
-- [`report/14-控制面-MRP与双向控制.md`](report/14-控制面-MRP与双向控制.md)：
+- `report/14-控制面-MRP与双向控制.md`（仅本地）：
   MRP/Events/DACP 的证据与字段清单。
-- [`report/15-设备兼容矩阵.md`](report/15-设备兼容矩阵.md)：设备型号与能力矩阵。
+- `report/15-设备兼容矩阵.md`（仅本地）：设备型号与能力矩阵。
 - [`QUESTIONS.md`](QUESTIONS.md)：Q49（RAOP 阻塞边界的拆分）。

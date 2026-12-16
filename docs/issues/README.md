@@ -1,5 +1,11 @@
 # AirFlash implementation backlog
 
+## Current source state — 2026-12-16
+
+Repository HEAD is `4419b9da0b1eb79262eea0a42163cf4bbe4953c2` on `fix/ulw-audit-remediation`.
+The dated sections below retain their recorded source and qualification states; the
+"Current field repair — 2026-10-22" section is historical relative to this entry.
+
 ## Current field repair — 2026-10-22
 
 Public `codex/reliability-review` is `a1fce31` (sixteen linear commits), integrated into fork Main at `40b0b04`. The first corrective preview's failed fixture and controlled corrections remain preserved. New-source unreserved **6.0.2-rc.1** [qualification 39829920054](https://github.com/ThatMarko/AirFlash/actions/runs/39829920054) passes 1,030 Core / 296 Python / 111 native with two intentional native ignores, nine isolated application cells / 8,292 assertions and seven hosted MSI lifecycle logs. Verified files are delivered in the separate `preview-6.0.2-rc.1-40b0b04` folder. **Upstream publication and reliability acceptance remain on hold until successful owner field retest** after the reported 6.0.1 PTP startup failure. [The field report](FIELD-REGRESSION-2026-10-21.md) and [current readiness](PR-READINESS-2026-10-21.md) bind the repairs, preserved failures, deterministic fixture corrections and actual evidence. Earlier checkpoints below retain their original sources; no upstream closure or release is authorized.

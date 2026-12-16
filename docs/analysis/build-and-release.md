@@ -1,5 +1,12 @@
 # Build, packaging and release ownership
 
+## Script-name boundary — 2026-12-16
+
+`scripts/build.ps1` was split into `scripts/build-dev.ps1` and `scripts/build-release.ps1`
+in `a5f6372`; it is absent from the current tree and must not be cited for current commands.
+The historical map below keeps its links pinned to `06237873`, where `build.ps1` existed;
+those references are historical only.
+
 ## Current-source boundary — 2026-10-21
 
 The script audit follow-up is public review `07dd238` (tooling commit `af715fe`), integrated into fork Main at `8b94f3b`. Package/reservation guards now require whole-string ASCII versions and the shared MSI/assembly maximum 255.255.65534; automatic increments skip unbuildable 65535 while historical tags remain floors. Standalone MSI validation retains 65535. All three release diagnostic calls now use a thirty-second deadline, five-second owned-process settlement, stale-report rejection and disposal. Fake regressions reproduce the old failures and pass after correction; a synthetic compilation independently passes 65534 and rejects 65535 with CS7034, matching the [assembly metadata contract](https://learn.microsoft.com/en-us/dotnet/api/system.reflection.assemblyversionattribute?view=net-10.0#remarks).

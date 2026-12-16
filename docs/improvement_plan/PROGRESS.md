@@ -1,5 +1,13 @@
 # AirFlash × WinAirCast 改进进度
 
+> **2026-12-16 状态更正**：下文保留历史记录原文。核对当前源码后：
+> - P0-4 封面已实现（`SmtcNowPlayingSource.cs:92-130`、`NowPlaying.cs:10-14,132`、
+>   `PlayerArtworkReader.cs`、`native/airflash-engine/src/metadata.rs:201-311`）；「还没做」
+>   表中的封面行与 P0-4 标题中的「封面未做」不再适用。
+> - P3-1 遥控命令已实现（`events.rs`、`RemoteCommand.cs`、`MediaKeys.cs`）；P1-9 事件通道
+>   已实现有限次重建（`session.rs:1290-1345`、`3652`）。「按答复待返工」表中这两行不再适用。
+> - P0-4 SMTC 仍为 2 s 轮询 + 300 ms 稳定窗（`NowPlaying.cs:91-93`），事件驱动返工仍未完成。
+
 > **2026-10-29 更新**：你已经在 `QUESTIONS.md` 里答复了 Q1–Q26。答复里标
 > `[已否决]` 的三条（Q8/Q12/Q21 关于运行中改 lead、Q26 的 QoS 路线）会推翻本节
 > 的部分实现，**下一轮按答复返工**，清单见文末「按答复待返工」。其余条目

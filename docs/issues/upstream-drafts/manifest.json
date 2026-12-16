@@ -13,6 +13,11 @@
     "consolidated_issue_draft": "reliability-current-issue.md",
     "consolidated_pr_draft": "reliability-current-pr.md",
     "consolidated_draft_sha256_lf": {
+      "issue": "405419e982657c6d9c3a4c7de036b78406a3df617593bd6461f3613a70a0c5c7",
+      "pr": "d6d6d220bf07c83f1578a4adee49230c0db7c118e0b42d25ef2e08e7db5e1b2a"
+    },
+    "consolidated_draft_sha256_lf_as_of": "2026-12-16",
+    "consolidated_draft_sha256_lf_historical_2026_10_20": {
       "issue": "0ba3e819a68c5921ee59baffc30dc73859200622bfd1aa64698d67399b4cf567",
       "pr": "035e7668eb54a4d82458eb6eb14169286c7fd3859651b0245efe204f8282422e"
     },
