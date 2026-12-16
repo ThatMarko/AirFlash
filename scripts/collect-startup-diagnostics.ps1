@@ -83,9 +83,6 @@ $process.StartInfo.FileName = $exe
 $process.StartInfo.Arguments = '--compat-check --output "' + $rawOutput + '"'
 $process.StartInfo.UseShellExecute = $false
 $process.StartInfo.CreateNoWindow = $true
-# Redirect and drain so a surviving child cannot hold the caller's pipes open.
-$process.StartInfo.RedirectStandardOutput = $true
-$process.StartInfo.RedirectStandardError = $true
 # Some launchers inherit both Path and PATH. Framework's lazy StringDictionary
 # initialization throws on these Windows-equivalent names, leaving it partial.
 try { $childEnvironment = $process.StartInfo.get_EnvironmentVariables() }
@@ -105,8 +102,6 @@ $childEnvironment['COREHOST_TRACEFILE'] = $rawTrace
 $childEnvironment['COREHOST_TRACE_VERBOSITY'] = '4'
 try {
     if (-not $process.Start()) { throw 'Process.Start returned false.' }
-    $null = $process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
-    $null = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         $report.launch = @{ timed_out = $true; timeout_seconds = $TimeoutSeconds }
         # Only this owned diagnostic process and its owned engine may be terminated.
