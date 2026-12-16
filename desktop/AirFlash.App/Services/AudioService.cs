@@ -12,20 +12,26 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, IAsyncDi
     private readonly MuteRecoveryCoordinator _recovery;
     private readonly Func<IReadOnlyList<AudioEndpoint>> _getEndpoints;
     private readonly Func<string?> _getDefaultEndpoint;
+    internal interface IEndpointNotificationRegistration : IDisposable
+    {
+        void Register(IMMNotificationClient client);
+        void Unregister(IMMNotificationClient client);
+    }
     private MuteRecoverySnapshot _snapshot = MuteRecoverySnapshot.NotInitialized;
-    private MMDeviceEnumerator? _notifications;
+    private IEndpointNotificationRegistration? _notifications;
     private bool _disposed;
     public event Action? EndpointsChanged;
     public event Action? RecoveryChanged;
     public MuteRecoverySnapshot Recovery => Volatile.Read(ref _snapshot);
 
     public AudioService() : this(new WindowsEndpointBackend(), new FileMuteRecoveryJournal(RecoveryDirectory),
-        EnumerateEndpoints, DefaultEndpoint, registerNotifications: true) { }
+        EnumerateEndpoints, DefaultEndpoint, () => new WindowsEndpointNotificationRegistration()) { }
 
     // Every endpoint/catalog operation in this overload is injectable. Verification
     // must supply all three boundaries, so it cannot accidentally enumerate COM.
     internal AudioService(IMuteEndpointBackend endpoints, IMuteRecoveryJournal journal,
-        Func<IReadOnlyList<AudioEndpoint>> getEndpoints, Func<string?> getDefaultEndpoint, bool registerNotifications = false)
+        Func<IReadOnlyList<AudioEndpoint>> getEndpoints, Func<string?> getDefaultEndpoint,
+        Func<IEndpointNotificationRegistration>? notificationRegistration = null)
     {
         ArgumentNullException.ThrowIfNull(endpoints); ArgumentNullException.ThrowIfNull(journal);
         _getEndpoints = getEndpoints ?? throw new ArgumentNullException(nameof(getEndpoints));
@@ -41,13 +47,31 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, IAsyncDi
         thread.Start();
         _initialized = InvokeAsync(() =>
         {
-            if (registerNotifications)
+            if (notificationRegistration is not null)
             {
-                _notifications = new MMDeviceEnumerator();
-                _notifications.RegisterEndpointNotificationCallback(this);
+                IEndpointNotificationRegistration? registration = null;
+                try
+                {
+                    registration = notificationRegistration();
+                    registration.Register(this);
+                    _notifications = registration;
+                }
+                catch (Exception error)
+                {
+                    _notifications = null;
+                    if (registration is not null)
+                        try { registration.Dispose(); }
+                        catch (Exception disposeError) { LogOptionalNotificationFailure("dispose", disposeError); }
+                    LogOptionalNotificationFailure("setup", error);
+                }
             }
             return true;
         });
+    }
+    private static void LogOptionalNotificationFailure(string stage, Exception error)
+    {
+        try { AppPaths.Log($"Optional endpoint notifications {stage} failed: {error}"); }
+        catch (Exception logError) { System.Diagnostics.Debug.WriteLine(logError); }
     }
     internal static string RecoveryDirectory
     {
@@ -137,7 +161,7 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, IAsyncDi
                         try
                         {
                             if (_notifications is not null)
-                                try { _notifications.UnregisterEndpointNotificationCallback(this); }
+                                try { _notifications.Unregister(this); }
                                 finally { _notifications.Dispose(); }
                         }
                         finally { _recovery.Changed -= PublishRecovery; _recovery.Dispose(); PublishRecovery(); }
@@ -152,6 +176,13 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, IAsyncDi
         finally { await _stopped.Task.ConfigureAwait(false); }
     }
 
+    private sealed class WindowsEndpointNotificationRegistration : IEndpointNotificationRegistration
+    {
+        private readonly MMDeviceEnumerator _enumerator = new();
+        public void Register(IMMNotificationClient client) => _enumerator.RegisterEndpointNotificationCallback(client);
+        public void Unregister(IMMNotificationClient client) => _enumerator.UnregisterEndpointNotificationCallback(client);
+        public void Dispose() => _enumerator.Dispose();
+    }
     private sealed class WindowsEndpointBackend : IMuteEndpointBackend
     {
         public IMuteEndpoint Open(string? endpointId)

@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Globalization;
+using AirFlash.Core;
 namespace AirFlash.App.Services;
 
 public interface IRestartService
@@ -9,18 +11,13 @@ public sealed class RestartService : IRestartService
 {
     public void Schedule()
     {
-        var executable = Environment.ProcessPath ?? throw new IOException("Cannot locate the application executable.");
-        var start = new ProcessStartInfo(executable) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = AppContext.BaseDirectory };
-        // Framework-dependent launches need the managed entry assembly as the first argument.
-        if (Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
-        {
-            var assembly = Path.Combine(AppContext.BaseDirectory, typeof(RestartService).Assembly.GetName().Name + ".dll");
-            if (!File.Exists(assembly)) throw new IOException("Cannot locate the managed application entry point.");
-            start.ArgumentList.Add(assembly);
-        }
-        start.ArgumentList.Add("--restart-after");
-        start.ArgumentList.Add(Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture));
-        start.ArgumentList.Add(Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        var launch = ProcessCommandLine.Build(Environment.ProcessPath, AppContext.BaseDirectory,
+            typeof(RestartService).Assembly.GetName().Name!,
+            ["--restart-after",
+             Environment.ProcessId.ToString(CultureInfo.InvariantCulture),
+             Process.GetCurrentProcess().StartTime.ToUniversalTime().Ticks.ToString(CultureInfo.InvariantCulture)]);
+        var start = new ProcessStartInfo(launch.Executable) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = AppContext.BaseDirectory };
+        foreach (var argument in launch.Arguments) start.ArgumentList.Add(argument);
         using var process = Process.Start(start) ?? throw new IOException("Could not restart AirFlash.");
     }
     internal static void WaitForPreviousProcess(string[] args)

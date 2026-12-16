@@ -11,6 +11,7 @@ using AirFlash.App.Services;
 using AirFlash.App.Ui;
 using AirFlash.App.ViewModels;
 using AirFlash.Core;
+using NAudio.CoreAudioApi.Interfaces;
 
 namespace AirFlash.App.Verification;
 
@@ -30,6 +31,7 @@ internal static class UiMuteRecovery
         await JournalFailuresAsync(checks, Path.Combine(root, "journal-failures"));
         await MutatingFailureAsync(checks, Path.Combine(root, "setter-failure"));
         await DisposeFailureAsync(checks, Path.Combine(root, "dispose-failure"));
+        await NotificationRegistrationAsync(checks, Path.Combine(root, "notifications"));
         await StartupAndRecoveryAsync(checks, Path.Combine(root, "startup"));
         await ApplicationCaptureAsync(checks, Path.Combine(root, "application"));
         await PairDuringSaveAsync(checks, Path.Combine(root, "pair-during-save"));
@@ -167,6 +169,43 @@ internal static class UiMuteRecovery
         Check(!backend.Bit && backend.Setters >= 2, "setter mutation followed by exception receives tracked exact-bit rollback", checks);
         await audio.RestoreAsync();
         Check(audio.Recovery.Entries.Count == 0, "failed mute rollback settles its journal ownership", checks);
+    }
+
+    private static async Task NotificationRegistrationAsync(List<string> checks, string directory)
+    {
+        var failedBackend = new Backend(false); var failedJournal = new Journal(Path.Combine(directory, "failed"));
+        var failed = new NotificationRegistration(failRegister: true);
+        await using (var audio = new AudioService(failedBackend, failedJournal,
+            () => { failedBackend.Track(); return [new(Backend.EndpointId, "Synthetic speakers")]; },
+            () => { failedBackend.Track(); return Backend.EndpointId; }, () => failed))
+        {
+            var endpoints = await audio.GetEndpointsAsync();
+            var defaultId = await audio.GetDefaultEndpointIdAsync();
+            await audio.RestoreAsync();
+            await audio.InitializeRecoveryAsync();
+            await audio.MuteAsync(null);
+            await audio.RestoreAsync();
+            Check(endpoints.Count == 1 && defaultId == Backend.EndpointId && !failedBackend.Bit
+                && failedBackend.Calls.All(call => call.Apartment == ApartmentState.MTA),
+                "failed optional endpoint notification registration leaves catalog and recovery operations usable", checks);
+        }
+        Check(failed.RegisterCalls == 1 && failed.UnregisterCalls == 0 && failed.DisposeCalls == 1,
+            "failed optional endpoint notification setup disposes the partial registration without unregister", checks);
+
+        var backend = new Backend(false); var journal = new Journal(Path.Combine(directory, "success"));
+        var registration = new NotificationRegistration(failRegister: false);
+        var changed = 0;
+        var success = new AudioService(backend, journal,
+            () => { backend.Track(); return [new(Backend.EndpointId, "Synthetic speakers")]; },
+            () => { backend.Track(); return Backend.EndpointId; }, () => registration);
+        success.EndpointsChanged += () => Interlocked.Increment(ref changed);
+        await success.GetDefaultEndpointIdAsync();
+        var bound = ReferenceEquals(registration.Client, success);
+        registration.RaiseDeviceAdded();
+        await success.DisposeAsync();
+        Check(bound && registration.RegisterCalls == 1 && registration.UnregisterCalls == 1
+            && registration.DisposeCalls == 1 && registration.UnregisterBeforeDispose && changed == 1,
+            "successful optional endpoint notification registration receives and disposes callbacks", checks);
     }
 
     private static async Task StartupAndRecoveryAsync(List<string> checks, string directory)
@@ -473,6 +512,29 @@ internal static class UiMuteRecovery
         public byte[]? Read() { Interlocked.Increment(ref Reads); return _inner.Read(); }
         public void Write(byte[] bytes) { Interlocked.Increment(ref Writes); if (FailWrites) throw new IOException("Synthetic journal write failure."); _inner.Write(bytes); }
         public void Archive(byte[] bytes) => _inner.Archive(bytes);
+    }
+    private sealed class NotificationRegistration(bool failRegister) : AudioService.IEndpointNotificationRegistration
+    {
+        private IMMNotificationClient? _client;
+        public IMMNotificationClient? Client => _client;
+        public int RegisterCalls, UnregisterCalls, DisposeCalls;
+        public bool UnregisterBeforeDispose { get; private set; }
+        public void Register(IMMNotificationClient client)
+        {
+            RegisterCalls++; _client = client;
+            if (failRegister) throw new InvalidOperationException("Synthetic notification registration failure.");
+        }
+        public void Unregister(IMMNotificationClient client)
+        {
+            UnregisterCalls++;
+            if (!ReferenceEquals(client, _client)) throw new InvalidOperationException("Synthetic notification unregister client mismatch.");
+        }
+        public void Dispose()
+        {
+            DisposeCalls++;
+            UnregisterBeforeDispose = UnregisterCalls == 1;
+        }
+        public void RaiseDeviceAdded() => _client?.OnDeviceAdded("synthetic-notification-device");
     }
     private sealed class Store(bool application = false) : ISettingsStore
     {

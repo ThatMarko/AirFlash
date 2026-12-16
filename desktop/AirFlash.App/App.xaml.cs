@@ -125,7 +125,7 @@ public partial class App : Application
             _instance.Listen(() => Dispatcher.BeginInvoke(() =>
             {
                 if (_quitting) return;
-                if (_settings is not null) _settings.Activate();
+                if (_settings is not null) ActivateSettings();
                 else _panel.ShowPanel();
             }));
             _viewModel.SettingsChanged += OnSettingsChanged;
@@ -189,12 +189,17 @@ public partial class App : Application
         if (_settings is not null)
         {
             if (page is { } selected) _settings.ViewModel.SelectedPage = selected;
-            if (_settings.WindowState == WindowState.Minimized) _settings.WindowState = WindowState.Normal;
-            _settings.Activate(); return;
+            ActivateSettings(); return;
         }
         _settings = new(_viewModel); _settings.Closed += (_, _) => _settings = null;
         _settings.Show();
         if (page is { } initial) _settings.ViewModel.SelectedPage = initial;
+        _settings.Activate();
+    }
+    private void ActivateSettings()
+    {
+        if (_settings is null) return;
+        if (_settings.WindowState == WindowState.Minimized) _settings.WindowState = WindowState.Normal;
         _settings.Activate();
     }
     private void ShowMuteRecovery()

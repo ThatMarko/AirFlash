@@ -1,5 +1,9 @@
 # Desktop shell, startup and Windows integration
 
+## Single-instance listener and Settings activation correction — 2026-12-16
+
+Working tree on `fix/ulw-audit-remediation` after `f89fe66` (uncommitted). `SingleInstance.Listen` now handles `IOException` inside each listener iteration: it logs at most once per 30 seconds and retries with cancellation-aware backoff from 200 ms up to 5 s, resetting after a completed iteration, while `DisposeAsync` cancels, joins the listener task and releases the owned mutex in a `finally`. `App` shares `ActivateSettings` between tray `ShowSettings` and the second-instance pipe callback so an existing minimized Settings window is restored to `Normal` before `Activate()`. `Autostart` and `RestartService` now use Core `ProcessCommandLine` for quoted executable/entry-DLL paths, `dotnet` host handling, clear missing-path errors and the existing single `--startup` shape. This corrects the earlier statements that listener I/O errors end the listener task and that second-instance activation does not normalize minimized Settings. Local controls on 2026-12-16 (Linux host): locked solution build 0 warnings/0 errors, `ProcessCommandLineTests` 9/9 passing, and recovery xUnit tests 111/111 passing excluding the pre-existing Linux-only file-lease assertion; Windows WPF smoke of listener recovery and minimized-Settings second activation remains deferred.
+
 ## Current-source boundary — 2026-10-21
 
 Combined `6c1e2ef` builds on stable `439de626`, retaining software groups, application capture, password pairing and language catalogs. Shell shutdown invalidates admission before its first await. Verification rejects orphan/conflicting routes, including tray mixed with focused UI modes, before WPF. Actual modal terminal handling and measured General/Monitor page-end access are qualified; later full GUI passes do not explain earlier raster failures.

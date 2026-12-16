@@ -4,6 +4,9 @@ namespace AirFlash.App.Services;
 
 public sealed class SingleInstance : IAsyncDisposable
 {
+    private static readonly TimeSpan InitialRetryDelay = TimeSpan.FromMilliseconds(200);
+    private static readonly TimeSpan MaximumRetryDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan RetryLogInterval = TimeSpan.FromSeconds(30);
     private readonly Mutex _mutex;
     private readonly string _pipeName;
     private readonly CancellationTokenSource _stop = new();
@@ -23,21 +26,47 @@ public sealed class SingleInstance : IAsyncDisposable
     }
     public void Listen(Action activate) => _server = Task.Run(async () =>
     {
-        try
+        var delay = InitialRetryDelay;
+        var lastLog = DateTime.MinValue;
+        while (!_stop.IsCancellationRequested)
         {
-            while (!_stop.IsCancellationRequested)
+            try
             {
                 await using var pipe = new NamedPipeServerStream(_pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await pipe.WaitForConnectionAsync(_stop.Token);
-                var input = new byte[1]; if (await pipe.ReadAsync(input, _stop.Token) == 1) activate();
+                var input = new byte[1];
+                if (await pipe.ReadAsync(input, _stop.Token) == 1) activate();
+                delay = InitialRetryDelay;
+                continue;
             }
+            catch (OperationCanceledException) when (_stop.IsCancellationRequested) { break; }
+            catch (IOException error)
+            {
+                var now = DateTime.UtcNow;
+                if (lastLog == DateTime.MinValue || now - lastLog >= RetryLogInterval)
+                {
+                    lastLog = now;
+                    AppPaths.Log(error.ToString());
+                }
+            }
+            try { await Task.Delay(delay, _stop.Token); }
+            catch (OperationCanceledException) when (_stop.IsCancellationRequested) { break; }
+            var next = delay.TotalMilliseconds * 2;
+            delay = next >= MaximumRetryDelay.TotalMilliseconds ? MaximumRetryDelay : TimeSpan.FromMilliseconds(next);
         }
-        catch (OperationCanceledException) when (_stop.IsCancellationRequested) { }
-        catch (IOException error) { AppPaths.Log(error.ToString()); }
     });
     public async ValueTask DisposeAsync()
     {
-        await _stop.CancelAsync(); if (_server is not null) await _server;
-        if (IsOwner) _mutex.ReleaseMutex(); _mutex.Dispose(); _stop.Dispose();
+        try
+        {
+            await _stop.CancelAsync();
+            if (_server is not null) await _server;
+        }
+        finally
+        {
+            if (IsOwner) _mutex.ReleaseMutex();
+            _mutex.Dispose();
+            _stop.Dispose();
+        }
     }
 }

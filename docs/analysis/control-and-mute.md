@@ -1,5 +1,9 @@
 # Control traffic and local mute
 
+## Optional endpoint notification setup correction — 2026-12-16
+
+Working tree on `fix/ulw-audit-remediation` after `f89fe66` (uncommitted). `AudioService` treats `MMDeviceEnumerator` construction and `RegisterEndpointNotificationCallback` as best-effort after the MTA queue starts: a setup failure disposes a partially created registration, clears `_notifications`, logs without throwing and still completes `_initialized`, so endpoint enumeration and recovery operations remain usable. Successful registration still receives endpoint callbacks and is unregistered then disposed during async disposal; the FIFO MTA queue is unchanged. An internal `IEndpointNotificationRegistration` boundary lets `UiMuteRecovery` exercise synthetic setup failure and successful cleanup. Local source-derived controls on 2026-12-16 (Linux host): locked solution build 0 warnings/0 errors and recovery xUnit tests 111/111 passing excluding the pre-existing Linux-only file-lease assertion; the Windows `--ui-smoke --ui-mute-recovery-smoke` runtime harness remains deferred on this host.
+
 ## Additional recovery controls — 2026-10-21
 
 Combined `6c1e2ef` adds eight mismatched-returned-endpoint regressions for both original mute bits and normal/reviewed recovery paths. Identity rejection precedes direction/bit access, handles close, unresolved ownership remains, and a correct returning endpoint can complete recovery. Production mute/journal logic is unchanged by this pass; mock proof does not establish physical power-loss durability. [Current evidence](../issues/PR-READINESS-2026-10-21.md) supersedes current-candidate claims below while preserving the historical source map.
