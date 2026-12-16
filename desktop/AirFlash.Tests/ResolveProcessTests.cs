@@ -240,7 +240,7 @@ public sealed class ResolveProcessTests
     {
         var factory = new BatchFactory(); var browsers = new Browsers();
         var api = new TrackingApi(new ResolveProcessDnsServiceApi(browsers, factory));
-        using var discovery = new WindowsDiscovery(api, new ManualClock(),
+        using var discovery = new WindowsDiscovery(api, new ManualDeadlineClock(),
             () => [new("synthetic", "LAN", "LAN", "192.0.2.254", true, 42)], _ => { });
         discovery.SetInterface("synthetic");
         var baseline = ResolveProcessDnsServiceApi.ProcessOwnerCount;
@@ -303,7 +303,7 @@ public sealed class ResolveProcessTests
         const int slots = ResolveProcessDnsServiceApi.ProcessLimit;
         var factory = new BatchFactory();
         var browsers = new Browsers();
-        var clock = new ManualClock();
+        var clock = new ManualDeadlineClock();
         var api = new TrackingApi(new ResolveProcessDnsServiceApi(browsers, factory));
         using var discovery = new WindowsDiscovery(api, clock,
             () => [new("synthetic", "LAN", "LAN", "192.0.2.254", true, 42)], _ => { });
@@ -350,7 +350,7 @@ public sealed class ResolveProcessTests
     public async Task RetainedHelperBatchReportsProlongedDeferralAndOneObservedExitAdmitsWaitingName()
     {
         var fixtures = new List<Fixture>();
-        var factory = new BatchFactory(); var browsers = new Browsers(); var clock = new ManualClock();
+        var factory = new BatchFactory(); var browsers = new Browsers(); var clock = new ManualDeadlineClock();
         var api = new TrackingApi(new ResolveProcessDnsServiceApi(browsers, factory));
         using var discovery = new WindowsDiscovery(api, clock,
             () => [new("synthetic", "LAN", "LAN", "192.0.2.254", true, 42)], _ => { });
@@ -621,13 +621,6 @@ public sealed class ResolveProcessTests
                     new Dictionary<string, string> { ["deviceid"] = $"synthetic-{index}" }) : null)));
             child.Exit.SetResult();
         }
-    }
-    private sealed class ManualClock : TimeProvider
-    {
-        private long _timestamp;
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => _timestamp;
-        public void Advance(TimeSpan elapsed) => _timestamp += elapsed.Ticks;
     }
     private sealed class TrackingApi(IDnsServiceApi inner) : IDnsServiceApi
     {

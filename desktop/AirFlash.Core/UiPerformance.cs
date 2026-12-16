@@ -13,6 +13,11 @@ public static class UiPerformance
     public static void Count(string name) { if (Enabled) Counts.AddOrUpdate(name, 1, (_, count) => count + 1); }
     public static void Record(string name, double milliseconds) { if (Enabled) Samples.GetOrAdd(name, _ => new()).Enqueue(milliseconds); }
     public static IDisposable Measure(string name) => new Measurement(name, Enabled);
+    internal static void ResetForVerification()
+    {
+        Samples.Clear();
+        Counts.Clear();
+    }
     public static object Report() => new
     {
         counts = Counts.ToDictionary(),

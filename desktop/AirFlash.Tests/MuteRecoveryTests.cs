@@ -56,11 +56,12 @@ public sealed class MuteRecoveryTests
         var journal = new Journal { FailWrites = true };
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
         recovery.Initialize();
-        Assert.ThrowsAny<Exception>(() => recovery.Mute(null));
+        var error = Assert.Throws<AggregateException>(() => recovery.Mute(null));
+        Assert.IsType<IOException>(error.InnerExceptions[0]);
         Assert.Empty(backend.Writes);
         Assert.Equal(previous, backend.Bit);
         Assert.False(recovery.Snapshot.CanMute);
-        Assert.ThrowsAny<Exception>(() => recovery.Mute(null));
+        Assert.Throws<InvalidOperationException>(() => recovery.Mute(null));
         journal.FailWrites = false;
         recovery.Restore();
         Assert.Empty(backend.Writes);
@@ -76,7 +77,8 @@ public sealed class MuteRecoveryTests
         var journal = new Journal();
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
         recovery.Initialize();
-        Assert.ThrowsAny<Exception>(() => recovery.Mute(null));
+        var error = Assert.Throws<AggregateException>(() => recovery.Mute(null));
+        Assert.IsType<IOException>(error.InnerExceptions[0]);
         Assert.Equal(new[] { true, previous }, backend.Writes);
         Assert.Equal(previous, backend.Bit);
         Assert.True(recovery.Snapshot.CanMute);
@@ -92,7 +94,8 @@ public sealed class MuteRecoveryTests
         var journal = new Journal { FailState = "Owned" };
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
         recovery.Initialize();
-        Assert.ThrowsAny<Exception>(() => recovery.Mute(null));
+        var error = Assert.Throws<AggregateException>(() => recovery.Mute(null));
+        Assert.IsType<IOException>(error.InnerExceptions[0]);
         Assert.Equal(new[] { true, previous }, backend.Writes);
         Assert.Equal(previous, backend.Bit);
         Assert.True(recovery.Snapshot.CanMute);
@@ -106,7 +109,8 @@ public sealed class MuteRecoveryTests
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
         recovery.Initialize(); recovery.Mute(null);
         journal.FailAfterState = "Resolved";
-        Assert.ThrowsAny<Exception>(recovery.Restore);
+        var error = Assert.Throws<AggregateException>(recovery.Restore);
+        Assert.IsType<IOException>(error.InnerExceptions[0]);
         Assert.False(backend.Bit);
         Assert.True(Assert.Single(recovery.Snapshot.Entries).KnownRestored);
         backend.Bit = true;
@@ -131,7 +135,8 @@ public sealed class MuteRecoveryTests
         Assert.True(recovery.Snapshot.Entries[1].PreviousMute);
         Assert.NotEqual(recovery.Snapshot.Entries[0].Generation, recovery.Snapshot.Entries[1].Generation);
         backend.Unavailable.Add("synthetic-second");
-        Assert.ThrowsAny<Exception>(recovery.Restore);
+        var error = Assert.Throws<AggregateException>(recovery.Restore);
+        Assert.IsType<IOException>(error.InnerExceptions[0]);
         Assert.False(backend.Bits[EndpointId]);
         Assert.Equal(MuteRecoveryStatus.Pending, recovery.Snapshot.Status);
         backend.Unavailable.Clear();
@@ -153,7 +158,7 @@ public sealed class MuteRecoveryTests
         Assert.Equal(MuteRecoveryStatus.Pending, recovery.Snapshot.Status);
         recovery.Mute(null);
         Assert.Equal([true], backend.Writes);
-        Assert.ThrowsAny<Exception>(() => recovery.Mute("synthetic-other"));
+        Assert.Throws<InvalidOperationException>(() => recovery.Mute("synthetic-other"));
         backend.FailGet = false;
         recovery.Restore();
         Assert.False(backend.Bit);
@@ -165,7 +170,7 @@ public sealed class MuteRecoveryTests
         var backend = new Backend(false);
         var journal = new Journal();
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
-        Assert.ThrowsAny<Exception>(() => recovery.Mute(null));
+        Assert.Throws<InvalidOperationException>(() => recovery.Mute(null));
         Assert.Equal(MuteRecoveryStatus.NotInitialized, recovery.Snapshot.Status);
         Assert.All(backend.Handles, handle => Assert.True(handle.Disposed));
         Assert.Equal(0, backend.Gets);
@@ -484,7 +489,8 @@ public sealed class MuteRecoveryTests
         var gets = backend.Gets;
         backend.Kind = AudioEndpointKind.Recording; backend.FailGet = true;
         recovery.Mute(null);
-        Assert.ThrowsAny<Exception>(recovery.Restore);
+        var error = Assert.Throws<AggregateException>(recovery.Restore);
+        Assert.IsType<InvalidOperationException>(error.InnerExceptions[0]);
         recovery.Refresh();
         var retained = Assert.Single(recovery.Snapshot.Entries);
         Assert.Equal(owned.Generation, retained.Generation);
@@ -543,7 +549,8 @@ public sealed class MuteRecoveryTests
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
         recovery.Initialize(); recovery.Mute(null);
         journal.FailWrites = true;
-        Assert.ThrowsAny<Exception>(recovery.Restore);
+        var error = Assert.Throws<AggregateException>(recovery.Restore);
+        Assert.IsType<IOException>(error.InnerExceptions[0]);
         Assert.Equal(previous, backend.Bit);
         Assert.True(Assert.Single(recovery.Snapshot.Entries).KnownRestored);
         Assert.Equal(MuteRecoveryStatus.Pending, recovery.Snapshot.Status);
@@ -565,10 +572,11 @@ public sealed class MuteRecoveryTests
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
         recovery.Initialize(); recovery.Mute(null);
         backend.Unavailable = true;
-        Assert.ThrowsAny<Exception>(recovery.Restore);
+        var error = Assert.Throws<AggregateException>(recovery.Restore);
+        Assert.IsType<IOException>(error.InnerExceptions[0]);
         Assert.Equal(MuteRecoveryStatus.Pending, recovery.Snapshot.Status);
         Assert.False(Assert.Single(recovery.Snapshot.Entries).KnownRestored);
-        Assert.ThrowsAny<Exception>(() => recovery.Mute("another-synthetic-endpoint"));
+        Assert.Throws<IOException>(() => recovery.Mute("another-synthetic-endpoint"));
         backend.Unavailable = false;
         recovery.Restore();
         Assert.Equal(previous, backend.Bit);
@@ -601,7 +609,7 @@ public sealed class MuteRecoveryTests
             Assert.False(entry.Live);
             Assert.False(entry.PreviousMute);
             Assert.True(entry.CurrentMute);
-            Assert.ThrowsAny<Exception>(() => recovery.Mute(null));
+            Assert.Throws<InvalidOperationException>(() => recovery.Mute(null));
             recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved);
             Assert.Equal([false], backend.Writes);
             Assert.True(recovery.Snapshot.CanMute);
@@ -635,9 +643,9 @@ public sealed class MuteRecoveryTests
         var ticket = recovery.Snapshot;
         var entry = Assert.Single(ticket.Entries);
         backend.Bit = false;
-        Assert.ThrowsAny<Exception>(() => recovery.Resolve(ticket.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
+        Assert.Throws<InvalidOperationException>(() => recovery.Resolve(ticket.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
         Assert.Empty(backend.Writes);
-        Assert.ThrowsAny<Exception>(() => recovery.Resolve(ticket.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.KeepCurrent));
+        Assert.Throws<InvalidOperationException>(() => recovery.Resolve(ticket.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.KeepCurrent));
         recovery.Refresh();
         Assert.True(recovery.Snapshot.CanMute);
     }
@@ -691,7 +699,7 @@ public sealed class MuteRecoveryTests
 
             journal.FailState = journal.FailAfterState = null;
             backend.Unavailable = true;
-            Assert.ThrowsAny<Exception>(() => recovery.Resolve(recovery.Snapshot.Revision,
+            Assert.Throws<IOException>(() => recovery.Resolve(recovery.Snapshot.Revision,
                 entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
             recovery.Refresh();
             var pending = Assert.Single(recovery.Snapshot.Entries);
@@ -750,10 +758,10 @@ public sealed class MuteRecoveryTests
         recovery.Initialize();
         var entry = Assert.Single(recovery.Snapshot.Entries);
         journal.FailWrites = true;
-        Assert.ThrowsAny<Exception>(() => recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
+        Assert.Throws<IOException>(() => recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
         Assert.Empty(backend.Writes);
         journal.FailWrites = false; journal.FailState = "Resolved";
-        Assert.ThrowsAny<Exception>(() => recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
+        Assert.Throws<IOException>(() => recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
         Assert.Equal([false], backend.Writes);
         Assert.True(Assert.Single(recovery.Snapshot.Entries).KnownRestored);
         backend.Bit = true; journal.FailState = null;
@@ -771,7 +779,8 @@ public sealed class MuteRecoveryTests
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
         recovery.Initialize(); recovery.Mute(null);
         backend.ThrowAfterSet = true;
-        Assert.ThrowsAny<Exception>(recovery.Restore);
+        var error = Assert.Throws<AggregateException>(recovery.Restore);
+        Assert.IsType<IOException>(error.InnerExceptions[0]);
         var pending = Assert.Single(recovery.Snapshot.Entries);
         Assert.False(pending.KnownRestored);
         Assert.Null(pending.CurrentMute);
@@ -812,9 +821,9 @@ public sealed class MuteRecoveryTests
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
         recovery.Initialize();
         var entry = Assert.Single(recovery.Snapshot.Entries);
-        Assert.ThrowsAny<Exception>(() => recovery.Resolve(recovery.Snapshot.Revision, Guid.NewGuid(), entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
-        Assert.ThrowsAny<Exception>(() => recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation + 1, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
-        Assert.ThrowsAny<Exception>(() => recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation, "other-synthetic-id", MuteRecoveryChoice.RestoreSaved));
+        Assert.Throws<InvalidOperationException>(() => recovery.Resolve(recovery.Snapshot.Revision, Guid.NewGuid(), entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
+        Assert.Throws<InvalidOperationException>(() => recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation + 1, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
+        Assert.Throws<InvalidOperationException>(() => recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation, "other-synthetic-id", MuteRecoveryChoice.RestoreSaved));
         recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.KeepCurrent);
         Assert.Empty(backend.Writes);
         Assert.True(backend.Bit);
@@ -831,12 +840,12 @@ public sealed class MuteRecoveryTests
         recovery.Initialize();
         var entry = Assert.Single(recovery.Snapshot.Entries);
         Assert.Null(entry.CurrentMute);
-        Assert.ThrowsAny<Exception>(() => recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
+        Assert.Throws<InvalidOperationException>(() => recovery.Resolve(recovery.Snapshot.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
         backend.Unavailable = false; recovery.Refresh();
         var ticket = recovery.Snapshot;
         var unknown = Encoding.UTF8.GetBytes("future external bytes");
         journal.Bytes = unknown;
-        Assert.ThrowsAny<Exception>(() => recovery.Resolve(ticket.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
+        Assert.Throws<IOException>(() => recovery.Resolve(ticket.Revision, entry.Owner, entry.Generation, entry.EndpointId, MuteRecoveryChoice.RestoreSaved));
         Assert.Equal(unknown, journal.Bytes);
         Assert.Empty(backend.Writes);
     }
@@ -858,7 +867,7 @@ public sealed class MuteRecoveryTests
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
         recovery.Initialize(); recovery.Refresh();
         Assert.Equal(MuteRecoveryStatus.Unrecognized, recovery.Snapshot.Status);
-        Assert.ThrowsAny<Exception>(() => recovery.Mute(null));
+        Assert.Throws<InvalidOperationException>(() => recovery.Mute(null));
         Assert.Equal(bytes, journal.Bytes);
         Assert.Empty(backend.Writes);
         Assert.Empty(journal.Written);
@@ -896,12 +905,12 @@ public sealed class MuteRecoveryTests
         recovery.Initialize();
         Assert.Equal(MuteRecoveryStatus.Busy, recovery.Snapshot.Status);
         Assert.Equal(0, journal.Reads);
-        Assert.ThrowsAny<Exception>(() => recovery.Mute(null));
+        Assert.Throws<InvalidOperationException>(() => recovery.Mute(null));
         owner.Dispose();
         journal.FailReads = true;
         recovery.Refresh();
         Assert.Equal(MuteRecoveryStatus.Unreadable, recovery.Snapshot.Status);
-        Assert.ThrowsAny<Exception>(() => recovery.Mute(null));
+        Assert.Throws<InvalidOperationException>(() => recovery.Mute(null));
         journal.FailReads = false;
         recovery.Refresh();
         Assert.True(recovery.Snapshot.CanMute);
@@ -921,12 +930,12 @@ public sealed class MuteRecoveryTests
         if (failure == "empty-write") journal.FailWrites = true;
         using var recovery = new MuteRecoveryCoordinator(backend, journal);
         recovery.Initialize();
-        Assert.ThrowsAny<Exception>(() => recovery.ArchiveUnrecognized(recovery.Snapshot.Revision));
+        Assert.Throws<IOException>(() => recovery.ArchiveUnrecognized(recovery.Snapshot.Revision));
         recovery.Refresh();
         Assert.False(recovery.Snapshot.CanMute);
         Assert.Empty(backend.Writes);
         Assert.True(journal.Bytes?.SequenceEqual(bytes) == true || journal.Archived.Any(copy => copy.SequenceEqual(bytes)));
-        Assert.ThrowsAny<Exception>(() => recovery.Mute(null));
+        Assert.Throws<InvalidOperationException>(() => recovery.Mute(null));
         if (failure == "empty-write")
         {
             journal.FailWrites = false;
@@ -944,7 +953,7 @@ public sealed class MuteRecoveryTests
         recovery.Initialize();
         var revision = recovery.Snapshot.Revision;
         recovery.Refresh();
-        Assert.ThrowsAny<Exception>(() => recovery.ArchiveUnrecognized(revision));
+        Assert.Throws<InvalidOperationException>(() => recovery.ArchiveUnrecognized(revision));
         recovery.ArchiveUnrecognized(recovery.Snapshot.Revision);
         Assert.Equal(original, Assert.Single(journal.Archived));
         Assert.True(recovery.Snapshot.CanMute);
@@ -980,7 +989,7 @@ public sealed class MuteRecoveryTests
         using var lease = journal.AcquireLease();
         var bytes = new byte[] { 0xef, 0xbb, 0xbf, 0xff, 0, 27 };
         journal.Write(bytes);
-        Assert.ThrowsAny<Exception>(() => journal.Archive([1, 2, 3]));
+        Assert.Throws<IOException>(() => journal.Archive([1, 2, 3]));
         Assert.Equal(bytes, journal.Read());
         journal.Archive(bytes);
         Assert.Null(journal.Read());
@@ -994,12 +1003,14 @@ public sealed class MuteRecoveryTests
         using var root = new TemporaryRoot();
         var journal = new FileMuteRecoveryJournal(root.Path);
         using var lease = journal.AcquireLease();
-        Assert.ThrowsAny<Exception>(() => journal.Write(new byte[65_537]));
+        Assert.Throws<InvalidDataException>(() => journal.Write(new byte[65_537]));
         var path = System.IO.Path.Combine(root.Path, "mute-recovery.json");
         File.WriteAllBytes(path, new byte[65_537]);
-        Assert.ThrowsAny<Exception>(() => journal.Read());
+        Assert.Throws<InvalidDataException>(() => journal.Read());
         File.Delete(path); Directory.CreateDirectory(path);
-        Assert.ThrowsAny<Exception>(() => journal.Read());
+        var error = Record.Exception(() => journal.Read());
+        Assert.NotNull(error);
+        Assert.True(error is IOException or UnauthorizedAccessException, error?.ToString());
     }
 
     [Fact]
@@ -1016,9 +1027,9 @@ public sealed class MuteRecoveryTests
         using (var locked = new FileStream(System.IO.Path.Combine(root.Path, "mute-recovery.json"),
             FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            Assert.ThrowsAny<Exception>(() => journal.Write([1, 2, 3]));
+            Assert.Throws<IOException>(() => journal.Write([1, 2, 3]));
             Assert.Equal(bytes, journal.Read());
-            Assert.ThrowsAny<Exception>(() => journal.Archive(bytes));
+            Assert.Throws<IOException>(() => journal.Archive(bytes));
             Assert.Equal(bytes, journal.Read());
             var backup = Assert.Single(Directory.EnumerateFiles(root.Path), file => file.Contains(".archive.", StringComparison.Ordinal));
             Assert.Equal(bytes, File.ReadAllBytes(backup));

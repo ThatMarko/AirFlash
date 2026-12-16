@@ -499,7 +499,7 @@ public sealed class NativeDnsOperationTests
         var starts = new ConcurrentQueue<(NativeCall Call, string? Name)>();
         var errors = new ConcurrentQueue<string>();
         const string otherName = "Kitchen._airplay._tcp.local";
-        using var discovery = new WindowsDiscovery(api, new FixedClock(), () => [], message =>
+        using var discovery = new WindowsDiscovery(api, new ManualDeadlineClock(), () => [], message =>
         {
             if (!message.StartsWith("Discovery resolved:", StringComparison.Ordinal) || !message.Contains(otherName, StringComparison.Ordinal)) return;
             otherRecordCommitted.TrySetResult();
@@ -508,7 +508,6 @@ public sealed class NativeDnsOperationTests
             if (!concurrentPublisherDrains && !allowOtherPublication.Wait(TimeSpan.FromSeconds(10)))
                 errors.Enqueue("The concurrent publication gate was not released.");
         });
-        var publication = typeof(WindowsDiscovery).GetField("_publication", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(discovery)!;
         calls.DuringStart = call =>
         {
             var name = calls.ReadRequestName(call.Request);
@@ -540,7 +539,7 @@ public sealed class NativeDnsOperationTests
         };
         calls.DuringCancel = call =>
         {
-            if (Monitor.IsEntered(publication)) errors.Enqueue("Native cancellation ran on the publication lock stack.");
+            if (discovery.HoldsPublicationGate) errors.Enqueue("Native cancellation ran on the publication lock stack.");
             allowOtherPublication.Set();
             // This native boundary may join the in-flight browse callback. Calling
             // it on B's own nested resolve/publication stack would self-deadlock.
@@ -560,7 +559,7 @@ public sealed class NativeDnsOperationTests
                 // An additional monitor frame makes A's Publish finally defer its
                 // drain. B then drains while still inside the real native browse
                 // callback, including its inline StartResolve/Resolve frames.
-                if (concurrentPublisherDrains) { lock (publication) Resolve(); }
+                if (concurrentPublisherDrains) { lock (discovery.HoldsPublicationGate) Resolve(); }
                 else Resolve();
             }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
             await firstPublication.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -1186,11 +1185,6 @@ public sealed class NativeDnsOperationTests
             Assert.Equal(Buffers, NativeDnsServiceApi.AllocatedBufferCount);
             Assert.Equal(Released + released, NativeDnsServiceApi.ReleasedOwnerCount);
         }
-    }
-
-    private sealed class FixedClock : TimeProvider
-    {
-        public override long GetTimestamp() => 0;
     }
 
     private sealed class TrackingDnsApi(IDnsServiceApi inner) : IDnsServiceApi

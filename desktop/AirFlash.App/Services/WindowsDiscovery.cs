@@ -12,7 +12,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
 {
     private const uint PendingStatus = 9506;
     private readonly object _sync = new();
-    private readonly object _publication = new();
+    private readonly PublicationGate _publication = new();
     private readonly IDnsServiceApi _dns;
     private readonly TimeProvider _clock;
     private readonly long _origin;
@@ -70,6 +70,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
     }
 
     private TimeSpan Now => _clock.GetElapsedTime(_origin, _clock.GetTimestamp());
+    internal PublicationGate HoldsPublicationGate => _publication;
     internal DiscoverySnapshot Snapshot
     {
         get { lock (_sync) return new(_epoch, _advertised.Count, _records.Count, _pending.Values.Count(owner => !owner.HasResult), _owners.Count,
@@ -921,6 +922,10 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         timer?.Dispose(); Run(work);
     }
 
+    internal sealed class PublicationGate
+    {
+        public static implicit operator bool(PublicationGate gate) => Monitor.IsEntered(gate);
+    }
     private sealed class Advertisement(string name, string type, TimeSpan expires, TimeSpan nextAttempt)
     {
         public string Name { get; } = name;

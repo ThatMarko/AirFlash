@@ -1063,7 +1063,7 @@ public sealed class SessionLifecycleTests
         finally { first.Release.TrySetResult(); }
     }
     private static Task DeferredRecovery(SessionController controller)
-        => (Task)typeof(SessionController).GetField("_endpointRecoveryTask", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(controller)!;
+        => controller.EndpointRecoveryTask ?? throw new InvalidOperationException("Endpoint recovery task was not admitted.");
 
     [Theory]
     [InlineData(false)]

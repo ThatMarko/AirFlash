@@ -854,7 +854,6 @@ public sealed class DiscoveryLifecycleTests
             otherRecordCommitted.TrySetResult();
             if (!allowOtherPublication.Wait(TimeSpan.FromSeconds(30))) Interlocked.Exchange(ref publicationGateTimedOut, 1);
         });
-        var publication = typeof(WindowsDiscovery).GetField("_publication", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(fixture.Discovery)!;
         fixture.Dns.OnCreated = operation =>
         {
             if (!operation.IsResolve || operation.Name != otherName) return;
@@ -873,13 +872,13 @@ public sealed class DiscoveryLifecycleTests
         browser.DuringCancelRequest = () =>
         {
             cancellationThread = Environment.CurrentManagedThreadId;
-            if (Monitor.IsEntered(publication)) Interlocked.Exchange(ref cancellationInsidePublication, 1);
+            if (fixture.Discovery.HoldsPublicationGate) Interlocked.Exchange(ref cancellationInsidePublication, 1);
             if (!concurrentCallbackDrains) allowOtherPublication.Set();
             cancellationRequested.TrySetResult();
         };
         browser.DuringCancel = () =>
         {
-            if (Monitor.IsEntered(publication)) Interlocked.Exchange(ref nativeCancellationInsidePublication, 1);
+            if (fixture.Discovery.HoldsPublicationGate) Interlocked.Exchange(ref nativeCancellationInsidePublication, 1);
             // This is the native join, after the fake operation accepted the request.
             // Like the production adapter, it cannot synchronously join its own callback.
             if (!otherBrowseReturned.Wait(TimeSpan.FromSeconds(10))) Interlocked.Exchange(ref cancellationTimedOut, 1);
@@ -905,7 +904,7 @@ public sealed class DiscoveryLifecycleTests
                         // One test-owned recursion makes the first Publish's finally
                         // defer draining. Releasing it lets the other callback take the
                         // batch deterministically, instead of relying on monitor fairness.
-                        lock (publication) fixture.Dns.Resolves[0].Resolved(0, Record("10.0.0.1"));
+                        lock (fixture.Discovery.HoldsPublicationGate) fixture.Dns.Resolves[0].Resolved(0, Record("10.0.0.1"));
                     }
                     else fixture.Dns.Resolves[0].Resolved(0, Record("10.0.0.1"));
                 }
@@ -1449,7 +1448,7 @@ public sealed class DiscoveryLifecycleTests
     public async Task ProductionSchedulingKeepsBlockedNativeStartOffTheCallingThread()
     {
         var dns = new FakeDns();
-        var clock = new ManualClock();
+        var clock = new ManualDeadlineClock(new DateTimeOffset(2026, 10, 8, 0, 0, 0, TimeSpan.Zero));
         using var entered = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1511,7 +1510,7 @@ public sealed class DiscoveryLifecycleTests
 
     private sealed class Fixture : IDisposable
     {
-        public readonly ManualClock Clock = new();
+        public readonly ManualDeadlineClock Clock = new(new DateTimeOffset(2026, 10, 8, 0, 0, 0, TimeSpan.Zero));
         public readonly FakeDns Dns = new();
         public readonly WindowsDiscovery Discovery;
         public readonly List<string> Failures = [];
@@ -1529,17 +1528,6 @@ public sealed class DiscoveryLifecycleTests
         public void TickAfter(TimeSpan duration) { Clock.Advance(duration); Discovery.Tick(); }
         public DiscoveryTraceEntry[] Traces(DiscoveryTraceEvent kind) => Discovery.SnapshotDiagnostics().History.Where(entry => entry.Event == kind).ToArray();
         public void Dispose() { Discovery.Dispose(); Dns.SettleAll(); }
-    }
-
-    private sealed class ManualClock : TimeProvider
-    {
-        private long _timestamp;
-        private DateTimeOffset _utc = new(2026, 10, 8, 0, 0, 0, TimeSpan.Zero);
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => _timestamp;
-        public override DateTimeOffset GetUtcNow() => _utc;
-        public void Advance(TimeSpan duration) { _timestamp += duration.Ticks; _utc += duration; }
-        public void ShiftUtc(TimeSpan duration) => _utc += duration;
     }
 
     private sealed class FakeDns : IDnsServiceApi

@@ -389,7 +389,7 @@ public sealed class DiscoveryStereoLifecycleTests
 
     private sealed class Fixture : IDisposable
     {
-        private readonly ManualClock _clock = new();
+        private readonly ManualDeadlineClock _clock = new();
         public FakeDns Dns { get; } = new();
         public WindowsDiscovery Discovery { get; }
         public IReadOnlyList<Receiver> Catalog { get; private set; } = [];
@@ -418,14 +418,6 @@ public sealed class DiscoveryStereoLifecycleTests
         }
         public void TickAfter(TimeSpan elapsed) { _clock.Advance(elapsed); Discovery.Tick(); }
         public void Dispose() => Discovery.Dispose();
-    }
-
-    private sealed class ManualClock : TimeProvider
-    {
-        private long _timestamp;
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => _timestamp;
-        public void Advance(TimeSpan elapsed) => _timestamp += elapsed.Ticks;
     }
 
     private sealed class FakeDns : IDnsServiceApi

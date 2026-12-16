@@ -17,6 +17,8 @@ internal static class PairingHintRegression
 
     public static async Task RunAsync(List<string> checks, string directory)
     {
+        var initialTheme = ThemeService.CurrentPalette.IsDark;
+        using var themeRestore = ThemeService.OverrideForVerification(initialTheme);
         var receiver = new Receiver("hint-manual", "Pairing hint test", "192.0.2.10") { IsManual = true };
         var engine = new MockFactory { AutoReady = false, PeriodicMetrics = false };
         var store = new MemoryStore();

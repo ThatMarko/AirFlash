@@ -100,7 +100,7 @@ public sealed class WindowsDiscoveryTests
     [Fact]
     public void FailedQueryRetriesAfterBackoffAndSwitchingInterfaceCancelsOldEpoch()
     {
-        var time = new ManualTime(); var api = new FakeDns { FailResolve = true };
+        var time = new ManualDeadlineClock(); var api = new FakeDns { FailResolve = true };
         using var discovery = Create(api, time, () => [new("nic", "LAN", "LAN", "192.0.2.1", true, 17)]);
         var failures = 0; discovery.Failed += _ => failures++;
         IReadOnlyList<Receiver> last = []; discovery.Changed += items => last = items;
@@ -115,7 +115,7 @@ public sealed class WindowsDiscoveryTests
     [Fact]
     public void ChangingInterfaceRejectsDueRetriesDuringCatalogPublication()
     {
-        var time = new ManualTime(); var api = new FakeDns();
+        var time = new ManualDeadlineClock(); var api = new FakeDns();
         using var discovery = Create(api, time);
         discovery.Start();
         api.Browsers[0].Announce(0, new DnsAnnouncement(Name, 120));
@@ -176,7 +176,7 @@ public sealed class WindowsDiscoveryTests
     [Fact]
     public void PeriodicAdapterCheckDoesNotDelayExpiryOrResolveCancellation()
     {
-        var time = new ManualTime(); var api = new FakeDns(); Action? duringProbe = null;
+        var time = new ManualDeadlineClock(); var api = new FakeDns(); Action? duringProbe = null;
         using var discovery = Create(api, time, () =>
         {
             duringProbe?.Invoke();
@@ -234,7 +234,7 @@ public sealed class WindowsDiscoveryTests
     [InlineData(true)]
     public void ReentrantTickWaitsForTheSelectedAdapterToBeChecked(bool staysOnline)
     {
-        var time = new ManualTime(); var api = new FakeDns(); Action? duringProbe = null;
+        var time = new ManualDeadlineClock(); var api = new FakeDns(); Action? duringProbe = null;
         bool online = true;
         using var discovery = Create(api, time, () =>
         {
@@ -262,7 +262,7 @@ public sealed class WindowsDiscoveryTests
     [Fact]
     public void TtlExpiresOnlyWhileScanningAndResumedCacheGetsGracePeriod()
     {
-        var time = new ManualTime(); var api = new FakeDns(); using var discovery = Create(api, time);
+        var time = new ManualDeadlineClock(); var api = new FakeDns(); using var discovery = Create(api, time);
         IReadOnlyList<Receiver> last = []; discovery.Changed += items => last = items;
         discovery.Start(); api.Browsers[0].Announce(0, new DnsAnnouncement(WindowsDiscoveryTests.Name, 120)); api.Resolvers[0].Resolve(0, Record());
         discovery.Stop(); time.Advance(TimeSpan.FromMinutes(5)); discovery.Tick(); Assert.Single(last);
@@ -274,7 +274,7 @@ public sealed class WindowsDiscoveryTests
     [Fact]
     public void InterfaceAvailabilityDescribesOnlyTheCurrentLookupWhileScanning()
     {
-        var api = new FakeDns(); var time = new ManualTime();
+        var api = new FakeDns(); var time = new ManualDeadlineClock();
         var lookupSnapshots = new List<bool?>();
         var failLookup = false;
         WindowsDiscovery? observing = null;
@@ -337,7 +337,7 @@ public sealed class WindowsDiscoveryTests
     [Fact]
     public void PtrAfterRestartExtendsCacheWithoutClaimingAResolvedEndpointOrIdentity()
     {
-        var time = new ManualTime(); var api = new FakeDns(); using var discovery = Create(api, time);
+        var time = new ManualDeadlineClock(); var api = new FakeDns(); using var discovery = Create(api, time);
         discovery.Start();
         api.Browsers[0].Announce(0, new DnsAnnouncement(Name, 120));
         api.Resolvers[0].Resolve(0, Record() with
@@ -393,7 +393,7 @@ public sealed class WindowsDiscoveryTests
     [Fact]
     public void BrowseResolvedUnicodeInstancePublishesWithoutHelperAndStaysSuppressed()
     {
-        var time = new ManualTime();
+        var time = new ManualDeadlineClock();
         var api = new FakeDns();
         using var discovery = Create(api, time);
         IReadOnlyList<Receiver> last = [];
@@ -431,7 +431,7 @@ public sealed class WindowsDiscoveryTests
     [Fact]
     public void BrowseRecordRetiresPendingHelperAndRejectsLateResult()
     {
-        var time = new ManualTime();
+        var time = new ManualDeadlineClock();
         var api = new FakeDns();
         using var discovery = Create(api, time);
         IReadOnlyList<Receiver> last = [];
@@ -560,7 +560,7 @@ public sealed class WindowsDiscoveryTests
     [Fact]
     public void AsciiBrowseRecordSeedsCatalogThenRefreshCycleStillUsesHelper()
     {
-        var time = new ManualTime();
+        var time = new ManualDeadlineClock();
         var api = new FakeDns();
         using var discovery = Create(api, time);
         IReadOnlyList<Receiver> last = [];
@@ -581,7 +581,7 @@ public sealed class WindowsDiscoveryTests
         Assert.Equal(1, discovery.Snapshot.CachedRecords);
     }
 
-    private static WindowsDiscovery Create(FakeDns api, ManualTime? time = null, Func<IReadOnlyList<DiscoveryAdapter>>? adapters = null, Func<bool>? dnsAvailable = null)
+    private static WindowsDiscovery Create(FakeDns api, ManualDeadlineClock? time = null, Func<IReadOnlyList<DiscoveryAdapter>>? adapters = null, Func<bool>? dnsAvailable = null)
         => new(api, time ?? new(), adapters ?? (() => []), _ => { }, dnsAvailable: dnsAvailable);
     private sealed class FakeDns : IDnsServiceApi
     {
@@ -618,12 +618,5 @@ public sealed class WindowsDiscoveryTests
         public void Announce(uint status, params DnsAnnouncement[] values) => browse!(status, values);
         public void Resolve(uint status, ServiceRecord? value) => resolve!(status, value);
         private void Settle() { if (IsSettled) return; IsSettled = true; Settled?.Invoke(); }
-    }
-    private sealed class ManualTime : TimeProvider
-    {
-        private long _timestamp;
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => _timestamp;
-        public void Advance(TimeSpan span) => _timestamp += span.Ticks;
     }
 }

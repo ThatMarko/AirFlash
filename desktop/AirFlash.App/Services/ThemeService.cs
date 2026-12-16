@@ -83,6 +83,22 @@ public sealed class ThemeService : IDisposable
         ApplyPalette(dark);
     }
 
+    internal static IDisposable OverrideForVerification(bool dark)
+    {
+        var previous = CurrentPalette.IsDark;
+        SetForVerification(dark);
+        return new Restore(previous);
+    }
+
+    private sealed class Restore(bool previous) : IDisposable
+    {
+        private int _restored;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _restored, 1) == 0) SetForVerification(previous);
+        }
+    }
+
     public void Dispose() => SystemEvents.UserPreferenceChanged -= Changed;
 
     private static void ApplyFluentResources(ThemePalette palette)

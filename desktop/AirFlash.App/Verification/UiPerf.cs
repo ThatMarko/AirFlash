@@ -13,7 +13,10 @@ internal static class UiPerf
     public static async Task<int> RunAsync(string[] args)
     {
         AppPaths.DataDirectory = Path.Combine(Path.GetTempPath(), "airflash-ui-perf", Guid.NewGuid().ToString("N"));
+        var previousEnabled = UiPerformance.Enabled;
+        UiPerformance.ResetForVerification();
         UiPerformance.Enabled = true;
+        _stage = "startup";
         var dispatcher = Application.Current.Dispatcher;
         var audio = new UiSmoke.MockAudio { DelayMs = 300 };
         var store = new UiSmoke.MemoryStore { DelayMs = 500 };
@@ -110,7 +113,15 @@ internal static class UiPerf
             return 0;
         }
         catch (Exception error) { App.WriteOutput(args, new { ok = false, error = error.ToString(), performance = UiPerformance.Report() }); return 1; }
-        finally { cancellation.Cancel(); await probes; settings?.Close(); panel.ShutdownPanel(); }
+        finally
+        {
+            try { cancellation.Cancel(); await probes; settings?.Close(); panel.ShutdownPanel(); }
+            finally
+            {
+                UiPerformance.Enabled = previousEnabled;
+                UiPerformance.ResetForVerification();
+            }
+        }
     }
     private static async Task Frame() => await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
     private static async Task Measure(string name, Action action)

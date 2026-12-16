@@ -12,6 +12,8 @@ internal static class UiEqualizer
 {
     public static async Task RunAsync(List<string> checks, string directory)
     {
+        var initialTheme = ThemeService.CurrentPalette.IsDark;
+        using var themeRestore = ThemeService.OverrideForVerification(initialTheme);
         var store = new UiSmoke.MemoryStore(); var audio = new UiSmoke.MockAudio(); var engine = new UiSmoke.MockFactory();
         await using var app = new AppViewModel(store, new UiSmoke.MockDiscovery(), new UiSmoke.MockAutostart(), audio, engine, Application.Current.Dispatcher, isolatedVerification: true);
         app.SetPanelVisible(true); app.Start(); await app.Startup;

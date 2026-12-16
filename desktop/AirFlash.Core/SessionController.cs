@@ -633,6 +633,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private sealed record EndpointRecovery(Task Worker, long Owner, long Intent);
     private EndpointRecovery? _pendingEndpointRecovery, _activeEndpointRecovery;
     private Task? _endpointRecoveryTask;
+    internal Task? EndpointRecoveryTask => _endpointRecoveryTask;
     public event Action<Exception>? EndpointRecoveryFailed;
     private async Task<bool> RestoreInactiveAudioAsync(long owner, long intent)
     {

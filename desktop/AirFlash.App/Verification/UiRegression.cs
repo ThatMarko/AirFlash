@@ -18,6 +18,8 @@ internal static class UiRegression
 {
     public static async Task RunAsync(List<string> checks, string directory)
     {
+        var initialTheme = ThemeService.CurrentPalette.IsDark;
+        using var themeRestore = ThemeService.OverrideForVerification(initialTheme);
         await PairingHintRegression.RunAsync(checks, directory);
         await StopRegression.RunAsync(checks, directory);
         await ForcedLatencyRegression.RunAsync(checks, directory);

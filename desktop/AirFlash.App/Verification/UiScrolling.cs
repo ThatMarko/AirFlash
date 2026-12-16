@@ -18,6 +18,8 @@ internal static class UiScrolling
 {
     public static async Task RunAsync(List<string> checks, string directory, bool interactive = false)
     {
+        var initialTheme = ThemeService.CurrentPalette.IsDark;
+        using var themeRestore = ThemeService.OverrideForVerification(initialTheme);
         Directory.CreateDirectory(directory);
         await VerifyPanelAsync(checks, directory);
         var failures = new List<string>();
@@ -281,6 +283,8 @@ internal static class UiScrolling
 
     private static async Task VerifyPanelAsync(List<string> checks, string directory)
     {
+        var initialTheme = ThemeService.CurrentPalette.IsDark;
+        using var themeRestore = ThemeService.OverrideForVerification(initialTheme);
         var failures = new List<string>();
         var measurements = new List<object>();
         var store = new UiSmoke.MemoryStore();

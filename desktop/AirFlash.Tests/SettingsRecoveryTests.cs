@@ -716,8 +716,9 @@ public sealed class SettingsRecoveryTests
 
     private static void AssertControlledFailure(Action action)
     {
-        var error = Assert.ThrowsAny<Exception>(action);
-        Assert.True(error is IOException or UnauthorizedAccessException or InvalidOperationException, error.ToString());
+        var error = Record.Exception(action);
+        Assert.NotNull(error);
+        Assert.True(error is IOException or UnauthorizedAccessException or InvalidOperationException, error?.ToString());
     }
 
     private static byte[] Encode(string text, string name)

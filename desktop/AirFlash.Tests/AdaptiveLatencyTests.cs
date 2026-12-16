@@ -6,15 +6,11 @@ namespace AirFlash.Tests;
 public sealed class AdaptiveLatencyTests
 {
     private static readonly LatencyPolicy.Plan Pair = new(120, 120, [120, 140, 160, 200], "stereo");
-    internal sealed class ManualClock : TimeProvider
+    internal sealed class ManualClock : ManualDeadlineClock
     {
-        private long _ticks;
-        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-        public override long GetTimestamp() => Interlocked.Read(ref _ticks);
-        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch + TimeSpan.FromTicks(GetTimestamp());
-        public void Advance(double seconds) => Interlocked.Add(ref _ticks, TimeSpan.FromSeconds(seconds).Ticks);
+        public ManualClock() : base() { }
     }
-    private static AdaptiveLatency State(ManualClock clock, int baseline = 120)
+    private static AdaptiveLatency State(ManualDeadlineClock clock, int baseline = 120)
     {
         var state = new AdaptiveLatency(clock);
         state.BeginAttempt(baseline);
@@ -35,7 +31,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void RequestDoesNotPublishAppliedUntilCorrelatedConfirmation()
     {
-        var clock = new ManualClock(); var state = State(clock);
+        var clock = new ManualDeadlineClock(); var state = State(clock);
         var request = Request(state);
         Assert.False(request.Rebuild); Assert.Equal(140, request.Target); Assert.Equal(20, request.ExtraMs);
         Assert.Equal(120, state.Current);
@@ -49,7 +45,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void TimeoutRebuildsAtRequestedTargetAndRetainsItAcrossAttempts()
     {
-        var clock = new ManualClock(); var state = State(clock); Request(state);
+        var clock = new ManualDeadlineClock(); var state = State(clock); Request(state);
         clock.Advance(4.999); Assert.Null(state.Evaluate(Pair, true));
         clock.Advance(.001);
         var action = Assert.IsType<AdaptiveAction>(state.Evaluate(Pair, true));
@@ -62,7 +58,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void PeriodicRuntimeCanConfirmAndClampedRuntimeRequestsRebuild()
     {
-        var clock = new ManualClock(); var state = State(clock); var request = Request(state);
+        var clock = new ManualDeadlineClock(); var state = State(clock); var request = Request(state);
         var item = JsonSerializer.SerializeToElement(new { session_epoch = 7, lead_sequence = request.Sequence,
             baseline_ms = 120, lead_extra_ms = 10, effective_latency_ms = 130, lead_ceiling_ms = 10, live_lead_supported = true });
         var metrics = TransportMetrics.Parse(item);
@@ -74,7 +70,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void ErrorMustMatchBothSequenceAndStreamEpoch()
     {
-        var clock = new ManualClock(); var state = State(clock); var request = Request(state);
+        var clock = new ManualDeadlineClock(); var state = State(clock); var request = Request(state);
         state.Reject(request.Sequence + 1, 7, "stale");
         state.Reject(request.Sequence, 6, "stale stream");
         Assert.NotNull(state.Pending);
@@ -84,7 +80,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void SustainedTroubleCanClimbEveryTenSecondsAndRebuildAtCeiling()
     {
-        var clock = new ManualClock(); var state = State(clock);
+        var clock = new ManualDeadlineClock(); var state = State(clock);
         foreach (var target in new[] { 140, 160, 200 })
         {
             var request = Request(state);
@@ -103,7 +99,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void TransientPostChangeTroubleThatSettlesDoesNotEscalate()
     {
-        var clock = new ManualClock(); var state = State(clock); var request = Request(state);
+        var clock = new ManualDeadlineClock(); var state = State(clock); var request = Request(state);
         state.Accept(Runtime(request.Sequence, extra: 20));
         clock.Advance(1); Assert.Null(RequestWhileObserving(state));
         clock.Advance(9); Assert.Null(state.Evaluate(Pair, true));
@@ -116,7 +112,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void ActiveUnderrunsTriggerButIdleCountsAndLifetimeHistogramsDoNot()
     {
-        var clock = new ManualClock(); var state = State(clock);
+        var clock = new ManualDeadlineClock(); var state = State(clock);
         for (var i = 0; i < 12; i++)
         {
             clock.Advance(1); state.Observe(Metrics(i * 1000, idle: i * 100, p99: null));
@@ -131,7 +127,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void OnlyFreshConsecutiveIntervalsCountTowardLateness()
     {
-        var clock = new ManualClock(); var state = State(clock);
+        var clock = new ManualDeadlineClock(); var state = State(clock);
         for (var i = 0; i < 20; i++) state.Observe(Metrics(1000, p99: 8));
         Assert.Null(state.Evaluate(Pair, true));
         for (var i = 2; i <= 10; i++) { clock.Advance(1); state.Observe(Metrics(i * 1000, p99: 8)); }
@@ -140,7 +136,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void BaselineComesFromNegotiationAndLargerActualMinimumIsNeverReduced()
     {
-        var clock = new ManualClock(); var state = State(clock, 130);
+        var clock = new ManualDeadlineClock(); var state = State(clock, 130);
         var action = Request(state);
         Assert.Equal(10, action.ExtraMs); Assert.Equal(140, action.Target);
         var high = State(clock, 300);
@@ -150,7 +146,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void UnsupportedOrTooLargeLiveStepRebuildsInsteadOfSendingUnconfirmedLead()
     {
-        var clock = new ManualClock(); var state = State(clock);
+        var clock = new ManualDeadlineClock(); var state = State(clock);
         for (var i = 0; i < 3; i++) state.Recovery("timeline_reanchored");
         Assert.True(Assert.IsType<AdaptiveAction>(state.Evaluate(Pair, false)).Rebuild);
         state = State(clock, 200);
@@ -165,7 +161,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void RebuildBudgetRequiresSixtySecondsOfFreshHealthyEvidence()
     {
-        var clock = new ManualClock(); var state = State(clock);
+        var clock = new ManualDeadlineClock(); var state = State(clock);
         for (var i = 0; i < 5; i++) Assert.True(state.ConsumeRebuild(5));
         Assert.False(state.ConsumeRebuild(5));
         state.Observe(Metrics(1000)); clock.Advance(61);
@@ -176,7 +172,7 @@ public sealed class AdaptiveLatencyTests
     [Fact]
     public void StandbyResetsStartingTargetAndRejectsOldStreamReceipts()
     {
-        var clock = new ManualClock(); var state = State(clock); var request = Request(state);
+        var clock = new ManualDeadlineClock(); var state = State(clock); var request = Request(state);
         state.Accept(Runtime(request.Sequence, extra: 20)); state.Suspend(); state.Resume(120);
         Assert.Null(state.RecoveryTarget); Assert.Equal(120, state.Current);
         Assert.False(state.Accept(Runtime(request.Sequence, extra: 20)));
