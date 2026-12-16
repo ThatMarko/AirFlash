@@ -40,6 +40,20 @@ function Get-Sha256([string]$Path) {
     try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
     finally { $stream.Dispose(); $hash.Dispose() }
 }
+function Stop-OwnedDiagnosticProcessTree([Diagnostics.Process]$Process, [int]$WaitMilliseconds = 5000) {
+    try {
+        if ($Process.HasExited) { return $true }
+        $ownedProcessId = $Process.Id
+    } catch { return $false }
+    try {
+        & taskkill.exe /PID $ownedProcessId /T /F *> $null
+        if ($Process.WaitForExit($WaitMilliseconds)) { return $true }
+    } catch { }
+    try {
+        if (-not $Process.HasExited) { $Process.Kill() }
+        return $Process.WaitForExit($WaitMilliseconds)
+    } catch { return $false }
+}
 $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
 $report = [ordered]@{
@@ -81,8 +95,13 @@ try {
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         $report.launch = @{ timed_out = $true; timeout_seconds = $TimeoutSeconds }
         # Only this owned diagnostic process and its owned engine may be terminated.
-        $report.diagnostics_error += 'The diagnostic process timed out. Collect again after closing its child engine, if any.'
-        $process.Kill(); $process.WaitForExit()
+        $terminated = Stop-OwnedDiagnosticProcessTree $process
+        $report.launch['terminated'] = $terminated
+        if ($terminated) {
+            $report.diagnostics_error += 'The diagnostic process timed out; its owned process tree was terminated.'
+        } else {
+            $report.diagnostics_error += 'The diagnostic process timed out and did not terminate within 5 seconds. Collect again after closing it and its child engine, if any.'
+        }
     } else { $report.launch = @{ exit_code = $process.ExitCode; exit_code_hex = ('0x{0:X8}' -f $process.ExitCode) } }
 } catch {
     $launchError = $_.Exception

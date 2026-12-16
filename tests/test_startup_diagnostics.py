@@ -14,6 +14,57 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/collect-startup-diagnost
 POWERSHELL = shutil.which("powershell.exe")
 pytestmark = pytest.mark.skipif(POWERSHELL is None, reason="Windows PowerShell 5.1 required")
 
+SYNTHETIC_DIAGNOSTIC_SOURCE = r"""
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Threading;
+
+public static class Program
+{
+    public static int Main()
+    {
+        string pidFile = Environment.GetEnvironmentVariable("AIRFLASH_SYNTHETIC_PID_FILE");
+        ProcessStartInfo startInfo = new ProcessStartInfo();
+        startInfo.FileName = "cmd.exe";
+        startInfo.Arguments = "/c ping -n 60 127.0.0.1 > nul";
+        startInfo.UseShellExecute = false;
+        startInfo.CreateNoWindow = true;
+        using (Process child = Process.Start(startInfo))
+        {
+            string pids = Process.GetCurrentProcess().Id + " " + child.Id;
+            File.WriteAllText(pidFile, pids);
+            Thread.Sleep(60000);
+        }
+        return 0;
+    }
+}
+"""
+
+COMPILE_SYNTHETIC_EXECUTABLE = r"""
+$ErrorActionPreference = 'Stop'
+$source = [IO.File]::ReadAllText($env:AIRFLASH_SYNTHETIC_SOURCE_PATH)
+$compileArguments = @{
+    TypeDefinition = $source
+    Language = 'CSharp'
+    OutputAssembly = $env:AIRFLASH_SYNTHETIC_EXE
+    OutputType = 'ConsoleApplication'
+}
+Add-Type @compileArguments
+if (-not (Test-Path -LiteralPath $env:AIRFLASH_SYNTHETIC_EXE)) {
+    throw 'Synthetic executable was not created.'
+}
+"""
+
+VERIFY_PROCESSES_GONE = r"""
+$ErrorActionPreference = 'Stop'
+foreach ($childPid in ($env:AIRFLASH_DIAGNOSTIC_PIDS -split '\s+')) {
+    if (Get-Process -Id ([int]$childPid) -ErrorAction SilentlyContinue) {
+        throw "Synthetic process $childPid is still running."
+    }
+}
+"""
+
 COLLECTOR_HARNESS = r"""
 $ErrorActionPreference = 'Stop'
 $env:PROCESSOR_ARCHITECTURE = 'AMD64'
@@ -62,7 +113,14 @@ try {
         if ($services.Count -ne 2 -or @($services | Where-Object {
             $_.GetCommandName() -cnotin @('Get-ItemProperty','Get-WinEvent')
         }).Count) { throw 'Collector service boundary changed; review fixture before execution.' }
-        $arguments=@{Executable=(Join-Path $root 'invalid.exe');OutputDirectory=$root}
+        $executable = Join-Path $root 'invalid.exe'
+        if ($env:AIRFLASH_DIAGNOSTIC_EXECUTABLE) {
+            $executable = $env:AIRFLASH_DIAGNOSTIC_EXECUTABLE
+        }
+        $arguments = @{ Executable = $executable; OutputDirectory = $root }
+        if ($env:AIRFLASH_DIAGNOSTIC_TIMEOUT_SECONDS) {
+            $arguments.TimeoutSeconds = [int]$env:AIRFLASH_DIAGNOSTIC_TIMEOUT_SECONDS
+        }
         & $env:AIRFLASH_DIAGNOSTIC_TEST_SCRIPT @arguments
     }
 } finally {
@@ -173,3 +231,64 @@ def test_redaction_preserves_json_and_removes_sensitive_labels(tmp_path):
     assert result["pin"] == result["private_key"] == result["password"] == "[redacted]"
     assert result["path"] == "[user-path]"
     assert result["clean"] == "startup failed"
+
+
+def test_timeout_terminates_owned_process_tree_and_writes_bounded_report(tmp_path):
+    exe = tmp_path / "synthetic-diagnostic.exe"
+    source = tmp_path / "synthetic-diagnostic.cs"
+    source.write_text(SYNTHETIC_DIAGNOSTIC_SOURCE, encoding="utf-8")
+    build = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COMPILE_SYNTHETIC_EXECUTABLE],
+        env={
+            **os.environ,
+            "AIRFLASH_SYNTHETIC_SOURCE_PATH": str(source),
+            "AIRFLASH_SYNTHETIC_EXE": str(exe),
+        },
+        capture_output=True,
+        timeout=60,
+    )
+    assert build.returncode == 0, build.stderr.decode(errors="replace")
+    assert exe.exists()
+    pid_file = tmp_path / "synthetic-pids.txt"
+    sentinel = subprocess.Popen(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        run = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COLLECTOR_HARNESS],
+            env={
+                **fixture_environment(tmp_path),
+                "AIRFLASH_DIAGNOSTIC_MODE": "collect",
+                "AIRFLASH_DIAGNOSTIC_EXECUTABLE": str(exe),
+                "AIRFLASH_DIAGNOSTIC_TIMEOUT_SECONDS": "5",
+                "AIRFLASH_SYNTHETIC_PID_FILE": str(pid_file),
+            },
+            capture_output=True,
+            timeout=25,
+        )
+        assert run.returncode == 0, run.stderr.decode(errors="replace")
+        assert sentinel.poll() is None, "Collector terminated an unrelated process."
+        assert pid_file.exists(), run.stderr.decode(errors="replace")
+        pids = [int(value) for value in pid_file.read_text(encoding="utf-8").split()]
+        assert len(pids) == 2
+        probe = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", VERIFY_PROCESSES_GONE],
+            env={**os.environ, "AIRFLASH_DIAGNOSTIC_PIDS": " ".join(map(str, pids))},
+            capture_output=True,
+            timeout=20,
+        )
+        assert probe.returncode == 0, probe.stderr.decode(errors="replace")
+        archive = next(tmp_path.glob("AirFlash-diagnostics-*.zip"))
+        with zipfile.ZipFile(archive) as zip_file:
+            assert zip_file.namelist() == ["report.json"]
+            report = json.loads(zip_file.read("report.json"))
+        assert report["launch"]["timed_out"] is True
+        assert report["launch"]["timeout_seconds"] == 5
+        assert report["launch"]["terminated"] is True
+        assert any("timed out" in message for message in report["diagnostics_error"])
+    finally:
+        if sentinel.poll() is None:
+            sentinel.kill()
+            sentinel.wait(timeout=10)
