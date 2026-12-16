@@ -1,5 +1,6 @@
 [project]
 name = "airflash"
+# Tooling metadata only; package = false so release packaging does not use this version.
 version = "0.1.0"
 description = "Capture Windows system audio and stream it to AirPlay 2 devices (HomePod)"
 readme = "README.md"

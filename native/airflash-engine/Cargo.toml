@@ -1,5 +1,6 @@
 [package]
 name = "airflash-engine"
+# Engine implementation version reported in hello; packaging does not override it.
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later OR AirFlash Commercial License"
