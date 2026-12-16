@@ -297,6 +297,62 @@ fn info_fingerprints_map_to_the_characterized_codec_transport_timing() {
 }
 
 #[test]
+fn fingerprint_accessors_expose_read_only_info_evidence() {
+    let receiver_info = info(
+        Some("AudioAccessory5,1"),
+        Some(BIT40),
+        Some("366.0"),
+        Some(REALTIME),
+        Some(BUFFERED_ALAC),
+    );
+    let fingerprint = CompatFingerprint::from_info(
+        &receiver_info,
+        &Profile {
+            features: Some(BIT41),
+            ..Profile::default()
+        },
+        &[0, 1],
+    );
+    assert_eq!(fingerprint.model(), Some("AudioAccessory5,1"));
+    assert_eq!(fingerprint.source_version(), Some("366.0"));
+    assert_eq!(fingerprint.features(), Some(BIT40));
+    assert_eq!(fingerprint.realtime_formats(), Some(REALTIME));
+    assert_eq!(fingerprint.buffered_formats(), Some(BUFFERED_ALAC));
+    assert!(fingerprint.airplay2());
+    assert_eq!(fingerprint.ptp_expected(), Some(true));
+    assert!(fingerprint.advertises_audio());
+
+    let hinted = CompatFingerprint::from_info(
+        &info(None, None, Some("354.54.6"), Some(PCM_44), None),
+        &Profile {
+            features: Some(BIT40),
+            ..Profile::default()
+        },
+        &[],
+    );
+    assert_eq!(hinted.model(), None);
+    assert_eq!(hinted.source_version(), Some("354.54.6"));
+    assert_eq!(hinted.features(), Some(BIT40));
+    assert_eq!(hinted.realtime_formats(), Some(PCM_44));
+    assert_eq!(hinted.buffered_formats(), None);
+    assert!(hinted.airplay2());
+    assert_eq!(hinted.ptp_expected(), None);
+    assert!(hinted.advertises_audio());
+
+    let empty = CompatFingerprint::from_info(
+        &plist::Value::Dictionary(plist::Dictionary::new()),
+        &Profile::default(),
+        &[],
+    );
+    assert_eq!(empty.model(), None);
+    assert_eq!(empty.source_version(), None);
+    assert_eq!(empty.features(), None);
+    assert_eq!(empty.realtime_formats(), None);
+    assert_eq!(empty.buffered_formats(), None);
+    assert!(!empty.advertises_audio());
+}
+
+#[test]
 fn model_fingerprint_maps_to_its_timing_expectation() {
     for (model, expected) in [
         (Some("HomePod1,1"), Some(true)),

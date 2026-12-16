@@ -381,6 +381,21 @@ impl CompatFingerprint {
     pub fn advertises_audio(&self) -> bool {
         self.formats.realtime.is_some() || self.formats.buffered.is_some()
     }
+    pub fn features(&self) -> Option<u64> {
+        self.features
+    }
+    pub fn realtime_formats(&self) -> Option<u64> {
+        self.formats.realtime
+    }
+    pub fn buffered_formats(&self) -> Option<u64> {
+        self.formats.buffered
+    }
+    pub fn source_version(&self) -> Option<&str> {
+        self.source_version.as_deref()
+    }
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
     fn legacy_alac(&self) -> bool {
         !self.legacy_codecs.is_empty()
             && !self.legacy_codecs.contains(&0)
