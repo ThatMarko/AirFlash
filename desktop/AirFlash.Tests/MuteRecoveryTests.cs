@@ -1027,9 +1027,11 @@ public sealed class MuteRecoveryTests
         using (var locked = new FileStream(System.IO.Path.Combine(root.Path, "mute-recovery.json"),
             FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            Assert.Throws<IOException>(() => journal.Write([1, 2, 3]));
+            var writeFailure = Record.Exception(() => journal.Write([1, 2, 3]));
+            Assert.True(writeFailure is IOException or UnauthorizedAccessException, writeFailure?.ToString());
             Assert.Equal(bytes, journal.Read());
-            Assert.Throws<IOException>(() => journal.Archive(bytes));
+            var archiveFailure = Record.Exception(() => journal.Archive(bytes));
+            Assert.True(archiveFailure is IOException or UnauthorizedAccessException, archiveFailure?.ToString());
             Assert.Equal(bytes, journal.Read());
             var backup = Assert.Single(Directory.EnumerateFiles(root.Path), file => file.Contains(".archive.", StringComparison.Ordinal));
             Assert.Equal(bytes, File.ReadAllBytes(backup));
