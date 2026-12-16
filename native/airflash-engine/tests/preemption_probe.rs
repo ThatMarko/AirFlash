@@ -311,7 +311,7 @@ fn cancellable_reference_reachability_answers_cancels_and_never_hangs() {
         preemption::reference_reachability_cancellable(
             closed.ip(),
             &[closed.port()],
-            preemption::GATEWAY_PROBE_TIMEOUT,
+            Duration::from_secs(10),
             &cancel,
         ),
         Some(preemption::GatewayReachability::Answered)
