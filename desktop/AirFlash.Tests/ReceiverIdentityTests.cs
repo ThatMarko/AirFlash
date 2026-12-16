@@ -143,6 +143,54 @@ public sealed class ReceiverIdentityTests
         Assert.Equal(new[] { "aabbccddee01", "history" }, migration.Settings.Receivers.Keys.Order(StringComparer.Ordinal));
         Assert.True(settings.Receivers.ContainsKey("192.0.2.10:7000"));
     }
+    [Fact]
+    public void IdentityMigration_takes_the_first_explicit_profile_triple_in_priority_order()
+    {
+        var lowerExplicit = new AppSettings();
+        lowerExplicit.Options("target");
+        lowerExplicit.Options("legacy").Codec = "pcm";
+        lowerExplicit.Options("legacy").Transport = "realtime";
+        lowerExplicit.Options("legacy").Timing = "ptp";
+        ReceiverCatalog.ApplyMigrations(lowerExplicit, new Dictionary<string, string> { ["legacy"] = "target" }, "target");
+        var migrated = lowerExplicit.Options("target");
+        Assert.Equal(("pcm", "realtime", "ptp"), (migrated.Codec, migrated.Transport, migrated.Timing));
+        Assert.False(lowerExplicit.Receivers.ContainsKey("legacy"));
+
+        var targetExplicit = new AppSettings();
+        targetExplicit.Options("target").Codec = "alac";
+        targetExplicit.Options("target").Transport = "realtime";
+        targetExplicit.Options("target").Timing = "ntp";
+        targetExplicit.Options("legacy");
+        ReceiverCatalog.ApplyMigrations(targetExplicit, new Dictionary<string, string> { ["legacy"] = "target" }, "target");
+        migrated = targetExplicit.Options("target");
+        Assert.Equal(("alac", "realtime", "ntp"), (migrated.Codec, migrated.Transport, migrated.Timing));
+
+        var bothExplicit = new AppSettings();
+        bothExplicit.Options("target").Codec = "alac";
+        bothExplicit.Options("target").Transport = "buffered";
+        bothExplicit.Options("target").Timing = "ntp";
+        bothExplicit.Options("legacy").Codec = "pcm";
+        bothExplicit.Options("legacy").Transport = "realtime";
+        bothExplicit.Options("legacy").Timing = "ptp";
+        ReceiverCatalog.ApplyMigrations(bothExplicit, new Dictionary<string, string> { ["legacy"] = "target" }, "target");
+        migrated = bothExplicit.Options("target");
+        Assert.Equal(("alac", "buffered", "ntp"), (migrated.Codec, migrated.Transport, migrated.Timing));
+        Assert.False(bothExplicit.Receivers.ContainsKey("legacy"));
+    }
+
+    [Fact]
+    public void IdentityMigration_keeps_automatic_profile_when_every_row_is_automatic()
+    {
+        var settings = new AppSettings();
+        settings.Options("target");
+        settings.Options("legacy").SampleRate = "48000";
+        ReceiverCatalog.ApplyMigrations(settings, new Dictionary<string, string> { ["legacy"] = "target" }, "target");
+        var migrated = settings.Options("target");
+        Assert.Equal(("auto", "auto", "auto"), (migrated.Codec, migrated.Transport, migrated.Timing));
+        Assert.Equal("48000", migrated.SampleRate);
+        Assert.False(settings.Receivers.ContainsKey("legacy"));
+    }
+
     [Theory]
     [InlineData(null, null, "a-raop", 60)]
     [InlineData(null, "z-airplay", "z-airplay", 80)]

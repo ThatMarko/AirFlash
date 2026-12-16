@@ -84,6 +84,33 @@ public sealed class SettingsRecoveryTests
     }
 
     [Fact]
+    public void MixedCaseSchemaOneConfigurationMigratesAndKeepsBytePreservation()
+    {
+        using var fixture = new Fixture();
+        var original = Encoding.UTF8.GetBytes("""{"SCHEMA_VERSION":1,"Master_Volume":39,"Capture_Mode":"virtual","Virtual_Output_Device":"Old endpoint","Custom_Buffer_Ms":4000,"Receivers":{"one":{"Auto_Connect":false,"Custom_Buffer_Ms":5000}},"extra_option":"你好"}""");
+        File.WriteAllBytes(fixture.Path, original);
+        var store = new SettingsStore(fixture.Path);
+        var settings = store.Load();
+        Assert.Null(settings.Validate());
+        Assert.Equal(5, settings.SchemaVersion);
+        Assert.Equal(39, settings.MasterVolume);
+        Assert.Equal("endpoint", settings.CaptureMode);
+        Assert.Equal("Old endpoint", settings.CaptureEndpoint);
+        Assert.Equal(2000, settings.CustomBufferMs);
+        Assert.Null(settings.ReadOptions("one").AutoConnect);
+        Assert.Equal(2000, settings.ReadOptions("one").CustomBufferMs);
+        Assert.Equal("你好", settings.Extra!["extra_option"].GetString());
+        Assert.Equal(original, File.ReadAllBytes(fixture.Path));
+        Assert.Null(store.LoadWarning);
+        store.Save(settings);
+        Assert.Equal(original, File.ReadAllBytes(fixture.Path + ".pre-wpf.bak"));
+        var reloaded = new SettingsStore(fixture.Path);
+        Assert.Null(reloaded.Load().Validate());
+        Assert.Null(reloaded.LoadWarning);
+        fixture.AssertNoTemps();
+    }
+
+    [Fact]
     public void MissingConfigurationUsesDefaultsWithoutCreatingARecoveryBackup()
     {
         using var fixture = new Fixture();

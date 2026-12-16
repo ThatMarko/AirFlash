@@ -46,6 +46,23 @@ public sealed class ForcedLatencySettingsTests
     }
 
     [Fact]
+    public void NestedReceiverAdaptiveModeNormalizesThroughMixedCaseKeys()
+    {
+        using var fixture = new Fixture();
+        File.WriteAllText(fixture.Path, """{"schema_version":5,"Receivers":{"a":{"LATENCY_MODE":"ADAPTIVE"},"b":{"Latency_Mode":"buffered"}}}""");
+        for (var pass = 0; pass < 3; pass++)
+        {
+            var store = new SettingsStore(fixture.Path);
+            var settings = store.Load();
+            Assert.Equal("normal", settings.LatencyMode);
+            Assert.Equal("normal", settings.ReadOptions("a").LatencyMode);
+            Assert.Equal("buffered", settings.ReadOptions("b").LatencyMode);
+            Assert.False(settings.ForceLatency);
+            store.Save(settings);
+        }
+    }
+
+    [Fact]
     public void SavingAProgrammaticAdaptiveValueNormalizesIt()
     {
         using var fixture = new Fixture();

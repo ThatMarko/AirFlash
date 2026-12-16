@@ -79,6 +79,18 @@ public static class ReceiverCatalog
 
     private static string NormalizeEndpoint(string id) => ReceiverIdentity.TryEndpoint(id, out var host, out var port) ? ReceiverIdentity.Endpoint(host, port) : id;
 
+    // Prefer the highest-priority row that carries any explicit profile field so a
+    // migrated alias cannot lose the user's codec/transport/timing triple.
+    private static (string Codec, string Transport, string Timing) MergeProfile(ReceiverOptions[] ordered)
+    {
+        static bool Explicit(string? value)
+            => !string.IsNullOrWhiteSpace(value) && !value.Equals("auto", StringComparison.OrdinalIgnoreCase);
+        var selected = ordered.FirstOrDefault(o => Explicit(o.Codec) || Explicit(o.Transport) || Explicit(o.Timing));
+        return selected is null
+            ? (ordered[0].Codec, ordered[0].Transport, ordered[0].Timing)
+            : (selected.Codec, selected.Transport, selected.Timing);
+    }
+
     public static void ApplyMigrations(AppSettings settings, IReadOnlyDictionary<string, string> migrations, string? activeId = null)
     {
         var manual = settings.ManualReceivers.Select(r => r.Id).ToHashSet(StringComparer.Ordinal);
@@ -91,6 +103,7 @@ public static class ReceiverCatalog
             if (keys.Length > 0)
             {
                 var options = keys.Select(id => settings.Receivers[id]).ToArray();
+                var profile = MergeProfile(options);
                 var merged = new ReceiverOptions
                 {
                     DisplayName = options.Select(o => o.DisplayName).FirstOrDefault(name => name is not null),
@@ -98,7 +111,7 @@ public static class ReceiverCatalog
                     Volume = options.Select(o => o.Volume).FirstOrDefault(v => v.HasValue), LastVolume = options.Select(o => o.LastVolume).FirstOrDefault(v => v.HasValue), LatencyMode = options.Select(o => o.LatencyMode).FirstOrDefault(v => !string.IsNullOrWhiteSpace(v)),
                     ForceLatency = options.Select(o => o.ForceLatency).FirstOrDefault(v => v.HasValue),
                     CustomBufferMs = options.Select(o => o.CustomBufferMs).FirstOrDefault(v => v.HasValue), StandbySeconds = options.Select(o => o.StandbySeconds).FirstOrDefault(v => v.HasValue)
-                    , Codec = options[0].Codec, SampleRate = options.Select(o => o.SampleRate).FirstOrDefault(v => v is not null), Transport = options[0].Transport, Timing = options[0].Timing
+                    , Codec = profile.Codec, SampleRate = options.Select(o => o.SampleRate).FirstOrDefault(v => v is not null), Transport = profile.Transport, Timing = profile.Timing
                 };
                 settings.Options(group.Key).CopyFrom(merged);
                 foreach (var key in keys.Where(k => k != group.Key)) settings.Receivers.Remove(key);

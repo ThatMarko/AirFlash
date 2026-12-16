@@ -56,17 +56,21 @@ public sealed class SettingsStore : ISettingsStore
                 {
                     if (version < 2)
                     {
-                        if (json["receivers"] is JsonObject receivers)
+                        if (GetValue(json, "receivers") is JsonObject receivers)
                             foreach (var value in receivers.Select(p => p.Value).OfType<JsonObject>())
-                                if (value["auto_connect"]?.GetValue<bool>() == false) value["auto_connect"] = null;
-                        if (json["capture_mode"]?.GetValue<string>() == "virtual")
+                                if (GetValue(value, "auto_connect") is JsonValue enabledValue
+                                    && enabledValue.TryGetValue<bool>(out var enabled) && !enabled)
+                                    SetValue(value, "auto_connect", null);
+                        if (GetValue(json, "capture_mode") is JsonValue captureValue
+                            && captureValue.TryGetValue<string>(out var captureMode) && captureMode == "virtual")
                         {
-                            json["capture_mode"] = "endpoint";
-                            json["capture_endpoint"] = json["virtual_output_device"]?.DeepClone() ?? json["capture_endpoint"]?.DeepClone();
+                            SetValue(json, "capture_mode", "endpoint");
+                            SetValue(json, "capture_endpoint",
+                                GetValue(json, "virtual_output_device")?.DeepClone() ?? GetValue(json, "capture_endpoint")?.DeepClone());
                         }
                         // Only schema 1 allowed the wider legacy buffer range.
                         ClampBuffer(json);
-                        if (json["receivers"] is JsonObject items)
+                        if (GetValue(json, "receivers") is JsonObject items)
                             foreach (var value in items.Select(p => p.Value).OfType<JsonObject>()) ClampBuffer(value);
                     }
                 }
@@ -167,21 +171,37 @@ public sealed class SettingsStore : ISettingsStore
         var current = AppSettings.CurrentSchemaVersion.ToString(System.Globalization.CultureInfo.InvariantCulture);
         return token.Length > current.Length || token.Length == current.Length && string.CompareOrdinal(token, current) > 0;
     }
+    // Last matching property in document order mirrors case-insensitive deserialization.
+    private static string? FindKey(JsonObject owner, string canonical)
+        => owner.Select(pair => pair.Key)
+            .LastOrDefault(key => key.Equals(canonical, StringComparison.OrdinalIgnoreCase));
+
+    private static JsonNode? GetValue(JsonObject owner, string canonical)
+        => FindKey(owner, canonical) is { } key ? owner[key] : null;
+
+    private static void SetValue(JsonObject owner, string canonical, JsonNode? value)
+    {
+        foreach (var key in owner.Select(pair => pair.Key)
+            .Where(key => key.Equals(canonical, StringComparison.OrdinalIgnoreCase)).ToArray())
+            owner.Remove(key);
+        owner[canonical] = value;
+    }
+
     private static void ClampBuffer(JsonObject json)
     {
-        if (json["custom_buffer_ms"] is JsonValue value && value.TryGetValue<int>(out var ms)) json["custom_buffer_ms"] = Math.Clamp(ms, 0, 2000);
+        if (GetValue(json, "custom_buffer_ms") is JsonValue value && value.TryGetValue<int>(out var ms))
+            SetValue(json, "custom_buffer_ms", Math.Clamp(ms, 0, 2000));
     }
     private static void NormalizeLatencyModes(JsonObject json)
     {
         static void Normalize(JsonObject owner)
         {
-            var key = owner.Select(pair => pair.Key).FirstOrDefault(k => k.Equals("latency_mode", StringComparison.OrdinalIgnoreCase));
-            if (key is not null && owner[key] is JsonValue value && value.TryGetValue<string>(out var mode)
+            if (GetValue(owner, "latency_mode") is JsonValue value && value.TryGetValue<string>(out var mode)
                 && mode.Equals(LatencyPolicy.Mode, StringComparison.OrdinalIgnoreCase))
-                owner[key] = "normal";
+                SetValue(owner, "latency_mode", "normal");
         }
         Normalize(json);
-        if (json["receivers"] is JsonObject receivers)
+        if (GetValue(json, "receivers") is JsonObject receivers)
             foreach (var receiver in receivers.Select(pair => pair.Value).OfType<JsonObject>()) Normalize(receiver);
     }
     public void Save(AppSettings settings) { lock (_gate) SaveLocked(settings); }
