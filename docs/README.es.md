@@ -41,8 +41,10 @@ o una herramienta similar, y enruta el audio que deseas transmitir hacia ese dis
 
 - Transmite el audio del sistema de Windows al HomePod mediante AirPlay 2.
 - Admite reproducción sincronizada en pares estéreo de dos HomePods existentes.
-- Añade grupos estéreo por software experimentales de dos receptores, volumen de hardware independiente,
-  perfiles PCM/ALAC y UDP/TCP por receptor, y transiciones de continuidad de 5 ms.
+- Añade grupos por software: pares estéreo de dos receptores y grupos multihabitación (al menos dos
+  receptores) con reproducción sincronizada, desplazamientos de sincronización por receptor,
+  volumen de hardware independiente, perfiles PCM/ALAC y UDP/TCP por receptor, y transiciones
+  de continuidad de 5 ms.
 - Ofrece detección automática de dispositivos, emparejamiento con PIN y configuración manual de dispositivos.
 - Permite filtrar la detección de dispositivos seleccionando un adaptador de red en Configuración.
 - Incluye modos de latencia seleccionables, funcionamiento en la bandeja del sistema, restauración del silencio,
@@ -54,7 +56,7 @@ o una herramienta similar, y enruta el audio que deseas transmitir hacia ese dis
 
 ## Plan de características
 
-Consulta [continuidad de audio y esquema v4](audio-stereo-v3.md) para detalles de configuración, protocolo,
+Consulta [continuidad de audio y esquema v5](audio-stereo-v3.md) para detalles de configuración, protocolo,
 resultados de simulación y la aceptación restante de hardware. La reproducción y sincronización acústica
 en Samsung, Mac y marcas mixtas no han sido certificadas por esta implementación.
 
@@ -78,12 +80,12 @@ prefiere un perfil compatible de 44.1 kHz y luego 48 kHz. Su etiqueta muestra la
 antes de la reproducción y la selección negociada durante ella; los cambios no aplicados continúan
 mostrando predicciones. Los receptores desconectados o no detectados ofrecen Automático y conservan
 los ajustes explícitos existentes como pendientes de verificación. Los pares estéreo nativos utilizan
-las capacidades comunes de sus miembros. Los grupos estéreo por software controlan la frecuencia
-de muestreo común de ambos miembros y usan 44.1 kHz de forma predeterminada.
+las capacidades comunes de sus miembros. Los grupos estéreo por software y los grupos multihabitación controlan la frecuencia
+de muestreo común de todos sus miembros y usan 44.1 kHz de forma predeterminada.
 
 El **Modo de latencia global** del panel de control modifica el valor predeterminado compartido. Mientras
 el receptor actual en conexión, reproducción o espera utilice un modo de latencia independiente,
-incluido cualquiera de los miembros de un par estéreo por software, el control se deshabilita y remite a
+incluido cualquier miembro de un grupo estéreo por software o multihabitación, el control se deshabilita y remite a
 **Configuración > Receptores**. Al detener la reproducción se restablece; el valor predeterminado global
 permanece editable en Configuración.
 
@@ -122,6 +124,8 @@ desactiva el inicio al iniciar sesión, elimina `config.json` y `native-credenti
 valores predeterminados. Los cambios no guardados se descartan; los registros y cachés del motor se conservan.
 El esquema v4 elimina la frecuencia de muestreo global: las frecuencias heredadas de v1–v3 pasan a ser
 Automático, mientras que las frecuencias explícitas de receptores y grupos por software se conservan.
+El esquema v5 añade la marca de migración de grupos mixtos; el archivo permanece en el esquema v4 hasta
+completar la comprobación única y después pasa al esquema v5.
 
 En **Configuración > Captura de audio**, **Dispositivo de audio específico** enumera los dispositivos activos de
 reproducción y grabación con su tipo correspondiente. Para Voicemeeter, selecciona el dispositivo de grabación

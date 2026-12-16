@@ -41,9 +41,9 @@ or a similar tool, and route the audio you want to stream to that endpoint.
 
 - Streams Windows system audio to HomePod over AirPlay 2.
 - Supports synchronized playback on existing two-device HomePod stereo pairs.
-- Adds software groups: two-receiver stereo pairs and multi-room groups (3+ receivers) with
-  synchronized playback, per-receiver synchronization offsets, independent hardware volume,
-  per-receiver PCM/ALAC and UDP/TCP profiles, and 5 ms continuity transitions.
+- Adds software groups: two-receiver stereo pairs and multi-room groups (at least two
+  receivers) with synchronized playback, per-receiver synchronization offsets, independent
+  hardware volume, per-receiver PCM/ALAC and UDP/TCP profiles, and 5 ms continuity transitions.
 - Offers automatic device discovery, PIN pairing, and manual device setup.
 - Lets you filter device discovery by selecting a network adapter in Settings.
 - Includes selectable latency modes, tray operation, mute restoration,
@@ -55,7 +55,7 @@ or a similar tool, and route the audio you want to stream to that endpoint.
 
 ## Feature plan
 
-See [audio continuity and schema v4](docs/audio-stereo-v3.md) for setup, protocol details,
+See [audio continuity and schema v5](docs/audio-stereo-v3.md) for setup, protocol details,
 simulation results and remaining hardware acceptance. Samsung, Mac and mixed-brand
 playback and acoustic synchronization have not been qualified by this implementation.
 See [audio quality: what the signal passes through](docs/AUDIO-QUALITY-CHAIN.md) for the
@@ -87,7 +87,7 @@ speakers into Stereo (L/R) pairs or Multi-Room groups with custom per-speaker of
 
 The control panel's **Global latency mode** changes the shared default. While the
 current connecting, playing, or standby receiver uses an independent latency mode,
-including either software stereo member, the control is disabled and points to
+including any member of a software stereo or multi-room group, the control is disabled and points to
 **Settings > Receivers**. Stopping playback restores it; the global default remains
 editable in Settings.
 
@@ -127,6 +127,8 @@ disables startup at login, deletes `config.json` and `native-credentials`, and r
 with defaults. Unsaved edits are discarded; logs and engine caches are retained.
 Schema v4 removes the global sample rate: v1–v3 inherited rates become Automatic,
 while explicit receiver and software group rates are preserved.
+Schema v5 adds the mixed-group migration marker; a schema-4 file stays at v4 while the
+one-time check is pending and advances to v5 once the check completes.
 
 In **Settings > Audio capture**, **Specific audio endpoint** lists active playback
 and recording devices with their type. For Voicemeeter, select the recording
