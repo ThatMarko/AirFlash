@@ -851,6 +851,332 @@ public sealed class NativeDnsOperationTests
         before.AssertRestored(released: NativeDnsServiceApi.OwnerLimit + 1);
     }
 
+    [Fact]
+    public void BrowseCopiesSrvTxtAndAToCompleteRecordForUnicodeInstance()
+    {
+        using var calls = new FakeNativeCalls();
+        var before = Counters.Read();
+        var events = new List<DnsAnnouncement>();
+        var failures = new List<string>();
+        var operation = new NativeDnsServiceApi(calls).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.CallbackFailed += failures.Add;
+        operation.Start();
+        const string instance = "Гостиная._airplay._tcp.local";
+        var records = calls.Records(list => list
+            .Ptr(instance, 120)
+            .Srv(instance, "speaker.local.", 7000, priority: 1, weight: 2)
+            .Txt(instance, ["deviceid=synthetic-device", "gpn=Гостиная", "note=a=b"])
+            .A("speaker.local.", [192, 0, 2, 10]));
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), records, calls);
+
+        var announcement = Assert.Single(events);
+        Assert.Equal(instance, announcement.Name);
+        Assert.Equal(120u, announcement.Ttl);
+        Assert.True(announcement.AdvertisementUpdate);
+        var record = Assert.IsType<ServiceRecord>(announcement.Record);
+        Assert.Equal(instance, record.Instance);
+        Assert.Equal(Type, record.ServiceType);
+        Assert.Equal("192.0.2.10", record.Address);
+        Assert.Equal(7000, record.Port);
+        Assert.Equal("synthetic-device", record.Txt["DEVICEID"]);
+        Assert.Equal("Гостиная", record.Txt["GPN"]);
+        Assert.Equal("a=b", record.Txt["NOTE"]);
+        Assert.Empty(failures);
+        Assert.Equal(1, calls.FreeRecordCalls);
+        Assert.False(operation.IsSettled);
+        calls.SettleTestBoundary();
+        before.AssertRestored(released: 1);
+    }
+
+    [Fact]
+    public void BrowseMatchesOwnersCaseInsensitivelyAndAcrossTrailingDots()
+    {
+        using var calls = new FakeNativeCalls();
+        var before = Counters.Read();
+        var events = new List<DnsAnnouncement>();
+        var operation = new NativeDnsServiceApi(calls).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.Start();
+        const string instance = "Café._airplay._tcp.local";
+        const string owner = "CAFÉ._AIRPLAY._TCP.LOCAL.";
+        var records = calls.Records(list => list
+            .Ptr(instance, 90)
+            .Srv(owner, "HOST.local.", 7001)
+            .Txt(owner, ["deviceid=synthetic-cafe", "gpn=Rußland"])
+            .A("host.local", [192, 0, 2, 11]));
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), records, calls);
+
+        var announcement = Assert.Single(events);
+        Assert.Equal(instance, announcement.Name);
+        Assert.Equal(instance, announcement.Record?.Instance);
+        Assert.Equal(Type, announcement.Record?.ServiceType);
+        Assert.Equal("192.0.2.11", announcement.Record?.Address);
+        Assert.Equal(7001, announcement.Record?.Port);
+        Assert.Equal("synthetic-cafe", announcement.Record?.Txt["deviceid"]);
+        Assert.Equal("Rußland", announcement.Record?.Txt["gpn"]);
+        Assert.Equal(1, calls.FreeRecordCalls);
+        calls.SettleTestBoundary();
+        before.AssertRestored(released: 1);
+    }
+
+    [Fact]
+    public void BrowseSelectsDeterministicSrvRankAndFirstAInRecordOrder()
+    {
+        using var calls = new FakeNativeCalls();
+        var before = Counters.Read();
+        var events = new List<DnsAnnouncement>();
+        var operation = new NativeDnsServiceApi(calls).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.Start();
+        var records = calls.Records(list => list
+            .Ptr(Name, 120)
+            .Srv(Name, "alpha.local.", 7000, priority: 2, weight: 1)
+            .Srv(Name, "gamma.local.", 9000, priority: 1, weight: 5)
+            .Srv(Name, "beta.local.", 8000, priority: 1, weight: 5)
+            .Txt(Name, ["deviceid=synthetic-rank"])
+            .A("alpha.local.", [192, 0, 2, 30])
+            .A("beta.local.", [192, 0, 2, 20])
+            .A("beta.local.", [192, 0, 2, 21])
+            .A("gamma.local.", [192, 0, 2, 40]));
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), records, calls);
+
+        var record = Assert.IsType<ServiceRecord>(Assert.Single(events).Record);
+        Assert.Equal("192.0.2.20", record.Address);
+        Assert.Equal(8000, record.Port);
+        Assert.Equal(1, calls.FreeRecordCalls);
+        calls.SettleTestBoundary();
+        before.AssertRestored(released: 1);
+    }
+
+    [Fact]
+    public void BrowseAccumulatesSrvTxtAAcrossCallbacksAndEmitsResolutionOnlyUpdate()
+    {
+        using var calls = new FakeNativeCalls();
+        var before = Counters.Read();
+        var events = new List<DnsAnnouncement>();
+        const string instance = "Гостиная._airplay._tcp.local";
+        var api = new NativeDnsServiceApi(calls);
+        var operation = api.CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.Start();
+
+        var metadata = calls.Records(list => list
+            .Srv(instance, "speaker.local.", 7000)
+            .Txt(instance, ["deviceid=synthetic-device", "gpn=Гостиная"])
+            .A("speaker.local.", [192, 0, 2, 10]));
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), metadata, calls);
+        Assert.Empty(events);
+
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), calls.Records(list => list.Ptr(instance, 120)), calls);
+        var initial = Assert.Single(events);
+        Assert.Equal(instance, initial.Name);
+        Assert.True(initial.AdvertisementUpdate);
+        Assert.Equal("192.0.2.10", initial.Record?.Address);
+
+        events.Clear();
+        var changed = calls.Records(list => list.Txt(instance, ["deviceid=synthetic-device", "gpn=Кухня"]));
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), changed, calls);
+        var update = Assert.Single(events);
+        Assert.Equal(instance, update.Name);
+        Assert.Equal(0u, update.Ttl);
+        Assert.False(update.AdvertisementUpdate);
+        Assert.Equal("Кухня", update.Record?.Txt["gpn"]);
+        Assert.Equal("192.0.2.10", update.Record?.Address);
+
+        var reverse = api.CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        reverse.Start();
+        events.Clear();
+        const string reverseInstance = "Спальня._airplay._tcp.local";
+        NativeDnsServiceApi.DispatchBrowse(0, new(reverse.Token), calls.Records(list => list.Ptr(reverseInstance, 120)), calls);
+        var ptrOnly = Assert.Single(events);
+        Assert.Null(ptrOnly.Record);
+        Assert.True(ptrOnly.AdvertisementUpdate);
+        events.Clear();
+        var reverseMetadata = calls.Records(list => list
+            .Srv(reverseInstance, "speaker2.local.", 7002)
+            .Txt(reverseInstance, ["deviceid=synthetic-reverse"])
+            .A("speaker2.local.", [192, 0, 2, 12]));
+        NativeDnsServiceApi.DispatchBrowse(0, new(reverse.Token), reverseMetadata, calls);
+        var resolved = Assert.Single(events);
+        Assert.Equal(reverseInstance, resolved.Name);
+        Assert.Equal(0u, resolved.Ttl);
+        Assert.False(resolved.AdvertisementUpdate);
+        Assert.Equal("192.0.2.12", resolved.Record?.Address);
+        Assert.Equal(7002, resolved.Record?.Port);
+        Assert.Equal(5, calls.FreeRecordCalls);
+        calls.SettleTestBoundary();
+        before.AssertRestored(released: 2);
+    }
+
+    [Fact]
+    public void BrowseRejectsMalformedRecordsWithoutThrowingOrLeaking()
+    {
+        var invalidOnly = new (string Label, Action<FakeNativeCalls.RecordList> Build)[]
+        {
+            ("truncated PTR", list => list.Ptr(Name, 120, dataLength: 7)),
+            ("null PTR target", list => list.Ptr(null, 120)),
+            ("empty PTR target", list => list.Ptr("", 120)),
+            ("non-matching PTR suffix", list => list.Ptr("Office._http._tcp.local", 120)),
+            ("oversized PTR name", list => list.Ptr(new string('a', 1005) + "._airplay._tcp.local", 120)),
+            ("lone surrogate PTR", list => list.Ptr("Bad\uD800._airplay._tcp.local", 120)),
+            ("unknown wType", list => list.Raw(99, 16))
+        };
+        foreach (var testCase in invalidOnly) AssertBrowseRejects(testCase.Label, testCase.Build, expectPtr: false);
+
+        var componentMalformed = new (string Label, Action<FakeNativeCalls.RecordList> Build)[]
+        {
+            ("truncated SRV", list => list.Ptr(Name, 120).Srv(Name, "speaker.local.", 7000, dataLength: 15)),
+            ("null SRV target", list => list.Ptr(Name, 120).Srv(Name, null, 7000)),
+            ("empty SRV target", list => list.Ptr(Name, 120).Srv(Name, "", 7000)),
+            ("zero SRV port", list => list.Ptr(Name, 120).Srv(Name, "speaker.local.", 0)),
+            ("null SRV owner", list => list.Ptr(Name, 120).Srv(null, "speaker.local.", 7000)),
+            ("truncated TXT", list => list.Ptr(Name, 120).Txt(Name, ["a=b"], dataLength: 15)),
+            ("null TXT array", list => list.Ptr(Name, 120).Txt(Name, ["a=b"], nullArray: true)),
+            ("null TXT string", list => list.Ptr(Name, 120).Txt(Name, [null, "a=b"])),
+            ("TXT count over limit", list => list.Ptr(Name, 120).Txt(Name, ["a=b"], count: 257)),
+            ("TXT string over limit", list => list.Ptr(Name, 120).Txt(Name, [new string('x', 4097)])),
+            ("TXT total over limit", list => list.Ptr(Name, 120).Txt(Name,
+                Enumerable.Range(0, 17).Select(index => (char)('a' + index) + new string('x', 4000)).ToArray())),
+            ("duplicate TXT keys", list => list.Ptr(Name, 120).Txt(Name, ["deviceid=a", "DEVICEID=b"])),
+            ("empty TXT key", list => list.Ptr(Name, 120).Txt(Name, ["=value"])),
+            ("lone surrogate TXT", list => list.Ptr(Name, 120).Txt(Name, ["deviceid=bad\uD800"])),
+            ("truncated A", list => list.Ptr(Name, 120).A("speaker.local.", [192, 0, 2, 10], dataLength: 3)),
+            ("null A owner", list => list.Ptr(Name, 120).A(null, [192, 0, 2, 10])),
+            ("missing matching A", list => list.Ptr(Name, 120)
+                .Srv(Name, "speaker.local.", 7000)
+                .Txt(Name, ["deviceid=synthetic-device"])
+                .A("other.local.", [192, 0, 2, 10]))
+        };
+        foreach (var testCase in componentMalformed) AssertBrowseRejects(testCase.Label, testCase.Build, expectPtr: true);
+    }
+
+    [Fact]
+    public void BrowseCapsNativeRecordWalkAndStopsCyclesWithoutLeaking()
+    {
+        using var calls = new FakeNativeCalls();
+        var before = Counters.Read();
+        var events = new List<DnsAnnouncement>();
+        var operation = new NativeDnsServiceApi(calls).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.Start();
+        var cycle = calls.Records(list =>
+        {
+            list.Ptr(Name, 120).Ptr("Other._airplay._tcp.local", 120);
+        }, cycle: true);
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), cycle, calls);
+        Assert.Equal(2, events.Count);
+        Assert.Equal(1, calls.FreeRecordCalls);
+
+        events.Clear();
+        var capped = calls.Records(list =>
+        {
+            for (var index = 0; index < DnsBrowseLimits.MaximumNativeRecords; ++index) list.Raw(99, 0);
+            list.Ptr(Name, 120);
+        });
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), capped, calls);
+        Assert.Empty(events);
+        Assert.Equal(2, calls.FreeRecordCalls);
+        calls.SettleTestBoundary();
+        before.AssertRestored(released: 1);
+    }
+
+    [Theory]
+    [InlineData("srv")]
+    [InlineData("txt")]
+    [InlineData("a")]
+    public void BrowseTtlZeroComponentClearsPreviouslySynthesizedRecord(string component)
+    {
+        using var calls = new FakeNativeCalls();
+        var before = Counters.Read();
+        var events = new List<DnsAnnouncement>();
+        var operation = new NativeDnsServiceApi(calls).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.Start();
+        var complete = calls.Records(list => list
+            .Ptr(Name, 120)
+            .Srv(Name, "speaker.local.", 7000)
+            .Txt(Name, ["deviceid=synthetic-device"])
+            .A("speaker.local.", [192, 0, 2, 10]));
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), complete, calls);
+        Assert.NotNull(Assert.Single(events).Record);
+        events.Clear();
+
+        var cleared = calls.Records(list =>
+        {
+            list.Ptr(Name, 120);
+            if (component == "srv") list.Srv(Name, "speaker.local.", 7000, ttl: 0);
+            else if (component == "txt") list.Txt(Name, ["deviceid=synthetic-device"], ttl: 0);
+            else list.A("speaker.local.", [192, 0, 2, 10], ttl: 0);
+        });
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), cleared, calls);
+        var refreshed = Assert.Single(events);
+        Assert.True(refreshed.AdvertisementUpdate);
+        Assert.Equal(120u, refreshed.Ttl);
+        Assert.Null(refreshed.Record);
+        events.Clear();
+
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), calls.Records(list => list.Ptr(Name, 120)), calls);
+        var stillCleared = Assert.Single(events);
+        Assert.Null(stillCleared.Record);
+        Assert.Equal(3, calls.FreeRecordCalls);
+        calls.SettleTestBoundary();
+        before.AssertRestored(released: 1);
+    }
+
+    [Fact]
+    public void BrowseTtlZeroPtrRemovesAccumulatedComponents()
+    {
+        using var calls = new FakeNativeCalls();
+        var before = Counters.Read();
+        var events = new List<DnsAnnouncement>();
+        var operation = new NativeDnsServiceApi(calls).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.Start();
+        var complete = calls.Records(list => list
+            .Ptr(Name, 120)
+            .Srv(Name, "speaker.local.", 7000)
+            .Txt(Name, ["deviceid=synthetic-device"])
+            .A("speaker.local.", [192, 0, 2, 10]));
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), complete, calls);
+        Assert.NotNull(Assert.Single(events).Record);
+        events.Clear();
+
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), calls.Records(list => list.Ptr(Name, 0)), calls);
+        var goodbye = Assert.Single(events);
+        Assert.Equal(Name, goodbye.Name);
+        Assert.Equal(0u, goodbye.Ttl);
+        Assert.Null(goodbye.Record);
+        Assert.True(goodbye.AdvertisementUpdate);
+        events.Clear();
+
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), calls.Records(list => list.Ptr(Name, 120)), calls);
+        Assert.Null(Assert.Single(events).Record);
+        Assert.Equal(3, calls.FreeRecordCalls);
+        calls.SettleTestBoundary();
+        before.AssertRestored(released: 1);
+    }
+
+    private static void AssertBrowseRejects(string label, Action<FakeNativeCalls.RecordList> build, bool expectPtr)
+    {
+        using var calls = new FakeNativeCalls();
+        var before = Counters.Read();
+        var events = new List<DnsAnnouncement>();
+        var failures = new List<string>();
+        var operation = new NativeDnsServiceApi(calls).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.CallbackFailed += failures.Add;
+        operation.Start();
+        var records = calls.Records(build);
+        var exception = Record.Exception(() => NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), records, calls));
+        Assert.True(exception is null, label + ": " + exception);
+        Assert.Empty(failures);
+        Assert.Equal(1, calls.FreeRecordCalls);
+        if (expectPtr)
+        {
+            var announcement = Assert.Single(events);
+            Assert.Equal(Name, announcement.Name);
+            Assert.Null(announcement.Record);
+            Assert.True(announcement.AdvertisementUpdate);
+        }
+        else Assert.Empty(events);
+        Assert.False(operation.IsSettled);
+        calls.SettleTestBoundary();
+        before.AssertRestored(released: 1);
+    }
+
     private readonly record struct Counters(int Owners, long Buffers, long Released)
     {
         public static Counters Read() => new(NativeDnsServiceApi.CurrentOwnerCount, NativeDnsServiceApi.AllocatedBufferCount, NativeDnsServiceApi.ReleasedOwnerCount);
@@ -956,10 +1282,85 @@ public sealed class NativeDnsOperationTests
             var text = Marshal.StringToHGlobalUni(name); buffers.Add(text);
             Marshal.WriteIntPtr(result, cycle ? result : IntPtr.Zero);
             Marshal.WriteInt16(result, 16, 12);
+            Marshal.WriteInt16(result, 18, 8);
             Marshal.WriteInt32(result, 24, unchecked((int)ttl));
             Marshal.WriteIntPtr(result, 32, text);
             _results[result] = buffers;
             return result;
+        }
+        public IntPtr Records(Action<RecordList> configure, bool cycle = false)
+        {
+            var list = new RecordList();
+            configure(list);
+            var head = list.Build(cycle);
+            if (head != IntPtr.Zero) _results[head] = list.Buffers;
+            return head;
+        }
+        public sealed class RecordList
+        {
+            private readonly List<IntPtr> _buffers = [];
+            private readonly List<IntPtr> _records = [];
+            public List<IntPtr> Buffers => _buffers;
+            public RecordList Ptr(string? name, uint ttl, ushort? dataLength = null, bool cycle = false)
+            {
+                var record = AllocateRecord(40, 12, dataLength ?? 8, null, ttl);
+                if (name is not null) Marshal.WriteIntPtr(record, 32, AllocateString(name));
+                if (cycle) Marshal.WriteIntPtr(record, 0, record);
+                return this;
+            }
+            public RecordList Srv(string? owner, string? target, ushort port, uint ttl = 120, ushort priority = 0, ushort weight = 0, ushort? dataLength = null)
+            {
+                var record = AllocateRecord(48, 33, dataLength ?? 16, owner, ttl);
+                if (target is not null) Marshal.WriteIntPtr(record, 32, AllocateString(target));
+                Marshal.WriteInt16(record, 40, unchecked((short)priority));
+                Marshal.WriteInt16(record, 42, unchecked((short)weight));
+                Marshal.WriteInt16(record, 44, unchecked((short)port));
+                return this;
+            }
+            public RecordList Txt(string? owner, string?[] strings, uint ttl = 120, ushort? dataLength = null, bool nullArray = false, uint? count = null)
+            {
+                var actualCount = count ?? (uint)strings.Length;
+                var record = AllocateRecord(48, 16, dataLength ?? 16, owner, ttl);
+                Marshal.WriteInt32(record, 32, unchecked((int)actualCount));
+                if (nullArray) return this;
+                var arrayCount = Math.Max((int)Math.Min(actualCount, 512u), strings.Length);
+                var array = Allocate(arrayCount * IntPtr.Size);
+                for (var index = 0; index < arrayCount * IntPtr.Size; index++) Marshal.WriteByte(array, index, 0);
+                for (var index = 0; index < strings.Length && index < arrayCount; index++)
+                    if (strings[index] is { } text) Marshal.WriteIntPtr(array, index * IntPtr.Size, AllocateString(text));
+                Marshal.WriteIntPtr(record, 40, array);
+                return this;
+            }
+            public RecordList A(string? owner, byte[] address, uint ttl = 120, ushort? dataLength = null)
+            {
+                var record = AllocateRecord(40, 1, dataLength ?? 4, owner, ttl);
+                Marshal.Copy(address, 0, IntPtr.Add(record, 32), Math.Min(address.Length, 4));
+                return this;
+            }
+            public RecordList Raw(ushort type, ushort dataLength)
+            {
+                AllocateRecord(40, type, dataLength, null, 120);
+                return this;
+            }
+            private IntPtr AllocateRecord(int bytes, ushort type, ushort dataLength, string? owner, uint ttl)
+            {
+                var record = Allocate(bytes);
+                for (var index = 0; index < bytes; index++) Marshal.WriteByte(record, index, 0);
+                if (owner is not null) Marshal.WriteIntPtr(record, 8, AllocateString(owner));
+                Marshal.WriteInt16(record, 16, unchecked((short)type));
+                Marshal.WriteInt16(record, 18, unchecked((short)dataLength));
+                Marshal.WriteInt32(record, 24, unchecked((int)ttl));
+                _records.Add(record);
+                return record;
+            }
+            private IntPtr Allocate(int bytes) { var result = Marshal.AllocHGlobal(bytes); _buffers.Add(result); return result; }
+            private IntPtr AllocateString(string value) { var result = Marshal.StringToHGlobalUni(value); _buffers.Add(result); return result; }
+            public IntPtr Build(bool cycle = false)
+            {
+                for (var index = 0; index < _records.Count - 1; index++) Marshal.WriteIntPtr(_records[index], 0, _records[index + 1]);
+                if (_records.Count > 0 && cycle) Marshal.WriteIntPtr(_records[^1], 0, _records[0]);
+                return _records.Count > 0 ? _records[0] : IntPtr.Zero;
+            }
         }
         private static IntPtr Allocate(int bytes, List<IntPtr> buffers) { var result = Marshal.AllocHGlobal(bytes); buffers.Add(result); return result; }
         public void FreeInstance(IntPtr instance) { Interlocked.Increment(ref FreeInstanceCalls); Free(instance); }

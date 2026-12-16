@@ -467,6 +467,84 @@ public sealed class ResolveProcessTests
         Assert.Equal("4294967295", ResolveChildFactory.StartInfo("AirFlash.exe", "", Request with { InterfaceIndex = uint.MaxValue }).ArgumentList[1]);
     }
     [Fact]
+    public async Task WirePreservesNonAsciiInstanceAndTxtValues()
+    {
+        const string unicodeName = "Гостиная._airplay._tcp.local";
+        var request = new ResolveRequest(unicodeName, Type, 42);
+        ResolveWire.ValidateRequest(request);
+        var record = new ServiceRecord(unicodeName, Type, "192.0.2.1", 7000,
+            new Dictionary<string, string>
+            {
+                ["deviceid"] = "synthetic-unicode", ["gpn"] = "家庭影院", ["emoji"] = "🎵", ["note"] = "a=b"
+            });
+        var options = new JsonSerializerOptions { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+        var wire = JsonSerializer.Serialize(new ResolveReply(1, 0, record), options);
+        Assert.Contains("Гостиная", wire);
+        var parsed = ResolveWire.Parse(wire, request);
+        var copied = Assert.IsType<ServiceRecord>(parsed.Record);
+        Assert.Equal(unicodeName, copied.Instance);
+        Assert.Equal("synthetic-unicode", copied.Txt["deviceid"]);
+        Assert.Equal("家庭影院", copied.Txt["GPN"]);
+        Assert.Equal("🎵", copied.Txt["emoji"]);
+        Assert.Equal("a=b", copied.Txt["note"]);
+
+        var apphost = ResolveChildFactory.StartInfo("AirFlash.exe", "", request);
+        Assert.Equal(new[] { "--dns-resolve-helper", "42", Type, unicodeName }, apphost.ArgumentList);
+        Assert.Throws<InvalidOperationException>(() => ResolveWire.ValidateRequest(request with { Name = "" }));
+        Assert.Throws<InvalidOperationException>(() => ResolveWire.ValidateRequest(request with { Name = new('x', 1025) }));
+        Assert.Throws<InvalidOperationException>(() => ResolveWire.ValidateRequest(request with { Name = unicodeName + "\0" }));
+        Assert.Throws<InvalidOperationException>(() => ResolveWire.ValidateRequest(request with { Type = "_http._tcp.local" }));
+
+        var read = await ResolveWire.ReadLineAsync(new MemoryStream(Encoding.UTF8.GetBytes(wire + "\n")));
+        Assert.Equal(wire, read);
+        await Assert.ThrowsAsync<DecoderFallbackException>(() => ResolveWire.ReadLineAsync(new MemoryStream([0xD0, 0x0A])));
+        var prefix = wire[..^1] + ",\"Padding\":\"";
+        const string suffix = "\"}";
+        var padding = ResolveWire.MaximumReplyBytes - Encoding.UTF8.GetByteCount(prefix + suffix);
+        var exact = prefix + new string('x', padding) + suffix;
+        Assert.Equal(ResolveWire.MaximumReplyBytes, Encoding.UTF8.GetByteCount(exact));
+        var accepted = await ResolveWire.ReadLineAsync(new MemoryStream(Encoding.UTF8.GetBytes(exact + "\n")));
+        Assert.Equal(unicodeName, ResolveWire.Parse(accepted, request).Record?.Instance);
+        var exceeded = prefix + new string('x', padding + 1) + suffix;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => ResolveWire.ReadLineAsync(new MemoryStream(Encoding.UTF8.GetBytes(exceeded + "\n"))));
+        Assert.Throws<InvalidOperationException>(() => ResolveWire.Parse(exceeded, request));
+    }
+
+    [Fact]
+    public void HostSelectionWithUnicodeNamePreservesArgumentsForApphostAndDotnet()
+    {
+        const string unicodeName = "Гостиная._airplay._tcp.local";
+        var request = new ResolveRequest(unicodeName, Type, 42);
+        var apphost = ResolveChildFactory.StartInfo("AirFlash.exe", "AirFlash.dll", request);
+        Assert.Equal(new[] { "--dns-resolve-helper", "42", Type, unicodeName }, apphost.ArgumentList);
+        Assert.True(apphost.CreateNoWindow);
+        Assert.False(apphost.UseShellExecute);
+        var dotnet = ResolveChildFactory.StartInfo("dotnet.exe", "AirFlash.dll", request);
+        Assert.Equal(new[] { "AirFlash.dll", "--dns-resolve-helper", "42", Type, unicodeName }, dotnet.ArgumentList);
+        Assert.Throws<InvalidOperationException>(() => ResolveChildFactory.StartInfo("dotnet.exe", "", request));
+    }
+
+    [Fact]
+    public void BrowseAnnouncementCarriesRecordThroughResolveProcessAdapter()
+    {
+        var browsers = new Browsers();
+        var api = new ResolveProcessDnsServiceApi(browsers, new NoChildren());
+        const string instance = "Гостиная._airplay._tcp.local";
+        var record = new ServiceRecord(instance, Type, "192.0.2.1", 7000,
+            new Dictionary<string, string> { ["deviceid"] = "synthetic-adapter" });
+        IReadOnlyList<DnsAnnouncement>? received = null;
+        var operation = api.CreateBrowse(Type, 17, (_, announcements) => received = announcements);
+        operation.Start();
+        var announcement = new DnsAnnouncement(instance, 120, record);
+        browsers.All.Single().AnnounceRecords(announcement);
+        Assert.NotNull(received);
+        var forwarded = Assert.Single(received!);
+        Assert.Equal(announcement, forwarded);
+        Assert.Same(record, forwarded.Record);
+        operation.Cancel();
+    }
+
+    [Fact]
     public void HostSelectionForwardsActualAppAssemblyOnlyForDotnetAndPreservesInterface()
     {
         var apphost = ResolveChildFactory.StartInfo("AirFlash.exe", "AirFlash.dll", Request);
@@ -512,6 +590,10 @@ public sealed class ResolveProcessTests
     {
         public IDnsServiceOperation CreateBrowse(string type, uint index, Action<uint, IReadOnlyList<DnsAnnouncement>> callback) => throw new NotSupportedException();
         public IDnsServiceOperation CreateResolve(string name, string type, uint index, Action<uint, ServiceRecord?> callback) => throw new NotSupportedException();
+    }
+    private sealed class NoChildren : IResolveChildFactory
+    {
+        public IResolveChild Create(ResolveRequest request) => throw new InvalidOperationException("Browse must not create a resolve child.");
     }
     private sealed class Factory : IResolveChildFactory
     {
@@ -585,6 +667,7 @@ public sealed class ResolveProcessTests
             public uint Cancel() { if (!IsSettled) { Cancellations++; IsSettled = true; Settled?.Invoke(); } return 0; }
             public void Announce(params string[] names) => callback(0,
                 (names.Length == 0 ? [ResolveProcessTests.Name] : names).Select(name => new DnsAnnouncement(name, 120)).ToArray());
+            public void AnnounceRecords(params DnsAnnouncement[] announcements) => callback(0, announcements);
             public void Withdraw(string name) => callback(0, [new(name, 0)]);
         }
     }

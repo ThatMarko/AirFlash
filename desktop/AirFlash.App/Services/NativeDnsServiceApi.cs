@@ -113,6 +113,8 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
         private Action<uint, IReadOnlyList<DnsAnnouncement>>? _browse;
         private Action<uint, ServiceRecord?>? _resolve;
         private IntPtr _name, _request, _cancel;
+        private readonly Dictionary<string, BrowseInstanceState> _browseInstances = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, BrowseAddress> _browseAddresses = new(StringComparer.OrdinalIgnoreCase);
         private bool _startInvoked, _startReturned, _cancelRequested, _cancelIssued, _cancelScheduled, _terminal, _released;
         private int _activeCalls, _activeCallbacks;
         private Task _cancellationWorker = Task.CompletedTask;
@@ -192,6 +194,7 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
             lock (_gate)
             {
                 _cancelRequested = true; _browse = null; _resolve = null;
+                _browseInstances.Clear(); _browseAddresses.Clear();
                 if (_released) return 0;
                 if (!_startInvoked) { _terminal = true; settled = ReleaseIfSafe(); }
                 // The native cancel handle is written by Start. An inline callback may
@@ -325,8 +328,13 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
             {
                 if (!entered) return;
                 Action<uint, IReadOnlyList<DnsAnnouncement>>? callback;
-                lock (_gate) callback = _browse;
-                if (callback is not null) callback(status, status == 0 ? ReadRecords(records) : Array.Empty<DnsAnnouncement>());
+                IReadOnlyList<DnsAnnouncement> announcements = Array.Empty<DnsAnnouncement>();
+                lock (_gate)
+                {
+                    callback = _browse;
+                    if (callback is not null && status == 0) announcements = ReadRecords(records);
+                }
+                if (callback is not null) callback(status, announcements);
             }
             catch (Exception error) { NotifyFailure(CallbackFailed, error.Message); }
             finally
@@ -353,19 +361,299 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
             return new(Name, _type, new IPAddress(address).ToString(), info.Port, txt);
         }
 
-        private static IReadOnlyList<DnsAnnouncement> ReadRecords(IntPtr records)
+        private IReadOnlyList<DnsAnnouncement> ReadRecords(IntPtr records)
+            => MergeBrowseFrame(ParseBrowseFrame(records, _type));
+
+        // DNS_RECORDW x64: pNext 0, pName 8, wType 16, wDataLength 18, Flags 20,
+        // dwTtl 24, dwReserved 28, Data 32. Data: A bytes at 32; PTR pNameHost
+        // at 32; TXT dwStringCount at 32 + pStringArray at 40; SRV pNameTarget at
+        // 32 + wPriority 40, wWeight 42, wPort 44. Malformed records are skipped
+        // without throwing into the reverse P/Invoke; strings are copied before
+        // the callback returns and Browse frees the native list exactly once.
+        private static DnsBrowseFrame ParseBrowseFrame(IntPtr records, string serviceType)
         {
-            var result = new List<DnsAnnouncement>();
+            var frame = new DnsBrowseFrame();
+            var canonicalType = CanonicalDnsName(serviceType);
+            if (canonicalType is null) return frame;
+            var suffix = "." + canonicalType;
             var visited = new HashSet<IntPtr>();
-            for (var item = records; item != IntPtr.Zero && visited.Count < 1024 && visited.Add(item); item = Marshal.ReadIntPtr(item))
+            for (var item = records; item != IntPtr.Zero && visited.Count < DnsBrowseLimits.MaximumNativeRecords && visited.Add(item); item = Marshal.ReadIntPtr(item))
             {
-                if ((ushort)Marshal.ReadInt16(item, 16) != 12) continue;
-                var name = Marshal.PtrToStringUni(Marshal.ReadIntPtr(item, 32));
-                // DNS_RECORDW: flags at20, dwTtl at24, PTR union pointer at32 (x64).
-                if (!string.IsNullOrEmpty(name)) result.Add(new(name, unchecked((uint)Marshal.ReadInt32(item, 24))));
+                var type = unchecked((ushort)Marshal.ReadInt16(item, 16));
+                var dataLength = unchecked((ushort)Marshal.ReadInt16(item, 18));
+                var ttl = unchecked((uint)Marshal.ReadInt32(item, 24));
+                switch (type)
+                {
+                    case 1:
+                    {
+                        if (dataLength < 4) continue;
+                        var owner = ReadName(Marshal.ReadIntPtr(item, 8));
+                        if (owner is null) continue;
+                        if (ttl == 0)
+                        {
+                            frame.Addresses.Add(new(owner.Canonical, null));
+                            continue;
+                        }
+                        var bytes = new byte[4];
+                        Marshal.Copy(IntPtr.Add(item, 32), bytes, 0, bytes.Length);
+                        frame.Addresses.Add(new(owner.Canonical, new IPAddress(bytes).ToString()));
+                        continue;
+                    }
+                    case 12:
+                    {
+                        if (dataLength < 8) continue;
+                        var target = ReadName(Marshal.ReadIntPtr(item, 32));
+                        if (target is null) continue;
+                        if (target.Canonical.Length <= suffix.Length
+                            || !target.Canonical.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) continue;
+                        frame.Ptrs.Add(new(target.Original, ttl));
+                        continue;
+                    }
+                    case 16:
+                    {
+                        if (dataLength < 16) continue;
+                        var owner = ReadName(Marshal.ReadIntPtr(item, 8));
+                        if (owner is null) continue;
+                        if (!TryReadTxt(item, dataLength, out var txt)) continue;
+                        frame.Txts.Add(new(owner.Canonical, ttl == 0 ? null : txt));
+                        continue;
+                    }
+                    case 33:
+                    {
+                        if (dataLength < 16) continue;
+                        var owner = ReadName(Marshal.ReadIntPtr(item, 8));
+                        if (owner is null) continue;
+                        var target = ReadName(Marshal.ReadIntPtr(item, 32));
+                        if (target is null) continue;
+                        var priority = unchecked((ushort)Marshal.ReadInt16(item, 40));
+                        var weight = unchecked((ushort)Marshal.ReadInt16(item, 42));
+                        var port = unchecked((ushort)Marshal.ReadInt16(item, 44));
+                        if (port == 0) continue;
+                        frame.Srvs.Add(new(owner.Canonical, target.Canonical, priority, weight, port, ttl == 0));
+                        continue;
+                    }
+                }
             }
-            return result;
+            return frame;
         }
+
+        private static string? ReadBoundedUtf16(IntPtr pointer, int maxCodeUnits)
+        {
+            if (pointer == IntPtr.Zero) return null;
+            for (var index = 0; index <= maxCodeUnits; ++index)
+            {
+                if (Marshal.ReadInt16(pointer, index * 2) == 0)
+                    return index == 0 ? "" : Marshal.PtrToStringUni(pointer, index) ?? "";
+            }
+            return null;
+        }
+
+        private static bool IsWellFormedUtf16(string value)
+        {
+            for (var index = 0; index < value.Length; ++index)
+            {
+                var ch = value[index];
+                if (char.IsHighSurrogate(ch))
+                {
+                    if (index + 1 >= value.Length || !char.IsLowSurrogate(value[index + 1])) return false;
+                    ++index;
+                }
+                else if (char.IsLowSurrogate(ch)) return false;
+            }
+            return true;
+        }
+
+        private static string? CanonicalDnsName(string? value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length > DnsBrowseLimits.MaximumNameCodeUnits
+                || value.Contains('\0') || !IsWellFormedUtf16(value)) return null;
+            var canonical = value.TrimEnd('.');
+            return canonical.Length == 0 ? null : canonical;
+        }
+
+        private static DnsName? ReadName(IntPtr pointer)
+        {
+            var text = ReadBoundedUtf16(pointer, DnsBrowseLimits.MaximumNameCodeUnits);
+            if (string.IsNullOrEmpty(text) || !IsWellFormedUtf16(text)) return null;
+            var canonical = CanonicalDnsName(text);
+            return canonical is null ? null : new DnsName(text, canonical);
+        }
+
+        private static bool TryReadTxt(IntPtr item, int dataLength, out IReadOnlyDictionary<string, string> txt)
+        {
+            txt = null!;
+            if (dataLength < 16) return false;
+            var count = unchecked((uint)Marshal.ReadInt32(item, 32));
+            if (count > DnsBrowseLimits.MaximumTxtPairs) return false;
+            var array = Marshal.ReadIntPtr(item, 40);
+            if (array == IntPtr.Zero) return false;
+            var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var total = 0;
+            for (var index = 0; index < (int)count; ++index)
+            {
+                var pointer = Marshal.ReadIntPtr(array, index * IntPtr.Size);
+                var entry = ReadBoundedUtf16(pointer, DnsBrowseLimits.MaximumTxtStringCodeUnits);
+                if (entry is null || entry.Length > DnsBrowseLimits.MaximumTxtStringCodeUnits
+                    || entry.Contains('\0') || !IsWellFormedUtf16(entry)) return false;
+                total += entry.Length;
+                if (total > DnsBrowseLimits.MaximumTxtTotalCodeUnits) return false;
+                var separator = entry.IndexOf('=');
+                var key = separator < 0 ? entry : entry[..separator];
+                var value = separator < 0 ? "" : entry[(separator + 1)..];
+                if (key.Length == 0 || key.Length > DnsBrowseLimits.MaximumTxtStringCodeUnits
+                    || value.Length > DnsBrowseLimits.MaximumTxtStringCodeUnits) return false;
+                if (!values.TryAdd(key, value)) return false;
+            }
+            txt = values;
+            return true;
+        }
+
+        private IReadOnlyList<DnsAnnouncement> MergeBrowseFrame(DnsBrowseFrame frame)
+        {
+            var affected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var group in frame.Srvs.GroupBy(entry => entry.Owner, StringComparer.OrdinalIgnoreCase))
+            {
+                DnsSrvEntry? best = null;
+                foreach (var entry in group)
+                {
+                    if (entry.Delete) continue;
+                    if (best is null || RankSrv(entry, best) < 0) best = entry;
+                }
+                if (best is not null)
+                {
+                    var state = GetOrAddInstance(group.Key, null);
+                    if (state is null) continue;
+                    state.Srv = new BrowseSrv(best.CanonicalTarget, best.Port);
+                    affected.Add(group.Key);
+                }
+                else if (group.Any(entry => entry.Delete) && _browseInstances.TryGetValue(group.Key, out var cleared))
+                {
+                    cleared.Srv = null;
+                    affected.Add(group.Key);
+                }
+            }
+            foreach (var entry in frame.Txts)
+            {
+                if (entry.Txt is null)
+                {
+                    if (!_browseInstances.TryGetValue(entry.Owner, out var cleared)) continue;
+                    cleared.Txt = null;
+                    affected.Add(entry.Owner);
+                    continue;
+                }
+                var state = GetOrAddInstance(entry.Owner, null);
+                if (state is null) continue;
+                state.Txt = entry.Txt;
+                affected.Add(entry.Owner);
+            }
+            foreach (var group in frame.Addresses.GroupBy(entry => entry.Owner, StringComparer.OrdinalIgnoreCase))
+            {
+                string? address = null;
+                foreach (var entry in group)
+                {
+                    if (entry.Address is null) continue;
+                    address = entry.Address;
+                    break;
+                }
+                if (address is not null)
+                {
+                    if (_browseAddresses.ContainsKey(group.Key) || _browseAddresses.Count < DnsBrowseLimits.MaximumBrowseAddresses)
+                        _browseAddresses[group.Key] = new BrowseAddress(address);
+                }
+                else _browseAddresses.Remove(group.Key);
+                foreach (var pair in _browseInstances)
+                    if (pair.Value.Srv is { } srv && srv.CanonicalTarget.Equals(group.Key, StringComparison.OrdinalIgnoreCase))
+                        affected.Add(pair.Key);
+            }
+
+            var results = new List<DnsAnnouncement>();
+            var ptrInstances = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var ptr in frame.Ptrs)
+            {
+                var canonical = CanonicalDnsName(ptr.Name);
+                if (canonical is null) continue;
+                ptrInstances.Add(canonical);
+                if (ptr.Ttl == 0)
+                {
+                    _browseInstances.Remove(canonical);
+                    results.Add(new DnsAnnouncement(ptr.Name, 0));
+                    continue;
+                }
+                var state = GetOrAddInstance(canonical, ptr.Name);
+                if (state is not null) state.AdvertisedName = ptr.Name;
+                var record = state is null ? null : TrySynthesize(state, ptr.Name);
+                if (state is not null) state.LastResolved = record;
+                results.Add(new DnsAnnouncement(ptr.Name, ptr.Ttl, record));
+            }
+            foreach (var owner in affected.OrderBy(key => key, StringComparer.Ordinal))
+            {
+                if (ptrInstances.Contains(owner)) continue;
+                if (!_browseInstances.TryGetValue(owner, out var state) || state.AdvertisedName is null) continue;
+                var record = TrySynthesize(state, state.AdvertisedName);
+                if (record is null || RecordsEqual(record, state.LastResolved)) continue;
+                state.LastResolved = record;
+                results.Add(new DnsAnnouncement(state.AdvertisedName, 0, record, AdvertisementUpdate: false));
+            }
+            return results;
+        }
+
+        private static int RankSrv(DnsSrvEntry left, DnsSrvEntry right)
+        {
+            var rank = left.Priority.CompareTo(right.Priority);
+            if (rank != 0) return rank;
+            rank = right.Weight.CompareTo(left.Weight);
+            if (rank != 0) return rank;
+            rank = string.CompareOrdinal(left.CanonicalTarget, right.CanonicalTarget);
+            return rank != 0 ? rank : left.Port.CompareTo(right.Port);
+        }
+
+        private BrowseInstanceState? GetOrAddInstance(string canonical, string? advertisedName)
+        {
+            if (_browseInstances.TryGetValue(canonical, out var existing)) return existing;
+            if (_browseInstances.Count >= DnsBrowseLimits.MaximumBrowseInstances) return null;
+            var state = new BrowseInstanceState(advertisedName);
+            _browseInstances[canonical] = state;
+            return state;
+        }
+
+        private ServiceRecord? TrySynthesize(BrowseInstanceState state, string instanceName)
+        {
+            if (state.Srv is not { } srv || state.Txt is not { } txt) return null;
+            if (!_browseAddresses.TryGetValue(srv.CanonicalTarget, out var address)) return null;
+            return new ServiceRecord(instanceName, _type, address.Address, srv.Port, txt);
+        }
+
+        private static bool RecordsEqual(ServiceRecord? left, ServiceRecord? right)
+        {
+            if (ReferenceEquals(left, right)) return true;
+            if (left is null || right is null) return false;
+            return left.Instance == right.Instance && left.ServiceType == right.ServiceType
+                && left.Address == right.Address && left.Port == right.Port
+                && left.Txt.Count == right.Txt.Count
+                && left.Txt.All(pair => right.Txt.TryGetValue(pair.Key, out var value) && pair.Value == value);
+        }
+
+        private sealed record DnsName(string Original, string Canonical);
+        private sealed record DnsPtrEntry(string Name, uint Ttl);
+        private sealed record DnsSrvEntry(string Owner, string CanonicalTarget, ushort Priority, ushort Weight, ushort Port, bool Delete);
+        private sealed record DnsTxtEntry(string Owner, IReadOnlyDictionary<string, string>? Txt);
+        private sealed record DnsAddressEntry(string Owner, string? Address);
+        private sealed class DnsBrowseFrame
+        {
+            public List<DnsPtrEntry> Ptrs { get; } = [];
+            public List<DnsSrvEntry> Srvs { get; } = [];
+            public List<DnsTxtEntry> Txts { get; } = [];
+            public List<DnsAddressEntry> Addresses { get; } = [];
+        }
+        private sealed class BrowseInstanceState(string? advertisedName)
+        {
+            public string? AdvertisedName { get; set; } = advertisedName;
+            public BrowseSrv? Srv { get; set; }
+            public IReadOnlyDictionary<string, string>? Txt { get; set; }
+            public ServiceRecord? LastResolved { get; set; }
+        }
+        private sealed record BrowseSrv(string CanonicalTarget, ushort Port);
+        private sealed record BrowseAddress(string Address);
 
         private void ExitCallback()
         {
@@ -384,6 +672,7 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
         {
             if (_released || !_terminal || _activeCalls != 0 || _activeCallbacks != 0) return null;
             _released = true; _browse = null; _resolve = null;
+            _browseInstances.Clear(); _browseAddresses.Clear();
             FreeInputs(); Owners.TryRemove(Token, out _); DnsServiceOwnership.Release(); Interlocked.Increment(ref _releasedOwners);
             var handlers = Settled; Settled = null; CancellationFailed = null; CallbackFailed = null;
             return handlers;

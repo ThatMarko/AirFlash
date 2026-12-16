@@ -1,5 +1,7 @@
 using System.ComponentModel;
+using System.Net;
 using System.Net.NetworkInformation;
+using System.Net.Sockets;
 using AirFlash.Core;
 namespace AirFlash.App.Services;
 
@@ -314,7 +316,8 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         }
         // Keep the original due time while a name waits for a helper slot.
         // First lookups, retries and refreshes then take turns in deadline order.
-        var due = _advertised.Values.Where(ad => ad.NextAttempt <= now && ad.Expires > now && !_pending.ContainsKey(ad.Name));
+        var due = _advertised.Values.Where(ad => ad.NextAttempt <= now && ad.Expires > now && !_pending.ContainsKey(ad.Name)
+            && !(ad.BrowseResolved && ad.Name.Any(ch => ch > '\u007F')));
         foreach (var advertisement in due.OrderBy(ad => ad.NextAttempt))
         {
             if (!HasCapacityLocked(advertisement.Name, work)) continue;
@@ -401,20 +404,36 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                 foreach (var announcement in announcements)
                 {
                     if (string.IsNullOrEmpty(announcement.Name)) continue;
+                    if (!announcement.AdvertisementUpdate)
+                    {
+                        if (announcement.Ttl != 0 || announcement.Record is not { } resolution
+                            || !string.Equals(announcement.Name, resolution.Instance, StringComparison.Ordinal)) continue;
+                        ApplyBrowseResolutionLocked(owner, announcement.Name, resolution, now, work);
+                        continue;
+                    }
                     if (announcement.Ttl == 0) { RemoveAdvertisementLocked(announcement.Name, work, DiscoveryTraceReason.PtrGoodbye); continue; }
-                    if (_advertised.TryGetValue(announcement.Name, out var advertised)) advertised.Expires = now + TimeSpan.FromSeconds(Math.Min(announcement.Ttl, 86400u));
+                    if (_advertised.TryGetValue(announcement.Name, out var advertised))
+                        advertised.Expires = now + TimeSpan.FromSeconds(Math.Min(announcement.Ttl, 86400u));
                     else
                     {
-                        _advertised[announcement.Name] = new(announcement.Name, owner.Type, now + TimeSpan.FromSeconds(Math.Min(announcement.Ttl, 86400u)), now);
+                        advertised = new(announcement.Name, owner.Type, now + TimeSpan.FromSeconds(Math.Min(announcement.Ttl, 86400u)), now);
+                        _advertised[announcement.Name] = advertised;
                         TraceLocked(DiscoveryTraceEvent.AdvertisementAdded, name: announcement.Name, type: owner.Type, ttl: Math.Min(announcement.Ttl, 86400u));
                     }
                     if (_records.TryGetValue(announcement.Name, out var cached))
                     {
-                        _records[announcement.Name] = cached with { Expires = _advertised[announcement.Name].Expires, ResumeGrace = false };
+                        _records[announcement.Name] = cached with { Expires = advertised.Expires, ResumeGrace = false };
                         if (cached.ResumeGrace)
                             TraceLocked(DiscoveryTraceEvent.CachedRecordTtlRefreshed, name: announcement.Name,
                                 type: owner.Type, ttl: Math.Min(announcement.Ttl, 86400u));
                     }
+                    if (announcement.Record is { } record)
+                    {
+                        if (IsUsableResolvedRecord(announcement.Name, owner.Type, record))
+                            ApplyBrowseResolutionLocked(owner, announcement.Name, record, now, work);
+                        else advertised.BrowseResolved = false;
+                    }
+                    else advertised.BrowseResolved = false;
                 }
                 ScheduleLocked(now, work);
             }
@@ -438,9 +457,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                 FailResolveLocked(owner, now, work, DiscoveryTraceReason.ResolveTimeout);
                 work.AddError(ResolveFailureLocked(owner, now, DiscoveryFailureReason.ResolveTimeout), owner);
             }
-            else if (status != 0 || record is null || record.Port is <= 0 or > 65535
-                || string.IsNullOrWhiteSpace(record.Address) || !record.Instance.Equals(owner.Name, StringComparison.OrdinalIgnoreCase)
-                || !record.ServiceType.Equals(owner.Type, StringComparison.OrdinalIgnoreCase))
+            else if (status != 0 || record is null || !IsUsableResolvedRecord(owner.Name, owner.Type, record))
             {
                 FailResolveLocked(owner, now, work);
                 work.AddError(ResolveFailureLocked(owner, now, DiscoveryFailureReason.ResolveFailed), owner);
@@ -449,6 +466,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             {
                 owner.HasResult = true; advertisement.Failures = 0;
                 advertisement.NextAttempt = now + _policy.RefreshInterval;
+                advertisement.BrowseResolved = false;
                 _pending.Remove(owner.Name);
                 RetireLocked(owner, work);
                 if (!_records.TryGetValue(owner.Name, out var previous) || !Equal(previous.Record, record))
@@ -462,6 +480,52 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             }
         }
         Run(work);
+    }
+
+    private void ApplyBrowseResolutionLocked(Owner browseOwner, string name, ServiceRecord record, TimeSpan now, Work work)
+    {
+        if (_disposed || browseOwner.Retired || browseOwner.Epoch != _epoch) return;
+        if (!_advertised.TryGetValue(name, out var advertisement)
+            || !advertisement.Type.Equals(browseOwner.Type, StringComparison.OrdinalIgnoreCase)
+            || advertisement.Expires <= now) return;
+        if (!IsUsableResolvedRecord(name, advertisement.Type, record)) return;
+        advertisement.Failures = 0;
+        advertisement.NextAttempt = now + _policy.RefreshInterval;
+        advertisement.BrowseResolved = true;
+        if (_pending.TryGetValue(name, out var pending))
+        {
+            _pending.Remove(name);
+            RetireLocked(pending, work);
+        }
+        var sequence = ++_resolveSequence;
+        advertisement.LastResolveSequence = sequence;
+        if (!_records.TryGetValue(name, out var previous) || !Equal(previous.Record, record))
+        {
+            work.Logs.Add("Discovery resolved: " + Describe(record));
+            work.Publish = true;
+        }
+        _records[name] = new CachedRecord(record, advertisement.Expires, sequence);
+        TraceLocked(DiscoveryTraceEvent.ResolveSucceeded, record: record);
+        work.Resolutions.Add(new DiscoveryResolveAttempt(name, advertisement.Type, _epoch, sequence));
+    }
+
+    private static bool IsUsableResolvedRecord(string name, string type, ServiceRecord record)
+    {
+        if (record.Txt is null || record.Port is <= 0 or > 65535 || string.IsNullOrWhiteSpace(record.Address)
+            || !IPAddress.TryParse(record.Address, out var ip) || ip.AddressFamily != AddressFamily.InterNetwork
+            || !string.Equals(record.Instance, name, StringComparison.OrdinalIgnoreCase)
+            || !string.Equals(record.ServiceType, type, StringComparison.OrdinalIgnoreCase)
+            || record.Txt.Count > DnsBrowseLimits.MaximumTxtPairs) return false;
+        var total = 0;
+        foreach (var pair in record.Txt)
+        {
+            if (pair.Key is null || pair.Value is null
+                || pair.Key.Length > DnsBrowseLimits.MaximumTxtStringCodeUnits
+                || pair.Value.Length > DnsBrowseLimits.MaximumTxtStringCodeUnits) return false;
+            total += pair.Key.Length + pair.Value.Length + 1;
+            if (total > DnsBrowseLimits.MaximumTxtTotalCodeUnits) return false;
+        }
+        return true;
     }
 
     private void RemoveAdvertisementLocked(string name, Work work, DiscoveryTraceReason reason)
@@ -478,6 +542,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
     private bool RemoveRecordLocked(string name, DiscoveryTraceReason reason)
     {
         if (!_records.Remove(name, out var cached)) return false;
+        if (_advertised.TryGetValue(name, out var advertisement)) advertisement.BrowseResolved = false;
         TraceLocked(DiscoveryTraceEvent.RecordRemoved, reason, record: cached.Record);
         return true;
     }
@@ -865,6 +930,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         public long LastToken { get; set; }
         public long LastResolveSequence { get; set; }
         public TimeSpan? ConcurrencyDeferredSince { get; set; }
+        public bool BrowseResolved { get; set; }
         public int Failures { get; set; }
     }
     private sealed record CachedRecord(ServiceRecord Record, TimeSpan Expires, long ResolveSequence, bool ResumeGrace = false);

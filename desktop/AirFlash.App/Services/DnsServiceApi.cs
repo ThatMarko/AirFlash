@@ -1,7 +1,25 @@
 using AirFlash.Core;
 namespace AirFlash.App.Services;
 
-internal sealed record DnsAnnouncement(string Name, uint Ttl);
+// AdvertisementUpdate == true: Ttl is the PTR TTL; Ttl == 0 is a goodbye and
+// Record must be ignored. AdvertisementUpdate == false is valid only with
+// Ttl == 0, Record != null, and Name == Record.Instance; it never creates or
+// refreshes an advertisement.
+internal sealed record DnsAnnouncement(
+    string Name,
+    uint Ttl,
+    ServiceRecord? Record = null,
+    bool AdvertisementUpdate = true);
+internal static class DnsBrowseLimits
+{
+    internal const int MaximumNameCodeUnits = 1024;
+    internal const int MaximumTxtPairs = 256;
+    internal const int MaximumTxtStringCodeUnits = 4096;
+    internal const int MaximumTxtTotalCodeUnits = 65536;
+    internal const int MaximumBrowseInstances = 256;
+    internal const int MaximumBrowseAddresses = 512;
+    internal const int MaximumNativeRecords = 1024;
+}
 internal interface IDnsServiceOperation
 {
     long Token { get; }

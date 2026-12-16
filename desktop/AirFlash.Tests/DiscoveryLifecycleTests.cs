@@ -1297,6 +1297,152 @@ public sealed class DiscoveryLifecycleTests
         Assert.Equal(trace, Assert.Single(fixture.Traces(DiscoveryTraceEvent.BrowseFailed)));
     }
 
+    [Fact]
+    public void BrowseDerivedTxtUpdateIncrementsResolutionSequenceAndPublishesProfile()
+    {
+        using var fixture = new Fixture();
+        var attempts = new List<DiscoveryResolveAttempt>();
+        fixture.Discovery.ResolveSucceeded += attempts.Add;
+        fixture.Discovery.Start();
+        var browse = fixture.Dns.Browses.Single(operation => operation.Name == Airplay);
+        var initial = new ServiceRecord(Name, Airplay, "192.0.2.1", 7000, ProfileTxt());
+        browse.Announced(0, new DnsAnnouncement(Name, 3600, initial));
+        var first = Assert.Single(fixture.Catalog);
+        Assert.Equal("synthetic-profile", first.DeviceId);
+        Assert.Equal(0ul, first.Features);
+        Assert.False(first.RequiresPassword);
+        Assert.False(first.FollowReceiverClock);
+        Assert.Empty(fixture.Dns.Resolves);
+        Assert.Equal(DiscoveryTraceEvent.ResolveSucceeded, Assert.Single(fixture.Traces(DiscoveryTraceEvent.ResolveSucceeded)).Event);
+        var initialAttempt = Assert.Single(attempts);
+        Assert.True(fixture.Discovery.IsCurrent(initialAttempt));
+        var publications = fixture.EventCount;
+
+        var updatedTxt = ProfileTxt();
+        updatedTxt["features"] = "0x1,0x200";
+        updatedTxt["pw"] = "true";
+        updatedTxt["osvers"] = "27.0";
+        updatedTxt["gpn"] = "Updated";
+        browse.Announced(0, new DnsAnnouncement(Name, 0, initial with { Txt = updatedTxt }, AdvertisementUpdate: false));
+
+        Assert.Equal(publications + 1, fixture.EventCount);
+        var updated = Assert.Single(fixture.Catalog);
+        Assert.Equal((1ul << 41) | 1, updated.Features);
+        Assert.True(updated.RequiresPassword);
+        Assert.True(updated.FollowReceiverClock);
+        Assert.Equal("Updated", updated.GroupName);
+        Assert.Equal(2, attempts.Count);
+        Assert.True(fixture.Discovery.IsCurrent(attempts[1]));
+        Assert.True(attempts[1].Sequence > attempts[0].Sequence);
+        Assert.False(fixture.Discovery.IsCurrent(attempts[0]));
+        Assert.Equal(2, fixture.Traces(DiscoveryTraceEvent.ResolveSucceeded).Length);
+        Assert.Empty(fixture.Dns.Resolves);
+    }
+
+    [Fact]
+    public void BrowseResolutionRespectsEpochAndRestartWithoutStartingStaleWork()
+    {
+        using var fixture = new Fixture();
+        fixture.Adapters = [new("wifi", "Wi-Fi", "Physical", "192.0.2.3", true, 17), new("lan", "LAN", "Physical", "192.0.2.4", true, 22)];
+        fixture.Discovery.SetInterface("wifi");
+        fixture.Discovery.Start();
+        var oldBrowse = fixture.Dns.Browses.Single(operation => operation.Name == Airplay);
+        Assert.Equal(17u, oldBrowse.InterfaceIndex);
+        const string unicodeName = "Гостиная._airplay._tcp.local";
+        var record = new ServiceRecord(unicodeName, Airplay, "192.0.2.10", 7000,
+            new Dictionary<string, string> { ["deviceid"] = "synthetic-unicode", ["gpn"] = "Гостиная" });
+        oldBrowse.Announced(0, new DnsAnnouncement(unicodeName, 120, record));
+        Assert.Equal("192.0.2.10", Assert.Single(fixture.Catalog).Address);
+        Assert.Empty(fixture.Dns.Resolves);
+
+        fixture.Discovery.SetInterface("lan");
+        Assert.Empty(fixture.Catalog);
+        Assert.Equal(0, fixture.Discovery.Snapshot.CachedRecords);
+        Assert.Equal(0, fixture.Discovery.Snapshot.AdvertisedNames);
+        var publications = fixture.EventCount;
+        oldBrowse.Announced(0, new DnsAnnouncement(unicodeName, 0, record, AdvertisementUpdate: false));
+        oldBrowse.Announced(0, new DnsAnnouncement(unicodeName, 120, record));
+        Assert.Equal(publications, fixture.EventCount);
+        Assert.Empty(fixture.Catalog);
+        Assert.Equal(0, fixture.Discovery.Snapshot.CachedRecords);
+        Assert.Equal(0, fixture.Discovery.Snapshot.AdvertisedNames);
+        Assert.Empty(fixture.Dns.Resolves);
+
+        var newBrowse = fixture.Dns.Browses.Last(operation => operation.Name == Airplay && !operation.CancelRequested);
+        Assert.Equal(22u, newBrowse.InterfaceIndex);
+        newBrowse.Announced(0, new DnsAnnouncement(unicodeName, 120, record));
+        Assert.Equal("192.0.2.10", Assert.Single(fixture.Catalog).Address);
+        Assert.Empty(fixture.Dns.Resolves);
+        Assert.All(fixture.Dns.Browses.Where(operation => !operation.CancelRequested), operation => Assert.Equal(22u, operation.InterfaceIndex));
+        fixture.TickAfter(TimeSpan.FromSeconds(20));
+        fixture.TickAfter(TimeSpan.FromSeconds(20));
+        Assert.Empty(fixture.Dns.Resolves);
+        Assert.Equal("192.0.2.10", Assert.Single(fixture.Catalog).Address);
+    }
+
+    [Fact]
+    public void NineUnicodeBrowseResolvedAdvertisementsDoNotConsumeHelperSlotsOrReportCapacity()
+    {
+        using var fixture = new Fixture();
+        var failures = new List<DiscoveryFailure>();
+        fixture.Discovery.FailureReported += failures.Add;
+        fixture.Discovery.Start();
+        var browse = fixture.Dns.Browses.Single(operation => operation.Name == Airplay);
+        var records = Enumerable.Range(0, 9).Select(index =>
+        {
+            var name = $"Гостиная{index}._airplay._tcp.local";
+            return new DnsAnnouncement(name, 120, new ServiceRecord(name, Airplay, $"192.0.2.{index + 1}", 7000,
+                new Dictionary<string, string> { ["deviceid"] = $"synthetic-{index}", ["gpn"] = $"Комната {index}" }));
+        }).ToArray();
+        browse.Announced(0, records);
+        Assert.Equal(9, fixture.Catalog.Count);
+        Assert.Empty(fixture.Dns.Resolves);
+        Assert.Empty(fixture.Failures);
+        Assert.Empty(failures);
+        Assert.Equal(9, fixture.Discovery.Snapshot.CachedRecords);
+        Assert.Equal(0, fixture.Discovery.Snapshot.PendingResolves);
+        fixture.TickAfter(TimeSpan.FromSeconds(20));
+        fixture.TickAfter(TimeSpan.FromSeconds(40));
+        Assert.Empty(fixture.Dns.Resolves);
+        Assert.Equal(9, fixture.Catalog.Count);
+        Assert.Empty(failures);
+        Assert.Empty(fixture.Failures);
+    }
+
+    [Fact]
+    public void BrowsePtrGoodbyeAfterBrowseResolutionClearsCacheAndSuppressesOldCallbacks()
+    {
+        using var fixture = new Fixture();
+        fixture.Discovery.Start();
+        var browse = fixture.Dns.Browses.Single(operation => operation.Name == Airplay);
+        const string unicodeName = "Гостиная._airplay._tcp.local";
+        var record = new ServiceRecord(unicodeName, Airplay, "192.0.2.10", 7000,
+            new Dictionary<string, string> { ["deviceid"] = "synthetic-unicode" });
+        browse.Announced(0, new DnsAnnouncement(unicodeName, 120, record));
+        Assert.Single(fixture.Catalog);
+        Assert.Equal(1, fixture.Discovery.Snapshot.CachedRecords);
+
+        browse.Announced(0, new DnsAnnouncement(unicodeName, 0));
+        Assert.Empty(fixture.Catalog);
+        Assert.Equal(0, fixture.Discovery.Snapshot.CachedRecords);
+        Assert.Equal(0, fixture.Discovery.Snapshot.AdvertisedNames);
+        Assert.Equal(0, fixture.Discovery.Snapshot.PendingResolves);
+        var publications = fixture.EventCount;
+        browse.Announced(0, new DnsAnnouncement(unicodeName, 0,
+            record with { Address = "192.0.2.20" }, AdvertisementUpdate: false));
+        Assert.Equal(publications, fixture.EventCount);
+        Assert.Empty(fixture.Catalog);
+        Assert.Equal(0, fixture.Discovery.Snapshot.CachedRecords);
+
+        browse.Announced(0, new DnsAnnouncement(unicodeName, 120));
+        Assert.Equal(1, fixture.Discovery.Snapshot.AdvertisedNames);
+        var resolver = Assert.Single(fixture.Dns.Resolves);
+        browse.Announced(0, new DnsAnnouncement(unicodeName, 0, record, AdvertisementUpdate: false));
+        Assert.Equal("192.0.2.10", Assert.Single(fixture.Catalog).Address);
+        Assert.Equal(1, resolver.CancelCalls);
+        Assert.Equal(0, fixture.Discovery.Snapshot.PendingResolves);
+    }
+
     private static ServiceRecord Record(string address) => new(Name, Airplay, address, 7000, new Dictionary<string, string> { ["deviceid"] = "AA:BB:CC:DD:EE:FF" });
 
     [Fact]

@@ -9,8 +9,11 @@ namespace AirFlash.Tests;
 public sealed class WindowsDiscoveryTests
 {
     private const string Type = "_airplay._tcp.local", Name = "Office._airplay._tcp.local";
+    private const string UnicodeName = "Гостиная._airplay._tcp.local";
     private static ServiceRecord Record(string address = "192.0.2.10") => new(Name, Type, address, 7000,
         new Dictionary<string, string> { ["deviceid"] = "synthetic-device" });
+    private static ServiceRecord RecordFor(string name, string address = "192.0.2.10", string deviceId = "synthetic-device", string gpn = "Room") =>
+        new(name, Type, address, 7000, new Dictionary<string, string> { ["deviceid"] = deviceId, ["gpn"] = gpn });
     [Fact]
     public void MissingDnsEntryPointsReportsFailureWithoutOpeningQueries()
     {
@@ -387,6 +390,197 @@ public sealed class WindowsDiscoveryTests
             Assert.All(api.Operations, operation => Assert.Equal(1, operation.Stops)); Assert.Equal(0, discovery.Snapshot.NativeOwners);
         }
     }
+    [Fact]
+    public void BrowseResolvedUnicodeInstancePublishesWithoutHelperAndStaysSuppressed()
+    {
+        var time = new ManualTime();
+        var api = new FakeDns();
+        using var discovery = Create(api, time);
+        IReadOnlyList<Receiver> last = [];
+        var publications = 0;
+        var failures = 0;
+        discovery.Changed += items => { last = items; publications++; };
+        discovery.Failed += _ => failures++;
+        discovery.Start();
+        var record = RecordFor(UnicodeName, "192.0.2.10", "synthetic-unicode", "Гостиная");
+        api.Browsers[0].Announce(0, new DnsAnnouncement(UnicodeName, 120, record));
+
+        var receiver = Assert.Single(last);
+        Assert.Equal("Гостиная", receiver.Name);
+        Assert.Equal("synthetic-unicode", receiver.DeviceId);
+        Assert.Equal(1, discovery.Snapshot.CachedRecords);
+        Assert.Equal(0, discovery.Snapshot.PendingResolves);
+        Assert.Empty(api.Resolvers);
+        Assert.Equal(0, failures);
+        Assert.Equal(1, publications);
+
+        time.Advance(TimeSpan.FromSeconds(20));
+        discovery.Tick();
+        Assert.Empty(api.Resolvers);
+        Assert.Single(last);
+        Assert.Equal(1, publications);
+
+        api.Browsers[0].Announce(0, new DnsAnnouncement(UnicodeName, 0,
+            RecordFor(UnicodeName, "192.0.2.10", "synthetic-unicode", "Кухня"), AdvertisementUpdate: false));
+        Assert.Equal(2, publications);
+        Assert.Equal("Кухня", Assert.Single(last).GroupName);
+        Assert.Empty(api.Resolvers);
+        Assert.Equal(0, failures);
+    }
+
+    [Fact]
+    public void BrowseRecordRetiresPendingHelperAndRejectsLateResult()
+    {
+        var time = new ManualTime();
+        var api = new FakeDns();
+        using var discovery = Create(api, time);
+        IReadOnlyList<Receiver> last = [];
+        var publications = 0;
+        var failures = 0;
+        discovery.Changed += items => { last = items; publications++; };
+        discovery.Failed += _ => failures++;
+        discovery.Start();
+        api.Browsers[0].Announce(0, new DnsAnnouncement(UnicodeName, 120));
+        var resolver = Assert.Single(api.Resolvers);
+        Assert.Equal(0, discovery.Snapshot.CachedRecords);
+
+        api.Browsers[0].Announce(0, new DnsAnnouncement(UnicodeName, 0,
+            RecordFor(UnicodeName, "192.0.2.20", "synthetic-unicode"), AdvertisementUpdate: false));
+        Assert.Equal(1, resolver.Stops);
+        Assert.True(resolver.IsSettled);
+        Assert.Equal(0, discovery.Snapshot.PendingResolves);
+        Assert.Equal(1, discovery.Snapshot.CachedRecords);
+        Assert.Equal("192.0.2.20", Assert.Single(last).Address);
+        Assert.Equal(0, failures);
+
+        var before = publications;
+        resolver.Resolve(0, RecordFor(UnicodeName, "192.0.2.99", "synthetic-unicode"));
+        Assert.Equal("192.0.2.20", Assert.Single(last).Address);
+        Assert.Equal(before, publications);
+        Assert.Equal(0, failures);
+        time.Advance(TimeSpan.FromSeconds(20));
+        discovery.Tick();
+        Assert.Single(api.Resolvers);
+        Assert.Equal(0, failures);
+    }
+
+    [Fact]
+    public void MalformedBrowseRecordFallsBackToExistingHelperPath()
+    {
+        var api = new FakeDns();
+        using var discovery = Create(api);
+        var failures = 0;
+        var typedFailures = 0;
+        discovery.Failed += _ => failures++;
+        discovery.FailureReported += _ => typedFailures++;
+        discovery.Start();
+        const string otherName = "Other._airplay._tcp.local";
+        var invalid = new ServiceRecord(otherName, Type, "not-an-ip", 7000,
+            new Dictionary<string, string> { ["deviceid"] = "synthetic-other" });
+        api.Browsers[0].Announce(0,
+            new DnsAnnouncement(Name, 120),
+            new DnsAnnouncement(otherName, 120, invalid));
+
+        Assert.Equal(2, api.Resolvers.Count);
+        Assert.Equal(0, discovery.Snapshot.CachedRecords);
+        Assert.Equal(0, failures);
+        Assert.Equal(0, typedFailures);
+        api.Resolvers[0].Resolve(5, null);
+        Assert.Equal(1, failures);
+        Assert.Equal(1, typedFailures);
+        Assert.Equal(1, api.Resolvers[0].Stops);
+    }
+
+    [Fact]
+    public void BrowseResolutionOnlyRecordForUnadvertisedNameIsIgnored()
+    {
+        var api = new FakeDns();
+        using var discovery = Create(api);
+        var publications = 0;
+        var failures = 0;
+        discovery.Changed += _ => publications++;
+        discovery.Failed += _ => failures++;
+        discovery.Start();
+        const string ghost = "Ghost._airplay._tcp.local";
+        var record = RecordFor(ghost, "192.0.2.30", "synthetic-ghost");
+        api.Browsers[0].Announce(0, new DnsAnnouncement(ghost, 0, record, AdvertisementUpdate: false));
+        Assert.Equal(0, publications);
+        Assert.Equal(0, failures);
+        Assert.Equal(0, discovery.Snapshot.AdvertisedNames);
+        Assert.Equal(0, discovery.Snapshot.CachedRecords);
+        Assert.Empty(api.Resolvers);
+
+        api.Browsers[0].Announce(0, new DnsAnnouncement(ghost, 120, record, AdvertisementUpdate: false));
+        Assert.Equal(0, discovery.Snapshot.AdvertisedNames);
+        Assert.Equal(0, discovery.Snapshot.CachedRecords);
+        Assert.Empty(api.Resolvers);
+    }
+
+    [Fact]
+    public void BrowseResolutionCannotResurrectAfterSelectedAdapterPause()
+    {
+        var api = new FakeDns();
+        using var discovery = Create(api, adapters: () => [new("wifi", "Wi-Fi", "Wi-Fi", "192.0.2.2", true, 17)]);
+        IReadOnlyList<Receiver> last = [];
+        var publications = 0;
+        var failures = 0;
+        discovery.Changed += items => { last = items; publications++; };
+        discovery.Failed += _ => failures++;
+        discovery.SetInterface("wifi");
+        discovery.Start();
+        var oldBrowser = api.Browsers[0];
+        Assert.All(api.Browsers, operation => Assert.Equal(17u, operation.Index));
+        var record = RecordFor(UnicodeName, "192.0.2.10", "synthetic-unicode");
+        oldBrowser.Announce(0, new DnsAnnouncement(UnicodeName, 120, record));
+        Assert.Equal("192.0.2.10", Assert.Single(last).Address);
+        Assert.Equal(1, discovery.Snapshot.CachedRecords);
+        var operations = api.Operations.Count;
+
+        discovery.SetInterface("missing");
+        Assert.Empty(last);
+        Assert.Equal(0, discovery.Snapshot.CachedRecords);
+        Assert.Equal(0, discovery.Snapshot.AdvertisedNames);
+        Assert.Equal(operations, api.Operations.Count);
+        Assert.All(api.Operations, operation => Assert.True(operation.IsSettled));
+        var afterSwitch = publications;
+        var failuresAfterSwitch = failures;
+        Assert.Equal(1, failuresAfterSwitch);
+
+        oldBrowser.Announce(0, new DnsAnnouncement(UnicodeName, 0, record, AdvertisementUpdate: false));
+        oldBrowser.Announce(0, new DnsAnnouncement(UnicodeName, 120, record));
+        Assert.Equal(afterSwitch, publications);
+        Assert.Equal(failuresAfterSwitch, failures);
+        Assert.Empty(last);
+        Assert.Equal(0, discovery.Snapshot.AdvertisedNames);
+        Assert.Equal(0, discovery.Snapshot.CachedRecords);
+        Assert.Equal(operations, api.Operations.Count);
+        Assert.All(api.Operations, operation => Assert.Equal(17u, operation.Index));
+    }
+
+    [Fact]
+    public void AsciiBrowseRecordSeedsCatalogThenRefreshCycleStillUsesHelper()
+    {
+        var time = new ManualTime();
+        var api = new FakeDns();
+        using var discovery = Create(api, time);
+        IReadOnlyList<Receiver> last = [];
+        discovery.Changed += items => last = items;
+        discovery.Start();
+        api.Browsers[0].Announce(0, new DnsAnnouncement(Name, 120, RecordFor(Name)));
+        Assert.Equal("192.0.2.10", Assert.Single(last).Address);
+        Assert.Empty(api.Resolvers);
+
+        time.Advance(TimeSpan.FromSeconds(20) - TimeSpan.FromTicks(1));
+        discovery.Tick();
+        Assert.Empty(api.Resolvers);
+        time.Advance(TimeSpan.FromTicks(1));
+        discovery.Tick();
+        var resolver = Assert.Single(api.Resolvers);
+        resolver.Resolve(0, RecordFor(Name, "192.0.2.20"));
+        Assert.Equal("192.0.2.20", Assert.Single(last).Address);
+        Assert.Equal(1, discovery.Snapshot.CachedRecords);
+    }
+
     private static WindowsDiscovery Create(FakeDns api, ManualTime? time = null, Func<IReadOnlyList<DiscoveryAdapter>>? adapters = null, Func<bool>? dnsAvailable = null)
         => new(api, time ?? new(), adapters ?? (() => []), _ => { }, dnsAvailable: dnsAvailable);
     private sealed class FakeDns : IDnsServiceApi
