@@ -115,6 +115,61 @@ fn forced_setup_warns_below_the_receiver_minimum_and_still_continues() {
     }
 }
 #[test]
+fn peer_info_reports_fingerprint_and_negotiated_capabilities_without_identity() {
+    let mut receiver = mock_with_model(
+        "127.0.0.2",
+        false,
+        false,
+        Channel::Stereo,
+        0,
+        true,
+        Some("AppleTV6,2"),
+    );
+    receiver.peer.profile.timing = Timing::Ntp;
+    let path = quiet_wav();
+    let mut options: ProbeOptions = serde_json::from_value(serde_json::json!({
+        "peers":[],"source":"wav","duration_ms":100,"gain":0.05,"latency_ms":200,
+        "wav_path":path,"handshake_only":true
+    }))
+    .unwrap();
+    options.peers = vec![receiver.peer.clone()];
+    let eq = crate::equalizer::Control::new(options.equalizer, 44100).unwrap();
+    let events = Mutex::new(Vec::new());
+    let outcome = run_session(
+        options,
+        Cancellation::default(),
+        Arc::new(AtomicU32::new(0.05f32.to_bits())),
+        crate::volume::Control::default(),
+        eq,
+        |event| events.lock().unwrap().push(event),
+        (crate::clock::Clock::new(), None),
+    );
+    std::fs::remove_file(path).unwrap();
+    receiver.stop.store(true, Ordering::Relaxed);
+    receiver.worker.join().unwrap();
+    outcome.unwrap();
+    let events = events.into_inner().unwrap();
+    let info = events
+        .iter()
+        .find(|event| event["event"] == "peer_info")
+        .expect("peer_info must be emitted before setup");
+    assert_eq!(info["host"], "127.0.0.2");
+    assert_eq!(info["model"], "AppleTV6,2");
+    assert_eq!(info["source_version"], "366.0");
+    assert_eq!(info["features"], 1u64 << 40);
+    assert_eq!(info["realtime_formats"], 1u64 << 11);
+    assert!(info["buffered_formats"].is_null());
+    assert_eq!(info["airplay2"], true);
+    assert_eq!(info["ptp_expected"], false);
+    assert_eq!(info["advertises_audio"], true);
+    assert_eq!(info["codec"], "pcm");
+    assert_eq!(info["transport"], "realtime");
+    assert_eq!(info["timing"], "ntp");
+    assert_eq!(info["clock_role"], "ntp");
+    assert!(info.get("name").is_none());
+    assert!(info.get("deviceID").is_none());
+}
+#[test]
 fn adaptive_rebuild_honors_raised_target_above_receiver_minimum() {
     let mut receiver = mock_with_model(
         "127.0.0.2",

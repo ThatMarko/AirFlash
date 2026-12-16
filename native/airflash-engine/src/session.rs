@@ -5,7 +5,7 @@ use crate::{
     crypto::derive,
     preemption,
     rtp::{self, FRAMES, PCM_BYTES, Packetizer},
-    rtsp::{Cancellation, Connection},
+    rtsp::{Cancellation, Connection, WORKER_JOIN_BUDGET, join_bounded},
     telemetry::TimelineResetReason,
     transport::{
         EventWorker, Fault, FeedbackTiming, FeedbackWorker, Health, MediaSchedule, MediaTransport,
@@ -432,6 +432,49 @@ fn authenticate_with<C, T>(
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EventRebuildBudget {
+    failures: u8,
+    next_attempt: Instant,
+    healthy_since: Option<Instant>,
+}
+impl EventRebuildBudget {
+    fn new(now: Instant) -> Self {
+        Self {
+            failures: 0,
+            next_attempt: now,
+            healthy_since: None,
+        }
+    }
+    fn observe(&mut self, now: Instant, degraded: bool) {
+        if let Some(since) = self.healthy_since {
+            if degraded {
+                self.healthy_since = None;
+            } else if now.saturating_duration_since(since) >= EVENT_REBUILD_STABLE {
+                self.failures = 0;
+                self.healthy_since = None;
+            }
+        }
+    }
+    fn due(&self, now: Instant, degraded: bool) -> bool {
+        degraded && self.failures < MAX_EVENT_REBUILD_ATTEMPTS && now >= self.next_attempt
+    }
+    fn start_attempt(&mut self, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.next_attempt = now + EVENT_REBUILD_INTERVAL;
+        self.healthy_since = None;
+    }
+    fn rebuilt(&mut self, now: Instant, healthy: bool) {
+        if healthy {
+            self.healthy_since = Some(now);
+        } else {
+            self.healthy_since = None;
+        }
+    }
+    fn failed(&mut self) {
+        self.healthy_since = None;
+    }
+}
 struct Member {
     compat: crate::profile::CompatProfile,
     peer: Peer,
@@ -454,8 +497,7 @@ struct Member {
     /// shared RTP alive in multi-device sessions).
     event_addr: Option<SocketAddr>,
     event_key: Vec<u8>,
-    event_rebuilds: u8,
-    next_event_rebuild: Instant,
+    event_rebuild: EventRebuildBudget,
     /// Control-plane evidence and probe scheduling (confirmation and liveness
     /// retries). The receiver's live `statusFlags` probe — not a signal and not
     /// a media symptom — decides.
@@ -476,7 +518,7 @@ impl Drop for ProbeTask {
     fn drop(&mut self) {
         self.stop.cancel();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = join_bounded(worker, WORKER_JOIN_BUDGET);
         }
     }
 }
@@ -486,9 +528,9 @@ struct EventTask {
 }
 impl Drop for EventTask {
     fn drop(&mut self) {
+        self.stop.cancel();
         if let Some(worker) = self.worker.take() {
-            self.stop.cancel();
-            let _ = worker.join();
+            let _ = join_bounded(worker, WORKER_JOIN_BUDGET);
         }
     }
 }
@@ -655,6 +697,29 @@ impl MemberProbe {
     }
 }
 
+fn peer_info_event(
+    host: IpAddr,
+    fingerprint: &crate::profile::CompatFingerprint,
+    compat: &crate::profile::CompatProfile,
+) -> Json {
+    json!({
+        "event": "peer_info",
+        "host": host,
+        "model": fingerprint.model(),
+        "source_version": fingerprint.source_version(),
+        "features": fingerprint.features(),
+        "realtime_formats": fingerprint.realtime_formats(),
+        "buffered_formats": fingerprint.buffered_formats(),
+        "airplay2": fingerprint.airplay2(),
+        "ptp_expected": fingerprint.ptp_expected(),
+        "advertises_audio": fingerprint.advertises_audio(),
+        "codec": compat.codec_name(),
+        "transport": compat.transport(),
+        "timing": compat.timing_name(),
+        "clock_role": compat.clock_role(),
+    })
+}
+
 impl Member {
     #[allow(clippy::too_many_arguments)]
     fn connect(
@@ -698,9 +763,7 @@ impl Member {
             *ptp = Some(timer);
         }
         let clock_id = compat.uses_ptp().then(|| ptp.as_ref().unwrap().clock_id);
-        emit(
-            json!({"event":"peer_info","host":peer.host,"model":capabilities.get("model").and_then(Value::as_string),"source_version":capabilities.get("sourceVersion").and_then(Value::as_string)}),
-        );
+        emit(peer_info_event(peer.host, &fingerprint, &compat));
         emit(json!({"event":"phase","host":peer.host,"phase":"authenticate"}));
         let device_id = capabilities
             .get("deviceID")
@@ -748,8 +811,7 @@ impl Member {
             clock_frozen: false,
             event_addr: None,
             event_key: secret.to_vec(),
-            event_rebuilds: 0,
-            next_event_rebuild: Instant::now(),
+            event_rebuild: EventRebuildBudget::new(Instant::now()),
             preemption: preemption::Tracker::default(),
             preempted: false,
             ownership_uncertain: false,
@@ -1026,12 +1088,14 @@ impl Member {
                 return empty();
             }
             let mut task = self.probe_task.take().unwrap();
-            return task
-                .worker
-                .take()
-                .unwrap()
-                .join()
-                .unwrap_or_else(|_| empty());
+            let round = task.worker.take().unwrap().join().unwrap_or_else(|_| {
+                PreemptionRound {
+                    media_healthy: healthy,
+                    signals: Vec::new(),
+                    probe: None,
+                }
+            });
+            return self.refresh_probe_round(round, now);
         }
         for signal in &self.health.take_preemption_signals() {
             if signal.ends_session()
@@ -1074,8 +1138,18 @@ impl Member {
         let worker = thread::Builder::new()
             .name("airplay-status-probe".into())
             .spawn(move || {
-                let liveness =
-                    preemption::receiver_liveness(host, port, preemption::LIVENESS_TIMEOUT);
+                let Some(liveness) = preemption::receiver_liveness_cancellable(
+                    host,
+                    port,
+                    preemption::LIVENESS_TIMEOUT,
+                    &done,
+                ) else {
+                    return PreemptionRound {
+                        media_healthy,
+                        signals: Vec::new(),
+                        probe: None,
+                    };
+                };
                 let result = if done.is_cancelled() {
                     Err(crate::rtsp::WireError::Cancelled.into())
                 } else if matches!(
@@ -1112,6 +1186,13 @@ impl Member {
                         Err(error) => Err(error),
                     }
                 };
+                if done.is_cancelled() {
+                    return PreemptionRound {
+                        media_healthy,
+                        signals: Vec::new(),
+                        probe: None,
+                    };
+                }
                 PreemptionRound {
                     media_healthy,
                     signals,
@@ -1134,6 +1215,43 @@ impl Member {
         empty()
     }
 
+    fn refresh_probe_round(&self, mut round: PreemptionRound, now: Instant) -> PreemptionRound {
+        let rtp_healthy = self.media.media_healthy(now, MEDIA_HEALTH_WINDOW);
+        let ended = self.preemption.session_ended();
+        let media_healthy = rtp_healthy && !ended;
+        let we_hold_session = !ended && self.preemption.we_hold_session(rtp_healthy, now);
+        round.media_healthy = media_healthy;
+        if let Some(probe) = round.probe.take() {
+            let RoundProbe {
+                liveness, result, ..
+            } = probe;
+            let result = match result {
+                Ok(report) => Ok(preemption::ProbeReport {
+                    outcome: preemption::combine(
+                        media_healthy,
+                        liveness,
+                        report.status_flags,
+                        we_hold_session,
+                    ),
+                    status_flags: report.status_flags,
+                    status_flags_state: report.status_flags_state,
+                }),
+                Err(_) if media_healthy => Ok(preemption::ProbeReport {
+                    outcome: preemption::ProbeOutcome::OursActive,
+                    status_flags: None,
+                    status_flags_state: preemption::StatusFlagsState::NotRead,
+                }),
+                Err(error) => Err(error),
+            };
+            round.probe = Some(RoundProbe {
+                liveness,
+                result,
+                we_hold_session,
+            });
+        }
+        round
+    }
+
     /// Phase 2: feed the round through Q42's escalation rule and act on the
     /// verdict. `local_suspected` is Q46's group-wide result (every receiver
     /// failed at once, so the failure belongs to our own side); `send_packets`
@@ -1147,16 +1265,26 @@ impl Member {
         local_suspected: bool,
     ) -> (PreemptionPoll, bool) {
         let media_healthy = round.media_healthy;
-        if self
-            .ownership_check_started
-            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(15))
-        {
-            self.preempted = true;
-            self.preemption.suspend();
-            return (
-                PreemptionPoll::Yield(ownership_unconfirmed(self.peer.host)),
-                media_healthy,
-            );
+        if let Some(at) = self.ownership_check_started {
+            let elapsed = now.saturating_duration_since(at);
+            if elapsed >= OWNERSHIP_CHECK_TIMEOUT {
+                emit(ownership_timeout_warning(
+                    self,
+                    &round,
+                    media_healthy,
+                    elapsed,
+                    now,
+                ));
+                self.preempted = true;
+                self.preemption.suspend();
+                return (
+                    PreemptionPoll::Yield(preemption::ownership_unconfirmed_for(
+                        self.peer.host,
+                        "ownership_timeout",
+                    )),
+                    media_healthy,
+                );
+            }
         }
         let Some(probe) = round.probe else {
             // No probe finished this tick. Signals stay with the tracker and
@@ -1290,7 +1418,9 @@ impl Member {
             }
         }
     }
-    fn poll_event_rebuild(&mut self, emit: &impl Fn(Json)) {
+    fn poll_event_rebuild(&mut self, now: Instant, emit: &impl Fn(Json)) {
+        self.event_rebuild
+            .observe(now, self.health.degraded_channel("events").is_some());
         if let Some(task) = &self.event_task {
             if !task
                 .worker
@@ -1301,45 +1431,60 @@ impl Member {
             }
             let mut task = self.event_task.take().unwrap();
             match task.worker.take().unwrap().join() {
-                Ok(Ok(worker)) => {
+                Ok(Ok(worker)) if self.health.degraded_channel("events").is_none() => {
                     self.events = Some(worker);
+                    self.event_rebuild.rebuilt(now, true);
                     emit(
                         json!({"event":"warning","host":self.peer.host,"channel":"events","code":"event_channel_rebuilt","recovered":true,"message":"Event channel reopened"}),
                     );
                 }
-                _ => emit(
-                    json!({"event":"warning","host":self.peer.host,"channel":"events","code":"event_channel_rebuild_failed","recovered":false,"message":"Event channel could not be reopened"}),
-                ),
+                Ok(Ok(worker)) => {
+                    drop(worker);
+                    self.event_rebuild.failed();
+                    emit(
+                        json!({"event":"warning","host":self.peer.host,"channel":"events","code":"event_channel_rebuild_failed","recovered":false,"message":"Event channel could not be reopened"}),
+                    );
+                }
+                _ => {
+                    self.event_rebuild.failed();
+                    emit(
+                        json!({"event":"warning","host":self.peer.host,"channel":"events","code":"event_channel_rebuild_failed","recovered":false,"message":"Event channel could not be reopened"}),
+                    );
+                }
             }
         }
-        if self.health.degraded_channel("events").is_none()
-            || self.event_rebuilds >= MAX_EVENT_REBUILDS
-            || Instant::now() < self.next_event_rebuild
-        {
+        let degraded = self.health.degraded_channel("events").is_some();
+        if !self.event_rebuild.due(now, degraded) {
             return;
         }
         let Some(addr) = self.event_addr else {
             return;
         };
-        self.event_rebuilds += 1;
-        self.next_event_rebuild = Instant::now() + EVENT_REBUILD_INTERVAL;
+        self.event_rebuild.start_attempt(now);
         let key = zeroize::Zeroizing::new(self.event_key.clone());
         let health = self.health.clone();
         let old = self.events.take();
         let stop = Cancellation::default();
         let done = stop.clone();
-        if let Ok(worker) = thread::Builder::new()
+        match thread::Builder::new()
             .name("airplay-event-rebuild".into())
             .spawn(move || {
                 drop(old);
                 done.check()?;
                 EventWorker::connect_with_stop(addr, &key, health, done)
-            })
-        {
-            self.event_task = Some(EventTask {
-                stop,
-                worker: Some(worker),
-            });
+            }) {
+            Ok(worker) => {
+                self.event_task = Some(EventTask {
+                    stop,
+                    worker: Some(worker),
+                });
+            }
+            Err(_) => {
+                self.event_rebuild.failed();
+                emit(
+                    json!({"event":"warning","host":self.peer.host,"channel":"events","code":"event_channel_rebuild_failed","recovered":false,"message":"Event channel could not be reopened"}),
+                );
+            }
         }
     }
 
@@ -1360,12 +1505,14 @@ impl Member {
         self.probe_task.take();
         self.event_task.take();
         self.feedback.take();
+        self.events.take();
         // A receiver that took the session over must not receive a TEARDOWN from
         // the session it just displaced; the takeover already ended it.
         if self.session_started && !self.preempted && !self.ownership_loss_pending() {
-            let _ = self.conn.lock().unwrap().finish_session(&self.uri);
+            if let Some(mut connection) = lock_connection_bounded(&self.conn, WORKER_JOIN_BUDGET) {
+                let _ = connection.finish_session(&self.uri);
+            }
         }
-        self.events.take();
         self.ready = false;
     }
 
@@ -1380,6 +1527,36 @@ impl Drop for Member {
     }
 }
 
+fn lock_connection_bounded<'a>(
+    connection: &'a std::sync::Mutex<Connection>,
+    budget: Duration,
+) -> Option<std::sync::MutexGuard<'a, Connection>> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match connection.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(std::sync::TryLockError::Poisoned(error)) => return Some(error.into_inner()),
+        }
+    }
+}
+fn sleep_unless_cancelled(cancel: &Cancellation, wait: Duration) -> Result<()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        cancel.check()?;
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        thread::sleep((deadline - now).min(Duration::from_millis(10)));
+    }
+}
+
 /// Probe one member's `/info`, retrying a transient connection failure exactly
 /// like the old single-phase connect did.
 fn probe_member(peer: &Peer, cancel: &Cancellation, emit: &dyn Fn(Json)) -> Result<MemberProbe> {
@@ -1387,7 +1564,7 @@ fn probe_member(peer: &Peer, cancel: &Cancellation, emit: &dyn Fn(Json)) -> Resu
     loop {
         match MemberProbe::connect(peer, cancel.clone(), emit) {
             Ok(probe) => return Ok(probe),
-            Err(error) if attempt < MEMBER_SETUP_RETRIES => {
+            Err(error) if attempt < MEMBER_SETUP_RETRIES && !cancel.is_cancelled() => {
                 attempt += 1;
                 emit(json!({
                     "event": "warning",
@@ -1397,7 +1574,9 @@ fn probe_member(peer: &Peer, cancel: &Cancellation, emit: &dyn Fn(Json)) -> Resu
                     "recovered": false,
                     "message": error.to_string(),
                 }));
-                std::thread::sleep(MEMBER_SETUP_RETRY_DELAY);
+                if let Err(stop) = sleep_unless_cancelled(cancel, MEMBER_SETUP_RETRY_DELAY) {
+                    return Err(Fault::from_setup_error(peer.host, &stop).into());
+                }
             }
             Err(error) => return Err(Fault::from_setup_error(peer.host, &error).into()),
         }
@@ -1873,6 +2052,23 @@ fn ownership_unconfirmed(host: impl ToString) -> Fault {
     )
 }
 
+fn probe_block_reason(report: &Result<preemption::ProbeReport>) -> &'static str {
+    match report {
+        Ok(report) => match report.outcome {
+            preemption::ProbeOutcome::Free => "free",
+            preemption::ProbeOutcome::BusyElsewhere => "busy_elsewhere",
+            preemption::ProbeOutcome::OursActive => "ours_active",
+            preemption::ProbeOutcome::Gone => "gone",
+            preemption::ProbeOutcome::Unknown => match report.status_flags_state {
+                preemption::StatusFlagsState::Missing => "status_flags_missing",
+                preemption::StatusFlagsState::Invalid => "status_flags_invalid",
+                preemption::StatusFlagsState::NotRead
+                | preemption::StatusFlagsState::Present => "status_flags_unreadable",
+            },
+        },
+        Err(_) => "probe_failed",
+    }
+}
 /// Read-only preflight shared by transport retries and native standby resumes.
 /// No authentication, SETUP or RECORD may precede both complete free rounds.
 fn require_free_receivers(
@@ -1904,23 +2100,50 @@ fn require_free_receivers(
                 .collect::<Vec<_>>()
         });
         cancel.check()?;
-        let mut blocked = None;
+        let mut blocked: Option<(IpAddr, &'static str)> = None;
         for (peer, report) in peers.iter().zip(reports) {
             let free = report
                 .as_ref()
                 .is_ok_and(|r| r.outcome == preemption::ProbeOutcome::Free);
-            emit(
-                json!({"event":"warning","channel":"preemption","code":"automatic_start_probe",
-                "host":peer.host,"round":round + 1,"status_flags":report.as_ref().ok().and_then(|r| r.status_flags),
+            let reason = probe_block_reason(&report);
+            let (outcome, status_flags, status_flags_state, status_flags_present, probe_error) =
+                match &report {
+                    Ok(report) => (
+                        json!(report.outcome.name()),
+                        json!(report.status_flags),
+                        json!(report.status_flags_state.name()),
+                        json!(report.status_flags.is_some()),
+                        Json::Null,
+                    ),
+                    Err(error) => (
+                        json!("error"),
+                        Json::Null,
+                        json!("not_read"),
+                        json!(false),
+                        json!(format!("{error:#}")),
+                    ),
+                };
+            emit(json!({
+                "event":"warning","channel":"preemption","code":"automatic_start_probe",
+                "host":peer.host,"round":round + 1,
+                "status_flags":status_flags,
+                "status_flags_state":status_flags_state,
+                "status_flags_present":status_flags_present,
+                "outcome":outcome,
+                "probe_error":probe_error,
+                "reason":if free { Json::Null } else { json!(reason) },
                 "automatic_recovery_allowed":free && round == 1,"recovered":free,
-                "message":match &report { Ok(r) => format!("Automatic start ownership check: {}", r.outcome.name()), Err(e) => format!("Automatic start ownership check failed: {e:#}") }}),
-            );
-            if !free {
-                blocked.get_or_insert(peer.host);
+                "message":match &report {
+                    Ok(r) => format!("Automatic start ownership check: {} ({})", r.outcome.name(), r.status_flags_state.name()),
+                    Err(e) => format!("Automatic start ownership check failed: {e:#}"),
+                }
+            }));
+            if !free && blocked.is_none() {
+                blocked = Some((peer.host, reason));
             }
         }
-        if let Some(host) = blocked {
-            return Err(ownership_unconfirmed(host).into());
+        if let Some((host, reason)) = blocked {
+            return Err(preemption::ownership_unconfirmed_for(host, reason).into());
         }
         if round == 0 {
             let until = Instant::now() + preemption::CONFIRM_DELAY;
@@ -2047,7 +2270,7 @@ fn run_stream(
                 &emit,
             ) {
                 Ok(member) => break member,
-                Err(error) if attempt < MEMBER_SETUP_RETRIES => {
+                Err(error) if attempt < MEMBER_SETUP_RETRIES && !cancel.is_cancelled() => {
                     attempt += 1;
                     emit(json!({
                         "event": "warning",
@@ -2057,7 +2280,9 @@ fn run_stream(
                         "recovered": false,
                         "message": error.to_string(),
                     }));
-                    std::thread::sleep(MEMBER_SETUP_RETRY_DELAY);
+                    if let Err(stop) = sleep_unless_cancelled(cancel, MEMBER_SETUP_RETRY_DELAY) {
+                        return Err(Fault::from_setup_error(peer.host, &stop).into());
+                    }
                 }
                 Err(error) => return Err(Fault::from_setup_error(peer.host, &error).into()),
             }
@@ -2363,15 +2588,22 @@ fn send_packets(
             rooms
                 .into_iter()
                 .map(|(scope, (peers, initial))| {
-                    crate::volume::Worker::start_scoped(peers, volume.clone(), scope, initial)
+                    crate::volume::Worker::start_scoped_with_cancel(
+                        peers,
+                        volume.clone(),
+                        scope,
+                        initial,
+                        Some(cancel.clone()),
+                    )
                 })
                 .collect::<Result<Vec<_>>>()?
         } else {
             let initial = members.iter().find_map(|member| member.peer.volume);
-            vec![crate::volume::Worker::start(
+            vec![crate::volume::Worker::start_with_cancel(
                 volume_peers.clone(),
                 volume,
                 initial,
+                Some(cancel.clone()),
             )?]
         };
     let metadata_timeline =
@@ -2511,7 +2743,7 @@ fn send_packets(
                 // flowing, so a dead event channel costs metadata and buttons only
                 // until the next attempt. Bounded, because a receiver that refuses
                 // the channel will refuse it forever.
-                member.poll_event_rebuild(emit);
+                member.poll_event_rebuild(Instant::now(), emit);
             }
             if let Some(timer) = ptp {
                 let now = Instant::now();
@@ -2680,6 +2912,12 @@ fn send_packets(
                         telemetry.reanchored = schedule.reanchored;
                         telemetry.reanchor_shift_us = schedule.reanchor_shift_us;
                         if !shift.is_zero() {
+                            let delta_ns = i64::try_from(shift.as_nanos()).unwrap_or(i64::MAX);
+                            shift_cached_playout(
+                                members,
+                                delta_ns,
+                                schedule.shift.saturating_add(schedule.playout_lead),
+                            );
                             // Q43 §三, Q44 §一: a successful re-anchor is not
                             // automatically a transport failure. A missed deadline
                             // can be the local scheduler (GC, CPU contention,
@@ -2731,14 +2969,19 @@ fn send_packets(
             // unwind of an already-counted re-anchor, not a new timeline reset:
             // counting it would turn one stall into a stream of `latency_change`
             // events that nobody caused.
-            schedule.relax(now, late);
+            if let Some(removed) = schedule.relax_step(now, late, Duration::ZERO) {
+                let delta_ns = i64::try_from(removed.as_nanos()).unwrap_or(i64::MAX);
+                shift_cached_playout(
+                    members,
+                    -delta_ns,
+                    schedule.shift.saturating_add(schedule.playout_lead),
+                );
+            }
             if now >= next_sync {
                 let mut failed_clock = None;
                 for m in members.iter_mut() {
                     let local = offset_time(
-                        base_ns
-                            + schedule.anchor_shift_ns()
-                            + schedule.frames * 1_000_000_000 / u64::from(rate),
+                        base_ns + schedule.anchor_shift_ns() + schedule.timeline_ns(),
                         common_latency,
                         m.media.latency(),
                         m.peer.profile.sync_offset_ms,
@@ -2915,6 +3158,8 @@ fn send_packets(
     {
         (|| -> Result<()> {
             if let Some(source) = &live {
+                let cancel_at_entry = cancel.is_cancelled();
+                let started = Instant::now();
                 let render = offset_deadline(schedule.playout_deadline(), common_latency, 0)?;
                 let (fade, _) = source.silence_packet(0.0)?;
                 let mut sent = true;
@@ -2938,8 +3183,9 @@ fn send_packets(
                         )
                         .is_ok();
                 }
+                let mut truncated = false;
                 if sent {
-                    let until = render
+                    let desired_until = render
                         + Duration::from_nanos(FRAMES as u64 * 1_000_000_000 / u64::from(rate))
                         + Duration::from_millis(
                             members
@@ -2948,22 +3194,32 @@ fn send_packets(
                                 .max()
                                 .unwrap_or(0),
                         );
-                    while Instant::now() < until && !group_ownership_uncertain(members) {
+                    let deadline = final_drain_deadline(desired_until, started);
+                    while Instant::now() < deadline && !group_ownership_uncertain(members) {
+                        if cancel.is_cancelled() && !cancel_at_entry {
+                            break;
+                        }
                         if members
                             .iter_mut()
                             .any(|m| m.media.service_buffered(Instant::now()).is_err())
                         {
                             break;
                         }
-                        thread::sleep(Duration::from_millis(2));
+                        let now = Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        thread::sleep((deadline - now).min(DRAIN_POLL));
                     }
+                    truncated = !group_ownership_uncertain(members)
+                        && Instant::now() < desired_until;
                 }
                 // A normal stop sends one faded final packet and drains it. That
                 // is a deliberate end of the timeline, not a `flush` reset: the
                 // receiver is never asked to discard queued audio, so a normal
                 // stop keeps every reset bucket at zero.
                 if !group_ownership_uncertain(members) {
-                    emit(json!({"event":"timeline_drained","faded":sent}));
+                    emit(json!({"event":"timeline_drained","faded":sent,"truncated":truncated}));
                 }
             }
             Ok(())
@@ -3143,6 +3399,47 @@ pub(crate) fn emit_session_summary(
     }
 }
 
+fn ownership_timeout_warning(
+    member: &Member,
+    round: &PreemptionRound,
+    media_healthy: bool,
+    elapsed: Duration,
+    now: Instant,
+) -> Json {
+    let mut event = json!({
+        "event": "warning",
+        "host": member.peer.host.to_string(),
+        "channel": "preemption",
+        "code": "ownership_timeout",
+        "recovered": false,
+        "timeout_ms": OWNERSHIP_CHECK_TIMEOUT.as_millis() as u64,
+        "elapsed_ms": elapsed.as_millis() as u64,
+        "media_healthy": media_healthy,
+        "signals": round.signals.iter().map(|signal| signal.name()).collect::<Vec<_>>(),
+        "liveness_failures": member.preemption.liveness_failures(),
+        "probe_in_flight": member.probe_task.is_some(),
+        "ownership_uncertain": member.ownership_uncertain,
+        "queueing": member.preemption.queueing(),
+        "scheduled_ms": member.preemption.scheduled().map(|at| at.saturating_duration_since(now).as_millis() as u64),
+        "message": format!("Ownership verification did not settle within {} s; yielding ownership_unconfirmed", OWNERSHIP_CHECK_TIMEOUT.as_secs()),
+    });
+    if let Some(probe) = &round.probe {
+        event["tcp_liveness"] = json!(probe.liveness.name());
+        event["we_hold_session"] = json!(probe.we_hold_session);
+        match &probe.result {
+            Ok(report) => {
+                event["outcome"] = json!(report.outcome.name());
+                event["status_flags"] = json!(report.status_flags);
+                event["status_flags_state"] = json!(report.status_flags_state.name());
+            }
+            Err(error) => {
+                event["outcome"] = json!("error");
+                event["probe_error"] = json!(format!("{error:#}"));
+            }
+        }
+    }
+    event
+}
 /// A confirmed takeover yields until the user explicitly starts playback again.
 fn preemption_fault(member: &Member) -> Fault {
     Fault::new(
@@ -3269,6 +3566,7 @@ fn preemption_probe(
         Ok(report) => {
             event["outcome"] = json!(report.outcome.name());
             event["status_flags"] = json!(report.status_flags);
+            event["status_flags_state"] = json!(report.status_flags_state.name());
             // Telemetry only: bit 14 says the stereo partner is unreachable. It
             // has no session-ownership meaning and never changes the verdict.
             event["stereo_partner_unreachable"] = json!(
@@ -3276,34 +3574,51 @@ fn preemption_probe(
                     .status_flags
                     .is_some_and(|flags| flags & preemption::STEREO_PARTNER_UNREACHABLE != 0)
             );
-            event["message"] = json!(match (report.outcome, report.status_flags) {
+            event["message"] = json!(match (
+                report.outcome,
+                report.status_flags,
+                report.status_flags_state
+            ) {
                 // A group-wide failure is never reported as a dead device: the
                 // evidence belongs to our own side (Q42).
                 _ if local_suspected => {
                     "Every receiver failed its liveness probe in the same round; treating it as a local network problem, not a dead device".to_string()
                 }
-                (preemption::ProbeOutcome::Gone, _)
+                (preemption::ProbeOutcome::Gone, _, _)
                     if probed == preemption::ReceiverLiveness::Refused =>
                 {
                     "Receiver refused the control connection (the host is alive, it is just not serving AirPlay); ownership is unconfirmed"
                         .to_string()
                 }
-                (preemption::ProbeOutcome::Gone, _) => {
+                (preemption::ProbeOutcome::Gone, _, _) => {
                     "Receiver control port is not reachable; ownership is unconfirmed".to_string()
                 }
-                (_, Some(flags)) => {
+                (_, Some(flags), _) => {
                     format!("Receiver /info statusFlags=0x{flags:016x} ({flags})")
                 }
-                (preemption::ProbeOutcome::OursActive, None) => {
+                (preemption::ProbeOutcome::OursActive, None, _) => {
                     "Receiver /info has no usable statusFlags; keeping our session (conservative)"
                         .to_string()
                 }
-                (_, None) =>
-                    "Receiver /info has no usable statusFlags; ownership is unconfirmed".to_string(),
+                (_, None, preemption::StatusFlagsState::Missing) => {
+                    "Receiver /info omitted statusFlags; ownership cannot be confirmed".to_string()
+                }
+                (_, None, preemption::StatusFlagsState::Invalid) => {
+                    "Receiver /info statusFlags is not an unsigned integer; ownership cannot be confirmed"
+                        .to_string()
+                }
+                (_, None, preemption::StatusFlagsState::NotRead) => {
+                    "Receiver /info statusFlags was not read; ownership cannot be confirmed"
+                        .to_string()
+                }
+                (_, None, preemption::StatusFlagsState::Present) => {
+                    "Receiver /info has no usable statusFlags; ownership is unconfirmed".to_string()
+                }
             });
         }
         Err(error) => {
             event["outcome"] = json!("error");
+            event["status_flags_state"] = json!("not_read");
             event["message"] = json!(format!(
                 "Receiver status probe failed ({error:#}); ownership is unconfirmed"
             ));
@@ -3482,6 +3797,13 @@ fn transport_metrics(
         .unwrap_or(playout);
     with_lead(snapshot, lead, schedule, baseline, telemetry.session_epoch)
 }
+fn shift_cached_playout(members: &mut [Member], delta_ns: i64, extra: Duration) {
+    for member in members {
+        if member.media.supports_timeline_shift() {
+            member.media.packetizer.shift_playout_ns(delta_ns, extra);
+        }
+    }
+}
 #[derive(Default)]
 struct LiveLead {
     sequence: u64,
@@ -3509,12 +3831,11 @@ impl LiveLead {
         telemetry.lead_extra_ms = schedule.playout_lead.as_secs_f64() * 1000.0;
         if applied_us != 0 {
             telemetry.record_lead_shift(applied_us);
-            for member in members {
-                member
-                    .media
-                    .packetizer
-                    .shift_playout(applied_us, schedule.playout_lead);
-            }
+            shift_cached_playout(
+                members,
+                applied_us.saturating_mul(1_000),
+                schedule.shift.saturating_add(schedule.playout_lead),
+            );
         }
         // No-ops and clamps must acknowledge the real result, too.
         with_lead(
@@ -3653,8 +3974,12 @@ fn clock_may_resume(timer: &PtpMaster, members: &[Member], pending: bool) -> boo
 }
 /// Event-channel rebuild budget. Each attempt is a fresh TCP connection with the
 /// same key; audio is never touched.
-const MAX_EVENT_REBUILDS: u8 = 3;
+const MAX_EVENT_REBUILD_ATTEMPTS: u8 = 3;
 const EVENT_REBUILD_INTERVAL: Duration = Duration::from_secs(2);
+const EVENT_REBUILD_STABLE: Duration = Duration::from_secs(5);
+const MAX_FINAL_DRAIN: Duration = Duration::from_secs(1);
+const DRAIN_POLL: Duration = Duration::from_millis(2);
+const OWNERSHIP_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// One retry per member: enough to ride out a transient refusal, short enough that
 /// a stereo pair does not wait seconds before giving up.
 const MEMBER_SETUP_RETRIES: u8 = 1;
@@ -3664,6 +3989,9 @@ fn offset_time(base: u64, common: Duration, own: Duration, offset_ms: i32) -> Re
         base as i128 + common.as_nanos() as i128 - own.as_nanos() as i128
             + i128::from(offset_ms) * 1_000_000,
     )?)
+}
+fn final_drain_deadline(desired_until: Instant, started: Instant) -> Instant {
+    desired_until.min(started + MAX_FINAL_DRAIN)
 }
 fn offset_deadline(base: Instant, lead: Duration, offset_ms: i32) -> Result<Instant> {
     let ns = lead.as_nanos() as i128 + i128::from(offset_ms) * 1_000_000;
@@ -4080,6 +4408,14 @@ mod tests {
     /// probe and closes immediately without a request. Such connections are
     /// skipped: they are not `/info` probes and must not consume a response.
     fn status_probe_server_seq(responses: Vec<Option<u64>>) -> (SocketAddr, JoinHandle<()>) {
+        status_probe_server_fields(
+            responses
+                .into_iter()
+                .map(|flags| flags.map(|flags| Value::Integer(flags.into())))
+                .collect(),
+        )
+    }
+    fn status_probe_server_fields(responses: Vec<Option<Value>>) -> (SocketAddr, JoinHandle<()>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let worker = thread::spawn(move || {
@@ -4095,8 +4431,8 @@ mod tests {
                     };
                     assert!(request.first.starts_with("GET /info"));
                     let mut body = Dictionary::new();
-                    if let Some(flags) = status_flags {
-                        body.insert("statusFlags".into(), Value::Integer(flags.into()));
+                    if let Some(flags) = status_flags.clone() {
+                        body.insert("statusFlags".into(), flags);
                     }
                     let mut bytes = Vec::new();
                     Value::Dictionary(body)
@@ -4278,8 +4614,7 @@ mod tests {
             clock_frozen: false,
             event_addr: None,
             event_key: Vec::new(),
-            event_rebuilds: 0,
-            next_event_rebuild: Instant::now(),
+            event_rebuild: EventRebuildBudget::new(Instant::now()),
             preemption: preemption::Tracker::default(),
             preempted: false,
             ownership_uncertain: false,
@@ -4288,6 +4623,48 @@ mod tests {
             event_task: None,
         };
         (member, worker, methods)
+    }
+    fn finished_probe_task(round: PreemptionRound) -> ProbeTask {
+        let worker = thread::spawn(move || round);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !worker.is_finished() {
+            assert!(Instant::now() < deadline, "probe task did not finish");
+            thread::yield_now();
+        }
+        ProbeTask {
+            stop: Cancellation::default(),
+            worker: Some(worker),
+        }
+    }
+    fn wait_for_event_task(member: &Member) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while member.event_task.as_ref().is_some_and(|task| {
+            !task
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+        }) {
+            assert!(Instant::now() < deadline, "event task did not finish");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn degraded_events_health() -> Health {
+        let health = Health::default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            drop(socket);
+        });
+        let worker = EventWorker::connect(address, &[9; 32], health.clone()).unwrap();
+        server.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while health.degraded_channel("events").is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(health.degraded_channel("events").is_some());
+        drop(worker);
+        health
     }
     #[test]
     fn group_stop_preserves_normal_fade_and_teardown() {
@@ -5929,8 +6306,15 @@ mod tests {
             .find(|event| event["code"] == "preemption_probe")
             .expect("probe outcome must be logged");
         assert_eq!(probe["outcome"], "unknown");
+        assert_eq!(probe["status_flags_state"], "missing");
         assert!(probe["status_flags"].is_null());
         assert_eq!(probe["tcp_reachable"], true);
+        assert!(
+            probe["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("omitted statusFlags")),
+            "{probe}"
+        );
         drop(events);
         drop(member);
         worker.join().unwrap();
@@ -7455,15 +7839,36 @@ mod tests {
             "malformed-json",
             "empty-accessory",
             "empty-controller",
+            "oversized-accessory",
+            "oversized-controller",
         ] {
             let mut credentials = synthetic_credentials();
             match invalid {
                 "empty-accessory" => credentials.accessory_id.clear(),
                 "empty-controller" => credentials.controller_id.clear(),
+                "oversized-accessory" => {
+                    credentials.accessory_id = vec![b'a'; crate::auth::MAX_IDENTITY_BYTES + 1];
+                }
+                "oversized-controller" => {
+                    credentials.controller_id = vec![b'c'; crate::auth::MAX_IDENTITY_BYTES + 1];
+                }
                 _ => {}
             }
-            crate::credentials::save(&root.0, id, &credentials).unwrap();
             let target = crate::credentials::path(&root.0, id);
+            match invalid {
+                "empty-accessory"
+                | "empty-controller"
+                | "oversized-accessory"
+                | "oversized-controller" => {
+                    crate::credentials::write_test_payload(
+                        &root.0,
+                        id,
+                        &serde_json::to_vec(&credentials).unwrap(),
+                    )
+                    .unwrap();
+                }
+                _ => crate::credentials::save(&root.0, id, &credentials).unwrap(),
+            }
             if invalid == "unsupported" {
                 std::fs::write(&target, b"W2AP\x02").unwrap();
             } else if invalid == "tampered" {
@@ -7814,5 +8219,929 @@ mod tests {
         // Less than 2 peers in multi_room should fail
         o.peers.truncate(1);
         assert!(o.validate().is_err());
+    }
+    #[test]
+    fn final_drain_deadline_caps_large_latency() {
+        let started = Instant::now();
+        assert_eq!(
+            final_drain_deadline(started + Duration::from_secs(10), started),
+            started + MAX_FINAL_DRAIN
+        );
+        let short = started + Duration::from_millis(300);
+        assert_eq!(final_drain_deadline(short, started), short);
+        let exact = started + MAX_FINAL_DRAIN;
+        assert_eq!(final_drain_deadline(exact, started), exact);
+    }
+    #[test]
+    fn final_drain_is_bounded_for_large_receiver_latency() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut member, server, _methods) = local_member_with(receiver.local_addr().unwrap(), None);
+        member
+            .media
+            .connect_audio(receiver.local_addr().unwrap())
+            .unwrap();
+        member
+            .media
+            .configure_latency(Duration::from_secs(10), false);
+        let source = crate::live::tests::source();
+        let cancel = Cancellation::default();
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let started = Instant::now();
+        let mut members = vec![member];
+        let ended = send_packets(
+            &summary_options("", "single", 0),
+            &cancel,
+            &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits())),
+            crate::volume::Control::default(),
+            Some(&source),
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            None,
+            &[],
+            None,
+            &|event| {
+                if event["event"] == "streaming" {
+                    cancel.cancel();
+                }
+                sink.lock().unwrap().push(event);
+            },
+        )
+        .unwrap();
+        assert!(matches!(ended, StreamEnd::Finished));
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "large receiver latency must not stretch the final drain"
+        );
+        let events = events.lock().unwrap();
+        let drained: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "timeline_drained")
+            .collect();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0]["faded"], true);
+        assert_eq!(drained[0]["truncated"], true);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event["event"] == "session_summary")
+                .count(),
+            1
+        );
+        drop(events);
+        drop(members);
+        server.join().unwrap();
+    }
+    #[test]
+    fn final_drain_stops_promptly_when_cancel_arrives_during_wait() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let watcher_socket = receiver.try_clone().unwrap();
+        let (mut member, server, _methods) = local_member_with(receiver.local_addr().unwrap(), None);
+        member
+            .media
+            .connect_audio(receiver.local_addr().unwrap())
+            .unwrap();
+        member
+            .media
+            .configure_latency(Duration::from_secs(10), true);
+        let source = crate::live::tests::source();
+        for _ in 0..5 {
+            crate::live::tests::feed(&source, 0.1);
+        }
+        let cancel = Cancellation::default();
+        let watcher_cancel = cancel.clone();
+        let canceled_at = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let stamp = canceled_at.clone();
+        let watcher = thread::spawn(move || {
+            let mut cipher = crate::crypto::Cipher::new([7; 32]);
+            let mut buf = [0u8; 2048];
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                let Ok(n) = watcher_socket.recv(&mut buf) else {
+                    break;
+                };
+                if n < 20 || buf[1] & 0x7f != 96 {
+                    continue;
+                }
+                let Ok(clear) = cipher.decrypt(&buf[12..n - 8], &buf[4..12]) else {
+                    continue;
+                };
+                if clear.iter().all(|byte| *byte == 0) {
+                    *stamp.lock().unwrap() = Some(Instant::now());
+                    watcher_cancel.cancel();
+                    break;
+                }
+            }
+        });
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let mut members = vec![member];
+        let ended = send_packets(
+            &summary_options("", "single", 1),
+            &cancel,
+            &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.1f32.to_bits())),
+            crate::volume::Control::default(),
+            Some(&source),
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            None,
+            &[],
+            None,
+            &|event| sink.lock().unwrap().push(event),
+        )
+        .unwrap();
+        watcher.join().unwrap();
+        assert!(matches!(ended, StreamEnd::Finished));
+        let stamped = canceled_at
+            .lock()
+            .unwrap()
+            .expect("the final faded packet must be observed");
+        assert!(
+            stamped.elapsed() < Duration::from_millis(400),
+            "a late stop must interrupt the drain wait promptly"
+        );
+        let events = events.lock().unwrap();
+        let drained = events
+            .iter()
+            .find(|event| event["event"] == "timeline_drained")
+            .expect("the drain must still be reported");
+        assert_eq!(drained["faded"], true);
+        assert_eq!(drained["truncated"], true);
+        drop(events);
+        drop(members);
+        server.join().unwrap();
+    }
+    #[test]
+    fn probe_and_event_tasks_cancel_before_joining() {
+        let stop = Cancellation::default();
+        let done = stop.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            while !done.is_cancelled() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            PreemptionRound {
+                media_healthy: false,
+                signals: Vec::new(),
+                probe: None,
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let mut probe = Some(ProbeTask {
+            stop,
+            worker: Some(worker),
+        });
+        let started = Instant::now();
+        drop(probe.take());
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let stop = Cancellation::default();
+        let done = stop.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || -> Result<EventWorker> {
+            ready_tx.send(()).unwrap();
+            while !done.is_cancelled() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            anyhow::bail!("cancelled")
+        });
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let mut event = Some(EventTask {
+            stop,
+            worker: Some(worker),
+        });
+        let started = Instant::now();
+        drop(event.take());
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+    #[test]
+    fn member_close_cancels_an_in_flight_event_task() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut member, server, methods) =
+            local_member_with(receiver.local_addr().unwrap(), None);
+        let stop = Cancellation::default();
+        let done = stop.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || -> Result<EventWorker> {
+            ready_tx.send(()).unwrap();
+            while !done.is_cancelled() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            anyhow::bail!("cancelled")
+        });
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        member.event_task = Some(EventTask {
+            stop,
+            worker: Some(worker),
+        });
+        member.preempted = true;
+        let started = Instant::now();
+        member.close();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(member.event_task.is_none());
+        drop(member);
+        server.join().unwrap();
+        assert!(!methods.lock().unwrap().iter().any(|method| method == "TEARDOWN"));
+    }
+    #[test]
+    fn member_close_is_bounded_while_the_connection_lock_is_held() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut member, server, methods) =
+            local_member_with(receiver.local_addr().unwrap(), None);
+        let connection = member.conn.clone();
+        let guard = connection.lock().unwrap();
+        let started = Instant::now();
+        member.close();
+        assert!(started.elapsed() < Duration::from_millis(500));
+        drop(guard);
+        drop(member);
+        server.join().unwrap();
+        assert!(!methods.lock().unwrap().iter().any(|method| method == "TEARDOWN"));
+    }
+    #[test]
+    fn cancelling_during_member_setup_retry_sleep_stops_promptly() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            drop(socket);
+        });
+        let peer = Peer {
+            receiver_id: String::new(),
+            group_id: None,
+            host: address.ip(),
+            port: address.port(),
+            codecs: Vec::new(),
+            profile: crate::profile::Profile::default(),
+            volume: None,
+        };
+        let cancel = Cancellation::default();
+        let started = Instant::now();
+        let result = probe_member(&peer, &cancel, &|event| {
+            if event["code"] == "member_setup_retry" {
+                cancel.cancel();
+            }
+        });
+        let error = result
+            .err()
+            .expect("cancellation must end the retry");
+        assert!(started.elapsed() < Duration::from_millis(200));
+        let fault = error.downcast_ref::<Fault>().unwrap();
+        assert_eq!(fault.code, "cancelled");
+        assert_eq!(fault.channel, "setup");
+        server.join().unwrap();
+    }
+    #[test]
+    fn pre_cancelled_member_probe_does_not_retry() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = Peer {
+            receiver_id: String::new(),
+            group_id: None,
+            host: address.ip(),
+            port: address.port(),
+            codecs: Vec::new(),
+            profile: crate::profile::Profile::default(),
+            volume: None,
+        };
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        let started = Instant::now();
+        let error = probe_member(&peer, &cancel, &|event| {
+            panic!("pre-cancelled probe must not emit a retry: {event}")
+        })
+        .err()
+        .expect("pre-cancelled probe must fail");
+        assert!(started.elapsed() < Duration::from_millis(100));
+        let fault = error.downcast_ref::<Fault>().unwrap();
+        assert_eq!(fault.code, "cancelled");
+        assert_eq!(fault.channel, "setup");
+    }
+    #[test]
+    fn event_rebuild_budget_resets_only_after_stable_health() {
+        let start = Instant::now();
+        let mut budget = EventRebuildBudget::new(start);
+        for attempt in 0..MAX_EVENT_REBUILD_ATTEMPTS {
+            let now = start + EVENT_REBUILD_INTERVAL * u32::from(attempt);
+            assert!(budget.due(now, true), "attempt {attempt}");
+            budget.start_attempt(now);
+            assert_eq!(budget.failures, attempt + 1);
+            assert!(!budget.due(now, true), "interval must gate retries");
+        }
+        assert!(!budget.due(start + Duration::from_secs(30), true));
+        let success = start + Duration::from_secs(40);
+        budget.rebuilt(success, true);
+        budget.observe(success + Duration::from_secs(4), false);
+        assert_eq!(budget.failures, MAX_EVENT_REBUILD_ATTEMPTS);
+        budget.observe(success + EVENT_REBUILD_STABLE, false);
+        assert_eq!(budget.failures, 0);
+        assert!(budget.due(success + EVENT_REBUILD_STABLE, true));
+
+        let mut short = EventRebuildBudget::new(start);
+        short.start_attempt(start);
+        let success = start + Duration::from_secs(1);
+        short.rebuilt(success, true);
+        short.observe(success + Duration::from_secs(2), true);
+        assert_eq!(short.failures, 1);
+        assert!(short.healthy_since.is_none());
+    }
+    #[test]
+    fn event_channel_rebuild_uses_worker_clear_and_resets_after_stable_health() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let health = degraded_events_health();
+        let (mut member, server, _methods) =
+            local_member_with_health(receiver.local_addr().unwrap(), None, health);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        member.event_addr = Some(closed.local_addr().unwrap());
+        drop(closed);
+        let events = std::sync::Mutex::new(Vec::new());
+        let mut now = Instant::now();
+        for _ in 0..MAX_EVENT_REBUILD_ATTEMPTS {
+            member.poll_event_rebuild(now, &|event| events.lock().unwrap().push(event));
+            assert!(member.event_task.is_some());
+            wait_for_event_task(&member);
+            member.poll_event_rebuild(now, &|event| events.lock().unwrap().push(event));
+            assert!(member.event_task.is_none());
+            now += EVENT_REBUILD_INTERVAL;
+        }
+        assert_eq!(member.event_rebuild.failures, MAX_EVENT_REBUILD_ATTEMPTS);
+        member.poll_event_rebuild(now + Duration::from_secs(30), &|event| {
+            events.lock().unwrap().push(event)
+        });
+        assert!(member.event_task.is_none());
+        assert_eq!(
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event["code"] == "event_channel_rebuild_failed")
+                .count(),
+            usize::from(MAX_EVENT_REBUILD_ATTEMPTS)
+        );
+        drop(member);
+        server.join().unwrap();
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let health = degraded_events_health();
+        let (mut recover, server, _methods) =
+            local_member_with_health(receiver.local_addr().unwrap(), None, health);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        recover.event_addr = Some(listener.local_addr().unwrap());
+        recover.event_key = vec![9; 32];
+        let events = std::sync::Mutex::new(Vec::new());
+        let started = Instant::now();
+        recover.poll_event_rebuild(started, &|event| events.lock().unwrap().push(event));
+        assert!(recover.event_task.is_some());
+        wait_for_event_task(&recover);
+        recover.poll_event_rebuild(started, &|event| events.lock().unwrap().push(event));
+        assert!(recover.health.degraded_channel("events").is_none());
+        assert_eq!(recover.event_rebuild.failures, 1);
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event["code"] == "event_channel_rebuilt"));
+        recover.poll_event_rebuild(started + EVENT_REBUILD_STABLE, &|event| {
+            events.lock().unwrap().push(event)
+        });
+        assert_eq!(recover.event_rebuild.failures, 0);
+        drop(recover);
+        drop(listener);
+        server.join().unwrap();
+    }
+    #[test]
+    fn automatic_start_probe_distinguishes_missing_invalid_and_busy_evidence() {
+        let free = || Some(Value::Integer(0u64.into()));
+        for (field, outcome, state, reason, present) in [
+            (
+                None,
+                "unknown",
+                "missing",
+                "status_flags_missing",
+                false,
+            ),
+            (
+                Some(Value::String("not-a-number".into())),
+                "unknown",
+                "invalid",
+                "status_flags_invalid",
+                false,
+            ),
+            (
+                Some(Value::Integer((-1i64).into())),
+                "unknown",
+                "invalid",
+                "status_flags_invalid",
+                false,
+            ),
+            (
+                Some(Value::Integer(preemption::RECEIVER_SESSION_ACTIVE.into())),
+                "busy_elsewhere",
+                "present",
+                "busy_elsewhere",
+                true,
+            ),
+        ] {
+            let (left_addr, left_server) =
+                status_probe_server_fields(vec![free(), free()]);
+            let (right_addr, right_server) = status_probe_server_fields(vec![free(), field]);
+            let peers: Vec<Peer> = [left_addr, right_addr]
+                .into_iter()
+                .map(|addr| Peer {
+                    receiver_id: String::new(),
+                    group_id: None,
+                    host: addr.ip(),
+                    port: addr.port(),
+                    codecs: Vec::new(),
+                    profile: Default::default(),
+                    volume: None,
+                })
+                .collect();
+            let emitted = std::sync::Mutex::new(Vec::new());
+            let result = require_free_receivers(&peers, &Cancellation::default(), &|event| {
+                emitted.lock().unwrap().push(event)
+            });
+            let fault = result
+                .expect_err("unreadable or busy flags must not authorize automatic start")
+                .downcast::<Fault>()
+                .unwrap();
+            assert_eq!(fault.code, "ownership_unconfirmed");
+            assert!(!fault.retryable);
+            assert_eq!(fault.reason.as_deref(), Some(reason));
+            assert!(fault.message.contains(reason), "{}", fault.message);
+            let events = emitted.lock().unwrap();
+            let warning = events
+                .iter()
+                .find(|event| {
+                    event["code"] == "automatic_start_probe"
+                        && event["round"] == 2
+                        && event["outcome"] == outcome
+                })
+                .expect("the blocked round must keep structured evidence");
+            assert_eq!(warning["status_flags_state"], state);
+            assert_eq!(warning["status_flags_present"], present);
+            assert_eq!(warning["recovered"], false);
+            assert_eq!(warning["automatic_recovery_allowed"], false);
+            assert_eq!(warning["reason"], reason);
+            drop(events);
+            left_server.join().unwrap();
+            right_server.join().unwrap();
+        }
+
+        let (left_addr, left_server) =
+            status_probe_server_fields(vec![free(), free()]);
+        let (right_addr, right_server) =
+            status_probe_server_fields(vec![free(), free()]);
+        let peers: Vec<Peer> = [left_addr, right_addr]
+            .into_iter()
+            .map(|addr| Peer {
+                receiver_id: String::new(),
+                group_id: None,
+                host: addr.ip(),
+                port: addr.port(),
+                codecs: Vec::new(),
+                profile: Default::default(),
+                volume: None,
+            })
+            .collect();
+        let emitted = std::sync::Mutex::new(Vec::new());
+        require_free_receivers(&peers, &Cancellation::default(), &|event| {
+            emitted.lock().unwrap().push(event)
+        })
+        .unwrap();
+        let events = emitted.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(events.iter().all(|event| {
+            event["outcome"] == "free"
+                && event["status_flags_state"] == "present"
+                && event["status_flags_present"] == true
+                && event["recovered"] == true
+                && event["message"].as_str().is_some_and(|message| message.contains("present"))
+        }));
+        assert!(events
+            .iter()
+            .filter(|event| event["round"] == 2)
+            .all(|event| event["automatic_recovery_allowed"] == true));
+        drop(events);
+        left_server.join().unwrap();
+        right_server.join().unwrap();
+    }
+    #[test]
+    fn automatic_start_probe_error_emits_not_read_evidence() {
+        let (left_addr, left_server) = status_probe_server_fields(vec![Some(Value::Integer(0u64.into()))]);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead = closed.local_addr().unwrap();
+        drop(closed);
+        let peers: Vec<Peer> = [left_addr, dead]
+            .into_iter()
+            .map(|addr| Peer {
+                receiver_id: String::new(),
+                group_id: None,
+                host: addr.ip(),
+                port: addr.port(),
+                codecs: Vec::new(),
+                profile: Default::default(),
+                volume: None,
+            })
+            .collect();
+        let emitted = std::sync::Mutex::new(Vec::new());
+        let result = require_free_receivers(&peers, &Cancellation::default(), &|event| {
+            emitted.lock().unwrap().push(event)
+        });
+        let fault = result.unwrap_err().downcast::<Fault>().unwrap();
+        assert_eq!(fault.code, "ownership_unconfirmed");
+        assert!(!fault.retryable);
+        assert_eq!(fault.reason.as_deref(), Some("probe_failed"));
+        let events = emitted.lock().unwrap();
+        let warning = events
+            .iter()
+            .find(|event| event["outcome"] == "error")
+            .expect("the failed probe must be reported");
+        assert_eq!(warning["status_flags_state"], "not_read");
+        assert_eq!(warning["status_flags_present"], false);
+        assert!(warning["status_flags"].is_null());
+        assert!(warning["probe_error"].as_str().is_some());
+        assert_eq!(warning["reason"], "probe_failed");
+        drop(events);
+        left_server.join().unwrap();
+    }
+    #[test]
+    fn ownership_timeout_emits_evidence_before_yielding() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut member, server, _methods) = local_member_with(receiver.local_addr().unwrap(), None);
+        let now = Instant::now();
+        member.ownership_check_started = Some(now);
+        member.ownership_uncertain = true;
+        member
+            .health
+            .preemption_signal(preemption::Signal::FeedbackLost);
+        let signals = member.health.take_preemption_signals();
+        let round = PreemptionRound {
+            media_healthy: false,
+            signals,
+            probe: Some(RoundProbe {
+                liveness: preemption::ReceiverLiveness::Alive,
+                result: Ok(preemption::ProbeReport {
+                    outcome: preemption::ProbeOutcome::Unknown,
+                    status_flags: None,
+                    status_flags_state: preemption::StatusFlagsState::Missing,
+                }),
+                we_hold_session: false,
+            }),
+        };
+        let emitted = std::sync::Mutex::new(Vec::new());
+        let (poll, _) = member.apply_preemption(
+            round,
+            now + OWNERSHIP_CHECK_TIMEOUT,
+            &|event| emitted.lock().unwrap().push(event),
+            false,
+        );
+        let fault = match poll {
+            PreemptionPoll::Yield(fault) => fault,
+            other => panic!("timeout must yield ownership_unconfirmed: {other:?}"),
+        };
+        assert_eq!(fault.code, "ownership_unconfirmed");
+        assert!(!fault.retryable);
+        assert_eq!(fault.reason.as_deref(), Some("ownership_timeout"));
+        let events = emitted.lock().unwrap();
+        let timeout = events
+            .iter()
+            .find(|event| event["code"] == "ownership_timeout")
+            .expect("the timeout must emit evidence");
+        assert_eq!(timeout["channel"], "preemption");
+        assert_eq!(timeout["host"], "127.0.0.1");
+        assert_eq!(timeout["recovered"], false);
+        assert_eq!(timeout["timeout_ms"], 15000);
+        assert_eq!(timeout["elapsed_ms"], 15000);
+        assert_eq!(timeout["media_healthy"], false);
+        assert_eq!(timeout["signals"], json!(["feedback_lost"]));
+        assert_eq!(timeout["outcome"], "unknown");
+        assert!(timeout["status_flags"].is_null());
+        assert_eq!(timeout["status_flags_state"], "missing");
+        assert_eq!(timeout["tcp_liveness"], "alive");
+        assert_eq!(timeout["we_hold_session"], false);
+        assert_eq!(timeout["probe_in_flight"], false);
+        assert_eq!(timeout["ownership_uncertain"], true);
+        assert_eq!(timeout["queueing"], false);
+        drop(events);
+        drop(member);
+        server.join().unwrap();
+    }
+    #[test]
+    fn ownership_timeout_reports_in_flight_probe_without_completed_evidence() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut member, server, _methods) = local_member_with(receiver.local_addr().unwrap(), None);
+        let stop = Cancellation::default();
+        let done = stop.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            while !done.is_cancelled() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            PreemptionRound {
+                media_healthy: false,
+                signals: Vec::new(),
+                probe: None,
+            }
+        });
+        ready_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        member.probe_task = Some(ProbeTask {
+            stop,
+            worker: Some(worker),
+        });
+        let now = Instant::now();
+        member.ownership_check_started = Some(now);
+        member.ownership_uncertain = true;
+        let round = PreemptionRound {
+            media_healthy: false,
+            signals: vec![preemption::Signal::ClockLost],
+            probe: None,
+        };
+        let emitted = std::sync::Mutex::new(Vec::new());
+        let (poll, _) = member.apply_preemption(
+            round,
+            now + OWNERSHIP_CHECK_TIMEOUT,
+            &|event| emitted.lock().unwrap().push(event),
+            false,
+        );
+        assert!(matches!(poll, PreemptionPoll::Yield(ref fault) if fault.code == "ownership_unconfirmed"));
+        let events = emitted.lock().unwrap();
+        let timeout = events
+            .iter()
+            .find(|event| event["code"] == "ownership_timeout")
+            .expect("the timeout must emit evidence");
+        assert_eq!(timeout["signals"], json!(["clock_lost"]));
+        assert_eq!(timeout["probe_in_flight"], true);
+        assert!(timeout.get("outcome").is_none());
+        drop(events);
+        drop(member);
+        server.join().unwrap();
+    }
+    #[test]
+    fn invalid_status_flags_require_manual_reconnect() {
+        let (probe_addr, probe_server) = status_probe_server_fields(vec![Some(Value::String(
+            "oops".into(),
+        ))]);
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut member, worker, _methods) =
+            local_member_with_health(receiver.local_addr().unwrap(), None, Health::default());
+        member.peer.port = probe_addr.port();
+        member
+            .health
+            .preemption_signal(preemption::Signal::ConnectionClose);
+        let emitted = std::sync::Mutex::new(Vec::new());
+        let (poll, _) = member.poll_preemption(
+            &Cancellation::default(),
+            Instant::now() + Duration::from_secs(3),
+            &|event| emitted.lock().unwrap().push(event),
+        );
+        assert!(matches!(
+            poll,
+            PreemptionPoll::Yield(ref fault) if fault.code == "ownership_unconfirmed" && !fault.retryable
+        ));
+        let events = emitted.lock().unwrap();
+        let probe = events
+            .iter()
+            .find(|event| event["code"] == "preemption_probe")
+            .expect("the invalid probe must be logged");
+        assert_eq!(probe["outcome"], "unknown");
+        assert_eq!(probe["status_flags_state"], "invalid");
+        assert!(probe["status_flags"].is_null());
+        let message = probe["message"].as_str().unwrap();
+        assert!(message.contains("not an unsigned integer"), "{message}");
+        drop(events);
+        drop(member);
+        worker.join().unwrap();
+        probe_server.join().unwrap();
+    }
+    #[test]
+    fn completed_preemption_probe_refreshes_stale_media_health() {
+        let (mut member, _receiver, worker) = local_member();
+        let now = Instant::now();
+        member.media.reset_watchdog(now);
+        let stale = PreemptionRound {
+            media_healthy: false,
+            signals: vec![preemption::Signal::FeedbackLost],
+            probe: Some(RoundProbe {
+                liveness: preemption::ReceiverLiveness::Alive,
+                result: Ok(preemption::ProbeReport {
+                    outcome: preemption::ProbeOutcome::Unknown,
+                    status_flags: Some(0),
+                    status_flags_state: preemption::StatusFlagsState::Present,
+                }),
+                we_hold_session: false,
+            }),
+        };
+        member.probe_task = Some(finished_probe_task(stale));
+        let round = member.prepare_preemption(&Cancellation::default(), now);
+        assert!(round.media_healthy);
+        let probe = round
+            .probe
+            .as_ref()
+            .expect("the finished probe must be returned");
+        assert!(probe.we_hold_session);
+        assert_eq!(
+            probe.result.as_ref().unwrap().outcome,
+            preemption::ProbeOutcome::OursActive
+        );
+        let emitted = std::sync::Mutex::new(Vec::new());
+        let (poll, healthy) = member.apply_preemption(
+            round,
+            now,
+            &|event| emitted.lock().unwrap().push(event),
+            false,
+        );
+        assert!(matches!(poll, PreemptionPoll::None));
+        assert!(healthy);
+        assert!(!member.preempted);
+        drop(emitted);
+        drop(member);
+        worker.join().unwrap();
+
+        let (mut member, _receiver, worker) = local_member();
+        let now = Instant::now();
+        member.media.reset_watchdog(now);
+        let stale_error = PreemptionRound {
+            media_healthy: false,
+            signals: Vec::new(),
+            probe: Some(RoundProbe {
+                liveness: preemption::ReceiverLiveness::Alive,
+                result: Err(anyhow::anyhow!("stale probe timeout")),
+                we_hold_session: false,
+            }),
+        };
+        member.probe_task = Some(finished_probe_task(stale_error));
+        let round = member.prepare_preemption(&Cancellation::default(), now);
+        let probe = round.probe.expect("the failed probe must still be returned");
+        let report = probe.result.expect("healthy media keeps the session");
+        assert_eq!(report.outcome, preemption::ProbeOutcome::OursActive);
+        assert_eq!(
+            report.status_flags_state,
+            preemption::StatusFlagsState::NotRead
+        );
+        drop(member);
+        worker.join().unwrap();
+    }
+    #[test]
+    fn reanchor_and_relax_shift_cached_packet_deadlines() {
+        let (mut member, _receiver, worker) = local_member();
+        let start = Instant::now();
+        let mut schedule = MediaSchedule::new(start, 44_100);
+        let initial_deadline = start + Duration::from_millis(100);
+        let pcm = vec![0u8; PCM_BYTES];
+        member
+            .media
+            .packetizer
+            .packet_at(&pcm, false, start, initial_deadline)
+            .unwrap();
+        let seq = member.media.packetizer.seq;
+        let timestamp = member.media.packetizer.timestamp;
+        let before = match member
+            .media
+            .packetizer
+            .retransmit_packet(1, start + Duration::from_millis(50))
+        {
+            rtp::Retransmit::Packet(packet) => packet,
+            _ => panic!("cached packet must be retransmittable before its deadline"),
+        };
+        let mut members = [member];
+        let shift = schedule
+            .reanchor(start + Duration::from_millis(300))
+            .expect("re-anchor within budget");
+        assert!(!shift.is_zero());
+        let delta_ns = i64::try_from(shift.as_nanos()).unwrap();
+        shift_cached_playout(
+            &mut members,
+            delta_ns,
+            schedule.shift.saturating_add(schedule.playout_lead),
+        );
+        let shifted_deadline = initial_deadline + shift;
+        let before_shifted = shifted_deadline - Duration::from_millis(80);
+        let packet = match members[0]
+            .media
+            .packetizer
+            .retransmit_packet(1, before_shifted)
+        {
+            rtp::Retransmit::Packet(packet) => packet,
+            _ => panic!("a positive re-anchor must extend the cached deadline"),
+        };
+        assert_eq!(packet, before, "ciphertext, seq and timestamp stay unchanged");
+        assert!(matches!(
+            members[0]
+                .media
+                .packetizer
+                .retransmit_packet(1, shifted_deadline),
+            rtp::Retransmit::Expired
+        ));
+        assert_eq!(members[0].media.packetizer.seq, seq);
+        assert_eq!(members[0].media.packetizer.timestamp, timestamp);
+        let before_relax = schedule.shift;
+        let removed = schedule
+            .relax_step(start + Duration::from_secs(5), Duration::ZERO, Duration::ZERO)
+            .expect("one frame of relaxation");
+        assert_eq!(removed, before_relax - schedule.shift);
+        let removed_ns = i64::try_from(removed.as_nanos()).unwrap();
+        shift_cached_playout(
+            &mut members,
+            -removed_ns,
+            schedule.shift.saturating_add(schedule.playout_lead),
+        );
+        let relaxed_deadline = shifted_deadline - removed;
+        assert!(matches!(
+            members[0]
+                .media
+                .packetizer
+                .retransmit_packet(1, relaxed_deadline - Duration::from_millis(1)),
+            rtp::Retransmit::Packet(_)
+        ));
+        assert!(matches!(
+            members[0]
+                .media
+                .packetizer
+                .retransmit_packet(1, relaxed_deadline),
+            rtp::Retransmit::Expired
+        ));
+        drop(members);
+        worker.join().unwrap();
+    }
+    #[test]
+    fn sync_timeline_uses_non_overflowing_schedule_ns() {
+        let start = Instant::now();
+        let mut schedule = MediaSchedule::new(start, 44_100);
+        let seconds = 5 * 24 * 3600;
+        schedule.frames = seconds * 44_100;
+        assert_eq!(schedule.timeline_ns(), seconds * 1_000_000_000);
+        assert_eq!(schedule.deadline(), start + Duration::from_secs(seconds));
+        let base_ns = 1_000_000_000u64;
+        let network = offset_time(
+            base_ns + schedule.anchor_shift_ns() + schedule.timeline_ns(),
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            0,
+        )
+        .unwrap();
+        assert_eq!(network, base_ns + seconds * 1_000_000_000);
+    }
+    #[test]
+    fn peer_info_event_reports_fingerprint_and_negotiated_without_identity() {
+        use crate::profile::{Codec, CompatFingerprint, Profile, Timing, Transport};
+        let profile = Profile {
+            codec: Codec::Auto,
+            transport: Transport::Realtime,
+            timing: Timing::Auto,
+            ..Default::default()
+        };
+        let formats = dictionary(vec![
+            (
+                "audioStream",
+                number(crate::rtp::audio_format(false, 44100)),
+            ),
+            (
+                "bufferStream",
+                number(crate::rtp::audio_format(true, 44100)),
+            ),
+        ]);
+        let info = dictionary(vec![
+            ("supportedFormats", formats),
+            ("features", number(crate::profile::AIRPLAY2_BIT)),
+            ("model", string("AudioAccessory5,1")),
+            ("sourceVersion", string("366.0")),
+            ("name", string("Living Room Speaker")),
+            ("deviceID", string("AA:BB:CC:DD:EE:FF")),
+        ]);
+        let fingerprint = CompatFingerprint::from_info(&info, &profile, &[]);
+        let compat = fingerprint.negotiate(&profile, 44100, false).unwrap();
+        let event = peer_info_event("127.0.0.1".parse().unwrap(), &fingerprint, &compat);
+        assert_eq!(event["event"], "peer_info");
+        assert_eq!(event["host"], "127.0.0.1");
+        assert_eq!(event["model"], "AudioAccessory5,1");
+        assert_eq!(event["source_version"], "366.0");
+        assert_eq!(event["features"], crate::profile::AIRPLAY2_BIT);
+        assert_eq!(
+            event["realtime_formats"],
+            crate::rtp::audio_format(false, 44100)
+        );
+        assert_eq!(
+            event["buffered_formats"],
+            crate::rtp::audio_format(true, 44100)
+        );
+        assert_eq!(event["airplay2"], true);
+        assert_eq!(event["ptp_expected"], true);
+        assert_eq!(event["advertises_audio"], true);
+        assert_eq!(event["codec"], "pcm");
+        assert_eq!(event["transport"], "realtime");
+        assert_eq!(event["timing"], "ptp");
+        assert_eq!(event["clock_role"], "sender");
+        assert!(event.get("name").is_none());
+        assert!(event.get("deviceID").is_none());
     }
 }
