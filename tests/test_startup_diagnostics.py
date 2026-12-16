@@ -356,22 +356,28 @@ def test_timeout_taskkill_failure_reports_host_only_and_leaves_child(tmp_path):
     )
     child_pid = None
     try:
-        run = subprocess.run(
-            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COLLECTOR_HARNESS],
-            env={
-                **fixture_environment(tmp_path),
-                "AIRFLASH_DIAGNOSTIC_MODE": "collect",
-                "AIRFLASH_DIAGNOSTIC_EXECUTABLE": str(exe),
-                "AIRFLASH_DIAGNOSTIC_TIMEOUT_SECONDS": "5",
-                "AIRFLASH_SYNTHETIC_PID_FILE": str(pid_file),
-                "AIRFLASH_DIAGNOSTIC_TASKKILL_MODE": "fail",
-            },
-            capture_output=True,
-            timeout=30,
-        )
-        assert run.returncode == 0, run.stderr.decode(errors="replace")
+        stdout_path = tmp_path / "collector.stdout"
+        stderr_path = tmp_path / "collector.stderr"
+        # File-backed capture avoids waiting on pipes held by the surviving child.
+        with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
+            run = subprocess.run(
+                [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COLLECTOR_HARNESS],
+                env={
+                    **fixture_environment(tmp_path),
+                    "AIRFLASH_DIAGNOSTIC_MODE": "collect",
+                    "AIRFLASH_DIAGNOSTIC_EXECUTABLE": str(exe),
+                    "AIRFLASH_DIAGNOSTIC_TIMEOUT_SECONDS": "5",
+                    "AIRFLASH_SYNTHETIC_PID_FILE": str(pid_file),
+                    "AIRFLASH_DIAGNOSTIC_TASKKILL_MODE": "fail",
+                },
+                stdout=stdout_file,
+                stderr=stderr_file,
+                timeout=30,
+            )
+        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+        assert run.returncode == 0, stderr_text
         assert sentinel.poll() is None, "Collector terminated an unrelated process."
-        assert pid_file.exists(), run.stderr.decode(errors="replace")
+        assert pid_file.exists(), stderr_text
         pids = [int(value) for value in pid_file.read_text(encoding="utf-8").split()]
         assert len(pids) == 2
         host_pid, child_pid = pids
