@@ -91,6 +91,14 @@ function global:Get-WinEvent {
         Id=1000; ProviderName='AirFlashFixture'
         Message=('AirFlash synthetic failure ' + $env:USERPROFILE) }
 }
+if ($env:AIRFLASH_DIAGNOSTIC_TASKKILL_MODE) {
+    function global:taskkill.exe {
+        if ($env:AIRFLASH_DIAGNOSTIC_TASKKILL_MODE -ceq 'slow-fail') {
+            Start-Sleep -Milliseconds ([int]$env:AIRFLASH_DIAGNOSTIC_TASKKILL_DELAY_MS)
+        }
+        $global:LASTEXITCODE = 1
+    }
+}
 $root = [IO.Path]::GetFullPath($env:AIRFLASH_DIAGNOSTIC_TEST_ROOT)
 $callsPath = Join-Path $root 'service-calls.json'
 if (-not [IO.Path]::IsPathRooted($env:AIRFLASH_DIAGNOSTIC_TEST_ROOT) -or
@@ -148,6 +156,63 @@ def fixture_environment(tmp_path):
         "AIRFLASH_DIAGNOSTIC_TEST_SCRIPT": str(SCRIPT),
         "AIRFLASH_DIAGNOSTIC_TEST_ROOT": str(tmp_path),
     }
+
+
+def _build_synthetic_diagnostic(tmp_path):
+    exe = tmp_path / "synthetic-diagnostic.exe"
+    source = tmp_path / "synthetic-diagnostic.cs"
+    source.write_text(SYNTHETIC_DIAGNOSTIC_SOURCE, encoding="utf-8")
+    build = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COMPILE_SYNTHETIC_EXECUTABLE],
+        env={
+            **os.environ,
+            "AIRFLASH_SYNTHETIC_SOURCE_PATH": str(source),
+            "AIRFLASH_SYNTHETIC_EXE": str(exe),
+        },
+        capture_output=True,
+        timeout=60,
+    )
+    assert build.returncode == 0, build.stderr.decode(errors="replace")
+    assert exe.exists()
+    return exe
+
+
+def _process_is_alive(pid):
+    command = (
+        f"if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ 'alive' }} "
+        "else { 'gone' }"
+    )
+    run = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert run.returncode == 0, run.stderr
+    return run.stdout.strip() == "alive"
+
+
+def _kill_process_tree(pid):
+    subprocess.run(
+        ["taskkill", "/PID", str(pid), "/T", "/F"],
+        capture_output=True,
+        timeout=20,
+    )
+
+
+STOP_HELPER_PREAMBLE = r"""
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$ast = [Management.Automation.Language.Parser]::ParseFile(
+    $env:AIRFLASH_DIAGNOSTIC_TEST_SCRIPT, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw $errors[0] }
+$function = $ast.Find({ param($node)
+    $node -is [Management.Automation.Language.FunctionDefinitionAst] -and
+    $node.Name -eq 'Stop-OwnedDiagnosticProcessTree'
+}, $true)
+if ($null -eq $function) { throw 'Missing Stop-OwnedDiagnosticProcessTree.' }
+Invoke-Expression $function.Extent.Text
+"""
 
 
 def test_collector_service_mocks_are_available_without_invoking_collector(tmp_path):
@@ -234,21 +299,7 @@ def test_redaction_preserves_json_and_removes_sensitive_labels(tmp_path):
 
 
 def test_timeout_terminates_owned_process_tree_and_writes_bounded_report(tmp_path):
-    exe = tmp_path / "synthetic-diagnostic.exe"
-    source = tmp_path / "synthetic-diagnostic.cs"
-    source.write_text(SYNTHETIC_DIAGNOSTIC_SOURCE, encoding="utf-8")
-    build = subprocess.run(
-        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COMPILE_SYNTHETIC_EXECUTABLE],
-        env={
-            **os.environ,
-            "AIRFLASH_SYNTHETIC_SOURCE_PATH": str(source),
-            "AIRFLASH_SYNTHETIC_EXE": str(exe),
-        },
-        capture_output=True,
-        timeout=60,
-    )
-    assert build.returncode == 0, build.stderr.decode(errors="replace")
-    assert exe.exists()
+    exe = _build_synthetic_diagnostic(tmp_path)
     pid_file = tmp_path / "synthetic-pids.txt"
     sentinel = subprocess.Popen(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"],
@@ -287,8 +338,116 @@ def test_timeout_terminates_owned_process_tree_and_writes_bounded_report(tmp_pat
         assert report["launch"]["timed_out"] is True
         assert report["launch"]["timeout_seconds"] == 5
         assert report["launch"]["terminated"] is True
+        assert report["launch"]["termination"] == "tree"
         assert any("timed out" in message for message in report["diagnostics_error"])
     finally:
         if sentinel.poll() is None:
             sentinel.kill()
             sentinel.wait(timeout=10)
+
+
+def test_timeout_taskkill_failure_reports_host_only_and_leaves_child(tmp_path):
+    exe = _build_synthetic_diagnostic(tmp_path)
+    pid_file = tmp_path / "synthetic-pids.txt"
+    sentinel = subprocess.Popen(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    child_pid = None
+    try:
+        run = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COLLECTOR_HARNESS],
+            env={
+                **fixture_environment(tmp_path),
+                "AIRFLASH_DIAGNOSTIC_MODE": "collect",
+                "AIRFLASH_DIAGNOSTIC_EXECUTABLE": str(exe),
+                "AIRFLASH_DIAGNOSTIC_TIMEOUT_SECONDS": "5",
+                "AIRFLASH_SYNTHETIC_PID_FILE": str(pid_file),
+                "AIRFLASH_DIAGNOSTIC_TASKKILL_MODE": "fail",
+            },
+            capture_output=True,
+            timeout=30,
+        )
+        assert run.returncode == 0, run.stderr.decode(errors="replace")
+        assert sentinel.poll() is None, "Collector terminated an unrelated process."
+        assert pid_file.exists(), run.stderr.decode(errors="replace")
+        pids = [int(value) for value in pid_file.read_text(encoding="utf-8").split()]
+        assert len(pids) == 2
+        host_pid, child_pid = pids
+        assert not _process_is_alive(host_pid)
+        assert _process_is_alive(child_pid)
+        archive = next(tmp_path.glob("AirFlash-diagnostics-*.zip"))
+        with zipfile.ZipFile(archive) as zip_file:
+            assert zip_file.namelist() == ["report.json"]
+            report = json.loads(zip_file.read("report.json"))
+        assert report["launch"]["timed_out"] is True
+        assert report["launch"]["terminated"] is False
+        assert report["launch"]["termination"] == "host_only"
+        assert any(
+            "not confirmed terminated" in message for message in report["diagnostics_error"]
+        )
+    finally:
+        if child_pid is not None:
+            _kill_process_tree(child_pid)
+        if sentinel.poll() is None:
+            sentinel.kill()
+            sentinel.wait(timeout=10)
+
+
+def test_stop_helper_reports_failed_for_unstarted_process(tmp_path):
+    harness = STOP_HELPER_PREAMBLE + r"""
+$unstarted = New-Object Diagnostics.Process
+Stop-OwnedDiagnosticProcessTree $unstarted
+"""
+    run = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", harness],
+        env=fixture_environment(tmp_path),
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.strip() == "Failed"
+
+
+def test_stop_helper_single_deadline_bounds_slow_taskkill_and_falls_back(tmp_path):
+    harness = STOP_HELPER_PREAMBLE + r"""
+function global:taskkill.exe {
+    Start-Sleep -Milliseconds ([int]$env:AIRFLASH_DIAGNOSTIC_TASKKILL_DELAY_MS)
+    $global:LASTEXITCODE = 1
+}
+$startInfo = New-Object Diagnostics.ProcessStartInfo
+$startInfo.FileName = Join-Path $env:SystemRoot 'System32\ping.exe'
+$startInfo.Arguments = '-n 60 127.0.0.1'
+$startInfo.UseShellExecute = $false
+$startInfo.CreateNoWindow = $true
+$startInfo.RedirectStandardOutput = $true
+$process = [Diagnostics.Process]::Start($startInfo)
+try {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $result = Stop-OwnedDiagnosticProcessTree -Process $process -WaitMilliseconds 2000
+    $clock.Stop()
+    $exited = $process.HasExited
+} finally {
+    if (-not $process.HasExited) { $process.Kill() }
+    $process.Dispose()
+}
+@{result=$result; elapsed_ms=$clock.ElapsedMilliseconds; exited=$exited} |
+    ConvertTo-Json -Compress
+"""
+    run = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", harness],
+        env={
+            **fixture_environment(tmp_path),
+            "AIRFLASH_DIAGNOSTIC_TASKKILL_DELAY_MS": "1500",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout.strip())
+    assert result["result"] == "HostOnlyTerminated"
+    assert result["exited"] is True
+    assert result["elapsed_ms"] < 2800

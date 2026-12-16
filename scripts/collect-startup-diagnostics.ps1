@@ -41,18 +41,28 @@ function Get-Sha256([string]$Path) {
     finally { $stream.Dispose(); $hash.Dispose() }
 }
 function Stop-OwnedDiagnosticProcessTree([Diagnostics.Process]$Process, [int]$WaitMilliseconds = 5000) {
-    try {
-        if ($Process.HasExited) { return $true }
-        $ownedProcessId = $Process.Id
-    } catch { return $false }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    try { if ($Process.HasExited) { return 'HostOnlyTerminated' } }
+    catch { return 'Failed' }
+    try { $ownedProcessId = $Process.Id } catch { return 'Failed' }
+    $taskKillExitCode = $null
     try {
         & taskkill.exe /PID $ownedProcessId /T /F *> $null
-        if ($Process.WaitForExit($WaitMilliseconds)) { return $true }
+        $taskKillExitCode = $LASTEXITCODE
     } catch { }
+    if ($taskKillExitCode -eq 0) {
+        try {
+            $remaining = [int][Math]::Max([long]0, [long]$WaitMilliseconds - $clock.ElapsedMilliseconds)
+            if ($Process.WaitForExit($remaining)) { return 'TreeTerminated' }
+        } catch { }
+    }
     try {
         if (-not $Process.HasExited) { $Process.Kill() }
-        return $Process.WaitForExit($WaitMilliseconds)
-    } catch { return $false }
+        $remaining = [int][Math]::Max([long]0, [long]$WaitMilliseconds - $clock.ElapsedMilliseconds)
+        if ($Process.WaitForExit($remaining)) { return 'HostOnlyTerminated' }
+    } catch { }
+    try { if ($Process.HasExited) { return 'HostOnlyTerminated' } } catch { }
+    return 'Failed'
 }
 $os = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
 $info = [Diagnostics.FileVersionInfo]::GetVersionInfo($exe)
@@ -95,11 +105,18 @@ try {
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         $report.launch = @{ timed_out = $true; timeout_seconds = $TimeoutSeconds }
         # Only this owned diagnostic process and its owned engine may be terminated.
-        $terminated = Stop-OwnedDiagnosticProcessTree $process
-        $report.launch['terminated'] = $terminated
-        if ($terminated) {
+        $termination = Stop-OwnedDiagnosticProcessTree $process
+        if ($termination -eq 'TreeTerminated') {
+            $report.launch['terminated'] = $true
+            $report.launch['termination'] = 'tree'
             $report.diagnostics_error += 'The diagnostic process timed out; its owned process tree was terminated.'
+        } elseif ($termination -eq 'HostOnlyTerminated') {
+            $report.launch['terminated'] = $false
+            $report.launch['termination'] = 'host_only'
+            $report.diagnostics_error += 'The diagnostic process timed out; the owned host process is no longer running, but its child processes, if any, are not confirmed terminated. Collect again after closing its child engine, if any.'
         } else {
+            $report.launch['terminated'] = $false
+            $report.launch['termination'] = 'failed'
             $report.diagnostics_error += 'The diagnostic process timed out and did not terminate within 5 seconds. Collect again after closing it and its child engine, if any.'
         }
     } else { $report.launch = @{ exit_code = $process.ExitCode; exit_code_hex = ('0x{0:X8}' -f $process.ExitCode) } }
