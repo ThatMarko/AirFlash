@@ -45,7 +45,7 @@
 //! by tests. The live session does not run it. Each member's background probe
 //! completes independently, and the sender applies its verdict without
 //! waiting for a synchronized group round or connecting to the gateway.
-use crate::rtsp::{Cancellation, Connection, is_teardown_request};
+use crate::rtsp::{Cancellation, Connection, WireError, is_teardown_request};
 use anyhow::{Context, Result};
 use plist::Value;
 use std::{
@@ -305,6 +305,57 @@ pub fn receiver_liveness(ip: IpAddr, port: u16, timeout: Duration) -> ReceiverLi
         Ok(_) => ReceiverLiveness::Alive,
         Err(error) => liveness_from_error(&error),
     }
+}
+
+/// One cancellable TCP connect probe against the receiver's control port.
+///
+/// Returns `None` when `cancel` interrupts the attempt, so a stopping worker
+/// can abandon the probe immediately without reporting a dead receiver.
+pub fn receiver_liveness_cancellable(
+    ip: IpAddr,
+    port: u16,
+    timeout: Duration,
+    cancel: &Cancellation,
+) -> Option<ReceiverLiveness> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    match Connection::connect_timeout(SocketAddr::new(ip, port), timeout, cancel.clone()) {
+        Ok(_) => Some(ReceiverLiveness::Alive),
+        Err(error) => {
+            if error
+                .downcast_ref::<WireError>()
+                .is_some_and(|wire| matches!(wire, WireError::Cancelled))
+            {
+                None
+            } else {
+                Some(
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .map(liveness_from_error)
+                        .unwrap_or(ReceiverLiveness::Unknown),
+                )
+            }
+        }
+    }
+}
+
+/// Build the structured nonretryable `ownership_unconfirmed` fault with a
+/// machine-readable reason while preserving the shared error prefix.
+pub fn ownership_unconfirmed_for(
+    host: impl ToString,
+    reason: &str,
+) -> crate::transport::Fault {
+    crate::transport::Fault::new(
+        host,
+        "preemption",
+        "ownership_unconfirmed",
+        false,
+        format!(
+            "Receiver session ownership could not be confirmed; automatic recovery paused until manual reconnect ({reason})"
+        ),
+    )
+    .with_reason(reason)
 }
 
 /// The liveness verdict after Q42's escalation rule has been applied. It is
@@ -697,6 +748,29 @@ impl ProbeOutcome {
     }
 }
 
+/// Where the `/info` `statusFlags` evidence came from.
+///
+/// Missing and invalid fields are kept distinct from `NotRead` probes that
+/// never fetched `/info`; none of them authorizes association.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusFlagsState {
+    Present,
+    Missing,
+    Invalid,
+    NotRead,
+}
+
+impl StatusFlagsState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Missing => "missing",
+            Self::Invalid => "invalid",
+            Self::NotRead => "not_read",
+        }
+    }
+}
+
 /// A successful probe, including the raw value needed to map the bit map later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProbeReport {
@@ -704,6 +778,7 @@ pub struct ProbeReport {
     /// The reference implementation's field is a 64-bit `ulong`; keep the whole
     /// value for the log instead of truncating it to the bits we know.
     pub status_flags: Option<u64>,
+    pub status_flags_state: StatusFlagsState,
 }
 
 /// The one and only interpreter of `statusFlags` session bits.
@@ -757,23 +832,31 @@ pub fn combine(
     }
 }
 
-fn status_flags(info: &Value) -> Option<u64> {
-    info.as_dictionary()?
-        .get("statusFlags")?
+fn parse_status_flags(info: &Value) -> Result<u64, StatusFlagsState> {
+    let Some(dictionary) = info.as_dictionary() else {
+        return Err(StatusFlagsState::Missing);
+    };
+    let Some(value) = dictionary.get("statusFlags") else {
+        return Err(StatusFlagsState::Missing);
+    };
+    value
         .as_unsigned_integer()
+        .ok_or(StatusFlagsState::Invalid)
 }
 
 /// Parse one `/info` body. Kept separate from the socket so the classification
 /// table is unit-testable without a receiver.
 fn report_from_info(info: &Value, we_hold_session: bool) -> ProbeReport {
-    match status_flags(info) {
-        Some(flags) => ProbeReport {
+    match parse_status_flags(info) {
+        Ok(flags) => ProbeReport {
             outcome: classify(flags, we_hold_session),
             status_flags: Some(flags),
+            status_flags_state: StatusFlagsState::Present,
         },
-        None => ProbeReport {
+        Err(state) => ProbeReport {
             outcome: ProbeOutcome::Unknown,
             status_flags: None,
+            status_flags_state: state,
         },
     }
 }
@@ -1421,6 +1504,7 @@ mod tests {
         ProbeReport {
             outcome,
             status_flags: Some(0),
+            status_flags_state: StatusFlagsState::Present,
         }
     }
 
@@ -1642,27 +1726,88 @@ mod tests {
 
     #[test]
     fn missing_or_malformed_status_flags_is_unknown_and_reclaims() {
-        let mut info = plist::Dictionary::new();
+        let info = plist::Dictionary::new();
         for we_hold_session in [false, true] {
             let report = report_from_info(&Value::Dictionary(info.clone()), we_hold_session);
             assert_eq!(
                 report,
                 ProbeReport {
                     outcome: ProbeOutcome::Unknown,
-                    status_flags: None
+                    status_flags: None,
+                    status_flags_state: StatusFlagsState::Missing,
                 },
                 "a missing field is unclassifiable, never a guess"
             );
+            assert_ne!(report.outcome, ProbeOutcome::Free);
+            assert_ne!(report.outcome, ProbeOutcome::BusyElsewhere);
+            assert_eq!(action_for(report.outcome), ProbeAction::Reclaim);
         }
-        info.insert("statusFlags".into(), Value::String("not a number".into()));
-        let report = report_from_info(&Value::Dictionary(info.clone()), true);
-        assert_eq!(report.outcome, ProbeOutcome::Unknown);
-        assert_eq!(action_for(report.outcome), ProbeAction::Reclaim);
-        // A negative integer is not a valid unsigned statusFlags either.
-        info.insert("statusFlags".into(), Value::Integer((-1i64).into()));
+        for malformed in [
+            Value::String("not a number".into()),
+            Value::Integer((-1i64).into()),
+            Value::Real(1.5),
+            Value::Boolean(true),
+        ] {
+            let mut info = plist::Dictionary::new();
+            info.insert("statusFlags".into(), malformed);
+            for we_hold_session in [false, true] {
+                let report = report_from_info(&Value::Dictionary(info.clone()), we_hold_session);
+                assert_eq!(report.outcome, ProbeOutcome::Unknown);
+                assert_eq!(report.status_flags, None);
+                assert_eq!(report.status_flags_state, StatusFlagsState::Invalid);
+                assert_ne!(report.outcome, ProbeOutcome::BusyElsewhere);
+                assert_eq!(action_for(report.outcome), ProbeAction::Reclaim);
+            }
+        }
+        let non_dictionary = report_from_info(&Value::String("not a dictionary".into()), false);
+        assert_eq!(non_dictionary.status_flags_state, StatusFlagsState::Missing);
+    }
+
+    #[test]
+    fn status_flags_state_names_distinguish_all_evidence_sources() {
+        assert_eq!(StatusFlagsState::Present.name(), "present");
+        assert_eq!(StatusFlagsState::Missing.name(), "missing");
+        assert_eq!(StatusFlagsState::Invalid.name(), "invalid");
+        assert_eq!(StatusFlagsState::NotRead.name(), "not_read");
         assert_eq!(
-            report_from_info(&Value::Dictionary(info), true).outcome,
-            ProbeOutcome::Unknown
+            parse_status_flags(&Value::Dictionary(plist::Dictionary::new())),
+            Err(StatusFlagsState::Missing)
+        );
+        let mut info = plist::Dictionary::new();
+        info.insert("statusFlags".into(), Value::Integer(0.into()));
+        assert_eq!(
+            parse_status_flags(&Value::Dictionary(info)),
+            Ok(0)
+        );
+    }
+
+    #[test]
+    fn ownership_unconfirmed_helper_carries_structured_reason() {
+        let fault = ownership_unconfirmed_for("127.0.0.1", "status_flags_missing");
+        assert_eq!(fault.code, "ownership_unconfirmed");
+        assert_eq!(fault.channel, "preemption");
+        assert!(!fault.retryable);
+        assert_eq!(fault.reason.as_deref(), Some("status_flags_missing"));
+        assert!(
+            fault
+                .message
+                .starts_with("Receiver session ownership could not be confirmed")
+        );
+        assert!(fault.message.contains("status_flags_missing"));
+    }
+
+    #[test]
+    fn cancellable_liveness_probe_returns_none_when_cancelled() {
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        assert_eq!(
+            receiver_liveness_cancellable(
+                "127.0.0.1".parse().unwrap(),
+                9,
+                Duration::from_secs(1),
+                &cancel
+            ),
+            None
         );
     }
 
@@ -1674,7 +1819,8 @@ mod tests {
             report_from_info(&Value::Dictionary(info), false),
             ProbeReport {
                 outcome: ProbeOutcome::Free,
-                status_flags: Some(0x1234_5678)
+                status_flags: Some(0x1234_5678),
+                status_flags_state: StatusFlagsState::Present,
             }
         );
         // The field is a 64-bit `ulong`: a high bit is preserved in the log and

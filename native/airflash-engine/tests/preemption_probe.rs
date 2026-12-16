@@ -16,11 +16,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn info_body(status_flags: Option<u64>) -> Vec<u8> {
+fn info_body(status_flags: Option<Value>) -> Vec<u8> {
     let mut dictionary = Dictionary::new();
     dictionary.insert("initialVolume".into(), Value::Real(-15.0));
     if let Some(flags) = status_flags {
-        dictionary.insert("statusFlags".into(), Value::Integer(flags.into()));
+        dictionary.insert("statusFlags".into(), flags);
     }
     let mut bytes = Vec::new();
     Value::Dictionary(dictionary)
@@ -29,7 +29,7 @@ fn info_body(status_flags: Option<u64>) -> Vec<u8> {
     bytes
 }
 
-fn serve_info(status_flags: Option<u64>, responses: usize) -> (SocketAddr, JoinHandle<()>) {
+fn serve_info_value(status_flags: Option<Value>, responses: usize) -> (SocketAddr, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let worker = thread::spawn(move || {
@@ -42,7 +42,7 @@ fn serve_info(status_flags: Option<u64>, responses: usize) -> (SocketAddr, JoinH
                 "probe must ask for /info, got {}",
                 request.first
             );
-            let body = info_body(status_flags);
+            let body = info_body(status_flags.clone());
             let mut response = format!(
                 "RTSP/1.0 200 OK\r\nCSeq: {}\r\nContent-Length: {}\r\n\r\n",
                 request.headers["cseq"],
@@ -54,6 +54,13 @@ fn serve_info(status_flags: Option<u64>, responses: usize) -> (SocketAddr, JoinH
         }
     });
     (address, worker)
+}
+
+fn serve_info(status_flags: Option<u64>, responses: usize) -> (SocketAddr, JoinHandle<()>) {
+    serve_info_value(
+        status_flags.map(|flags| Value::Integer(flags.into())),
+        responses,
+    )
 }
 
 #[test]
@@ -68,6 +75,7 @@ fn probe_reads_the_live_status_flags_on_a_fresh_connection_each_time() {
     .unwrap();
     assert_eq!(first.outcome, ProbeOutcome::Free);
     assert_eq!(first.status_flags, Some(0));
+    assert_eq!(first.status_flags_state, preemption::StatusFlagsState::Present);
     // A second probe opens a second connection: nothing is cached from mDNS.
     let second = preemption::probe(
         address,
@@ -186,9 +194,78 @@ fn missing_status_flags_is_unknown_and_still_reclaims() {
         .unwrap();
         assert_eq!(report.outcome, ProbeOutcome::Unknown);
         assert_eq!(report.status_flags, None);
+        assert_eq!(report.status_flags_state, preemption::StatusFlagsState::Missing);
         assert_eq!(action_for(report.outcome), ProbeAction::Reclaim);
         server.join().unwrap();
     }
+}
+
+#[test]
+fn malformed_status_flags_reports_invalid_and_never_authorizes_ownership() {
+    for value in [
+        Value::String("bad".into()),
+        Value::Integer((-1i64).into()),
+        Value::Boolean(true),
+        Value::Real(1.5),
+    ] {
+        for we_hold_session in [false, true] {
+            let (address, server) = serve_info_value(Some(value.clone()), 1);
+            let report = preemption::probe_report(
+                address,
+                &Cancellation::default(),
+                preemption::PROBE_TIMEOUT,
+                we_hold_session,
+            )
+            .unwrap();
+            assert_eq!(report.outcome, ProbeOutcome::Unknown);
+            assert_eq!(report.status_flags, None);
+            assert_eq!(
+                report.status_flags_state,
+                preemption::StatusFlagsState::Invalid
+            );
+            assert_eq!(action_for(report.outcome), ProbeAction::Reclaim);
+            assert_ne!(report.outcome, ProbeOutcome::BusyElsewhere);
+            server.join().unwrap();
+        }
+    }
+}
+
+#[test]
+fn cancellable_liveness_probe_honours_cancellation_and_local_answers() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    assert_eq!(
+        preemption::receiver_liveness_cancellable(
+            address.ip(),
+            address.port(),
+            preemption::LIVENESS_TIMEOUT,
+            &Cancellation::default(),
+        ),
+        Some(ReceiverLiveness::Alive)
+    );
+    let (socket, _) = listener.accept().unwrap();
+    drop(socket);
+    drop(listener);
+    assert_eq!(
+        preemption::receiver_liveness_cancellable(
+            address.ip(),
+            address.port(),
+            Duration::from_secs(10),
+            &Cancellation::default(),
+        ),
+        Some(ReceiverLiveness::Refused)
+    );
+    let cancel = Cancellation::default();
+    cancel.cancel();
+    assert_eq!(
+        preemption::receiver_liveness_cancellable(
+            address.ip(),
+            address.port(),
+            preemption::LIVENESS_TIMEOUT,
+            &cancel,
+        ),
+        None
+    );
 }
 
 #[test]

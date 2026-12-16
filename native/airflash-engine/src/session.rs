@@ -1085,6 +1085,7 @@ impl Member {
                     Ok(preemption::ProbeReport {
                         outcome: preemption::ProbeOutcome::Gone,
                         status_flags: None,
+                        status_flags_state: preemption::StatusFlagsState::NotRead,
                     })
                 } else {
                     match preemption::probe_report(
@@ -1101,10 +1102,12 @@ impl Member {
                                 we_hold_session,
                             ),
                             status_flags: report.status_flags,
+                            status_flags_state: report.status_flags_state,
                         }),
                         Err(_) if media_healthy => Ok(preemption::ProbeReport {
                             outcome: preemption::ProbeOutcome::OursActive,
                             status_flags: None,
+                            status_flags_state: preemption::StatusFlagsState::NotRead,
                         }),
                         Err(error) => Err(error),
                     }
@@ -3179,6 +3182,7 @@ fn settle_liveness(
                 we_hold_session,
             ),
             status_flags: report.status_flags,
+            status_flags_state: report.status_flags_state,
         }),
         Err(error) => Err(error),
     }
@@ -4906,6 +4910,7 @@ mod tests {
                     result: Ok(preemption::ProbeReport {
                         outcome: preemption::ProbeOutcome::OursActive,
                         status_flags: Some(preemption::RECEIVER_SESSION_ACTIVE),
+                        status_flags_state: preemption::StatusFlagsState::Present,
                     }),
                     we_hold_session: true,
                 }),
@@ -4998,6 +5003,7 @@ mod tests {
                 result: Ok(preemption::ProbeReport {
                     outcome: preemption::ProbeOutcome::OursActive,
                     status_flags: Some(preemption::RECEIVER_SESSION_ACTIVE),
+                    status_flags_state: preemption::StatusFlagsState::Present,
                 }),
                 we_hold_session: true,
             }),
@@ -6066,6 +6072,7 @@ mod tests {
             Ok(preemption::ProbeReport {
                 outcome: preemption::ProbeOutcome::Gone,
                 status_flags: None,
+                status_flags_state: preemption::StatusFlagsState::NotRead,
             }),
             vec![preemption::Signal::ConnectionClose],
         );
@@ -6128,6 +6135,7 @@ mod tests {
                 Ok(preemption::ProbeReport {
                     outcome: preemption::ProbeOutcome::OursActive,
                     status_flags: None,
+                    status_flags_state: preemption::StatusFlagsState::NotRead,
                 }),
                 Vec::new(),
             )
@@ -6194,6 +6202,7 @@ mod tests {
             Ok(preemption::ProbeReport {
                 outcome: preemption::ProbeOutcome::Gone,
                 status_flags: None,
+                status_flags_state: preemption::StatusFlagsState::NotRead,
             }),
             Vec::new(),
         );

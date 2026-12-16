@@ -1,11 +1,13 @@
 //! Read-only /info queries and the same profile negotiation used by playback.
 use crate::{
     profile::{Codec, CompatFingerprint, Profile, Timing, TimingPlan, Transport},
-    rtsp::{Cancellation, Connection},
+    rtsp::{CONNECT_TIMEOUT, Cancellation, Connection, WireError},
     session::Peer,
+    transport::Fault,
 };
 use anyhow::Result;
 use serde::Serialize;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct ProfileChoice {
@@ -92,29 +94,73 @@ fn choices_planned(
     }
     result
 }
+pub const CAPABILITY_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+pub const CAPABILITY_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+
 pub fn query(peer: &Peer, cancellation: Cancellation) -> Result<Capabilities> {
     Ok(query_group(std::slice::from_ref(peer), cancellation)?.remove(0))
 }
 pub fn query_group(peers: &[Peer], cancellation: Cancellation) -> Result<Vec<Capabilities>> {
+    query_group_until(
+        peers,
+        cancellation,
+        Instant::now() + CAPABILITY_QUERY_TIMEOUT,
+    )
+}
+fn query_group_until(
+    peers: &[Peer],
+    cancellation: Cancellation,
+    deadline: Instant,
+) -> Result<Vec<Capabilities>> {
     let mut fingerprints = Vec::new();
     for peer in peers {
-        let mut connection = Connection::connect(
+        if cancellation.is_cancelled() {
+            return Err(capability_cancelled().into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(capability_timeout(peer.host).into());
+        }
+        let mut connection = Connection::connect_timeout(
             std::net::SocketAddr::new(peer.host, peer.port),
+            remaining.min(CONNECT_TIMEOUT),
             cancellation.clone(),
-        )?;
-        let info = connection.request("GET", "/info", &[], &[])?.plist()?;
+        )
+        .map_err(|error| map_capability_error(peer.host, error))?;
+        if cancellation.is_cancelled() {
+            return Err(capability_cancelled().into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(capability_timeout(peer.host).into());
+        }
+        connection.set_timeout(remaining.min(CAPABILITY_REQUEST_TIMEOUT))?;
+        let info = connection
+            .request_cancellable("GET", "/info", &[], &[], Some(&cancellation))
+            .map_err(|error| map_capability_error(peer.host, error))?
+            .plist()
+            .map_err(|error| map_capability_error(peer.host, error))?;
+        if cancellation.is_cancelled() {
+            return Err(capability_cancelled().into());
+        }
+        if Instant::now() >= deadline {
+            return Err(capability_timeout(peer.host).into());
+        }
         fingerprints.push(CompatFingerprint::from_info(
             &info,
             &peer.profile,
             &peer.codecs,
         ));
     }
+    if cancellation.is_cancelled() {
+        return Err(capability_cancelled().into());
+    }
     let evidence: Vec<_> = fingerprints
         .iter()
         .map(CompatFingerprint::timing_evidence)
         .collect();
     let plan = TimingPlan::select(&evidence, Codec::Auto).map_err(|error| {
-        crate::transport::Fault::new(
+        Fault::new(
             "",
             "setup",
             crate::profile::MixedTimingGroup::CODE,
@@ -133,6 +179,43 @@ pub fn query_group(peers: &[Peer], cancellation: Cancellation) -> Result<Vec<Cap
             profiles: choices_planned(fingerprint, &peer.profile, Some(plan)),
         })
         .collect())
+}
+
+fn capability_cancelled() -> Fault {
+    Fault::new(
+        "",
+        "setup",
+        "cancelled",
+        false,
+        "receiver capability query cancelled",
+    )
+}
+
+fn capability_timeout(host: impl ToString) -> Fault {
+    Fault::new(
+        host,
+        "setup",
+        "read_timeout",
+        true,
+        "receiver capability query timed out",
+    )
+}
+
+fn map_capability_error(host: std::net::IpAddr, error: anyhow::Error) -> anyhow::Error {
+    if let Some(wire) = error.downcast_ref::<WireError>() {
+        match wire {
+            WireError::Cancelled => return capability_cancelled().into(),
+            WireError::ReadTimeout => return capability_timeout(host).into(),
+            _ => {}
+        }
+    }
+    if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+    {
+        return capability_timeout(host).into();
+    }
+    error
 }
 
 #[cfg(test)]
@@ -199,6 +282,139 @@ mod tests {
             worker,
         )
     }
+    fn capability_peer(address: std::net::SocketAddr) -> Peer {
+        Peer {
+            group_id: None,
+            receiver_id: "synthetic".into(),
+            host: address.ip(),
+            port: address.port(),
+            codecs: vec![],
+            profile: Profile::default(),
+            volume: None,
+        }
+    }
+
+    #[test]
+    fn deadline_bounds_a_silent_receiver_and_maps_to_read_timeout() {
+        use std::io::Read;
+        use std::sync::mpsc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let probe_listener = listener.try_clone().unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buffer = [0u8; 4096];
+            assert!(socket.read(&mut buffer).unwrap() > 0);
+            accepted_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+            drop(socket);
+        });
+        let started = Instant::now();
+        let error = match query_group_until(
+            &[capability_peer(address)],
+            Cancellation::default(),
+            Instant::now() + Duration::from_millis(100),
+        ) {
+            Ok(_) => panic!("a silent receiver must time out"),
+            Err(error) => error,
+        };
+        let fault = error.downcast_ref::<Fault>().unwrap();
+        assert_eq!(fault.channel, "setup");
+        assert_eq!(fault.code, "read_timeout");
+        assert!(fault.retryable);
+        assert_eq!(fault.message, "receiver capability query timed out");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        accepted_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the query reached the receiver");
+        probe_listener.set_nonblocking(true).unwrap();
+        assert!(
+            probe_listener.accept().is_err(),
+            "a timed out query must not open another connection"
+        );
+        release_tx.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_capability_query_fails_before_connecting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let cancel = Cancellation::default();
+        cancel.cancel();
+        let error = match query_group_until(
+            &[capability_peer(address)],
+            cancel,
+            Instant::now() + Duration::from_secs(5),
+        ) {
+            Ok(_) => panic!("a cancelled query must fail"),
+            Err(error) => error,
+        };
+        let fault = error.downcast_ref::<Fault>().unwrap();
+        assert_eq!(fault.channel, "setup");
+        assert_eq!(fault.code, "cancelled");
+        assert!(!fault.retryable);
+        assert_eq!(fault.message, "receiver capability query cancelled");
+        listener.set_nonblocking(true).unwrap();
+        assert!(
+            listener.accept().is_err(),
+            "a cancelled query must not connect"
+        );
+    }
+
+    #[test]
+    fn cancellation_after_accept_aborts_the_wait_and_closes_the_connection() {
+        use std::io::Read;
+        use std::sync::mpsc;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = mpsc::sync_channel(1);
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buffer = [0u8; 4096];
+            assert!(socket.read(&mut buffer).unwrap() > 0);
+            accepted_tx.send(()).unwrap();
+            loop {
+                match socket.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(error) => panic!("client did not close cancelled connection: {error}"),
+                }
+            }
+        });
+        let cancel = Cancellation::default();
+        let worker_cancel = cancel.clone();
+        let peer = capability_peer(address);
+        let query = std::thread::spawn(move || {
+            query_group_until(
+                &[peer],
+                worker_cancel,
+                Instant::now() + Duration::from_secs(5),
+            )
+        });
+        accepted_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the query reached the receiver");
+        cancel.cancel();
+        let error = match query.join() {
+            Ok(Err(error)) => error,
+            Ok(Ok(_)) => panic!("a cancelled query must fail"),
+            Err(_) => panic!("capability query worker panicked"),
+        };
+        let fault = error.downcast_ref::<Fault>().unwrap();
+        assert_eq!(fault.code, "cancelled");
+        assert!(!fault.retryable);
+        server.join().unwrap();
+    }
+
     #[test]
     fn queries_keep_full_model_firmware_and_group_evidence() {
         let (tv, server) = info_peer("AppleTV6,2", Some("366.0"));

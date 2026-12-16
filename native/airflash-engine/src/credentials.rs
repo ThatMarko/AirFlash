@@ -1,5 +1,5 @@
 //! Versioned user-bound DPAPI storage. Legacy pyatv files are never modified.
-use crate::auth::Credentials;
+use crate::auth::{Credentials, MAX_IDENTITY_BYTES};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -75,10 +75,24 @@ fn protect(input: &[u8], encrypt: bool) -> Result<Zeroizing<Vec<u8>>> {
         Ok(data)
     }
 }
+pub fn validate_storage_id(id: &str) -> Result<()> {
+    ensure!(!id.is_empty(), "invalid accessory identity: empty");
+    ensure!(
+        id.len() <= MAX_IDENTITY_BYTES,
+        "invalid accessory identity: exceeds {MAX_IDENTITY_BYTES} bytes"
+    );
+    Ok(())
+}
 pub fn save(root: &Path, id: &str, credentials: &Credentials) -> Result<()> {
-    std::fs::create_dir_all(root)?;
+    validate_storage_id(id)?;
+    credentials.validate()?;
     let clear = Zeroizing::new(serde_json::to_vec(credentials)?);
     let encrypted = protect(&clear, true)?;
+    ensure!(
+        MAGIC.len() + encrypted.len() <= MAX_FILE_BYTES,
+        "credential payload too large"
+    );
+    std::fs::create_dir_all(root)?;
     let target = path(root, id);
     let temp = root.join(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<()> {
@@ -105,6 +119,7 @@ pub fn save(root: &Path, id: &str, credentials: &Credentials) -> Result<()> {
     result
 }
 pub fn load(root: &Path, id: &str) -> Result<Option<Credentials>> {
+    validate_storage_id(id)?;
     let target = path(root, id);
     load_with(&target, |target| std::fs::File::open(target))
 }
@@ -148,15 +163,17 @@ fn decode_credentials(data: &[u8]) -> Result<Credentials> {
     let clear = protect(&data[MAGIC.len()..], false)
         .context("cannot decrypt native credentials for this Windows user")?;
     let credentials: Credentials = serde_json::from_slice(&clear)?;
-    ensure!(
-        !credentials.controller_id.is_empty() && !credentials.accessory_id.is_empty(),
-        "empty credential identity"
-    );
+    credentials.validate()?;
     Ok(credentials)
 }
 pub fn save_password(root: &Path, id: &str, password: &str) -> Result<()> {
-    std::fs::create_dir_all(root)?;
+    validate_storage_id(id)?;
     let encrypted = protect(password.as_bytes(), true)?;
+    ensure!(
+        PASSWORD_MAGIC.len() + encrypted.len() <= MAX_FILE_BYTES,
+        "password payload too large"
+    );
+    std::fs::create_dir_all(root)?;
     let target = path(root, id).with_extension("password.dpapi");
     let temp = root.join(format!("{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| -> Result<()> {
@@ -183,6 +200,7 @@ pub fn save_password(root: &Path, id: &str, password: &str) -> Result<()> {
     result
 }
 pub fn load_password(root: &Path, id: &str) -> Result<Option<Zeroizing<String>>> {
+    validate_storage_id(id)?;
     let target = path(root, id).with_extension("password.dpapi");
     load_password_with(&target, |target| std::fs::File::open(target))
 }
@@ -437,6 +455,104 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn identity_validation_guards_every_storage_entry_point() {
+        let oversized = "a".repeat(MAX_IDENTITY_BYTES + 1);
+        for id in ["", oversized.as_str()] {
+            let root = TemporaryRoot::new();
+            let error = expect_error(save(&root.0, id, &synthetic_credentials()));
+            assert!(error.to_string().contains("invalid accessory identity"), "{error}");
+            assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 0);
+            let error = expect_error(load(&root.0, id));
+            assert!(error.to_string().contains("invalid accessory identity"), "{error}");
+            let error = expect_error(save_password(&root.0, id, "synthetic-password"));
+            assert!(error.to_string().contains("invalid accessory identity"), "{error}");
+            let error = expect_error(load_password(&root.0, id));
+            assert!(error.to_string().contains("invalid accessory identity"), "{error}");
+        }
+        let root = TemporaryRoot::new();
+        for (accessory, controller, expected) in [
+            (Vec::new(), b"synthetic-controller".to_vec(), "empty credential identity"),
+            (b"synthetic-accessory".to_vec(), Vec::new(), "empty credential identity"),
+            (
+                vec![b'a'; MAX_IDENTITY_BYTES + 1],
+                b"synthetic-controller".to_vec(),
+                "accessory identifier exceeds",
+            ),
+            (
+                b"synthetic-accessory".to_vec(),
+                vec![b'c'; MAX_IDENTITY_BYTES + 1],
+                "controller identifier exceeds",
+            ),
+        ] {
+            let mut credentials = synthetic_credentials();
+            credentials.accessory_id = accessory;
+            credentials.controller_id = controller;
+            let error = expect_error(save(&root.0, "synthetic-accessory", &credentials));
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn loaded_credentials_enforce_the_same_identity_size_limits() {
+        let root = TemporaryRoot::new();
+        let id = "synthetic-accessory";
+        for (accessory, controller, expected) in [
+            (
+                vec![b'a'; MAX_IDENTITY_BYTES + 1],
+                b"synthetic-controller".to_vec(),
+                "accessory identifier exceeds",
+            ),
+            (
+                b"synthetic-accessory".to_vec(),
+                vec![b'c'; MAX_IDENTITY_BYTES + 1],
+                "controller identifier exceeds",
+            ),
+        ] {
+            let mut credentials = synthetic_credentials();
+            credentials.accessory_id = accessory;
+            credentials.controller_id = controller;
+            let clear = Zeroizing::new(serde_json::to_vec(&credentials).unwrap());
+            write_test_payload(&root.0, id, &clear).unwrap();
+            let error = expect_error(load(&root.0, id));
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn exact_identity_boundary_round_trips_within_the_file_limit() {
+        let root = TemporaryRoot::new();
+        let id = "synthetic-accessory";
+        let mut credentials = synthetic_credentials();
+        credentials.accessory_id = vec![b'a'; MAX_IDENTITY_BYTES];
+        credentials.controller_id = vec![b'c'; MAX_IDENTITY_BYTES];
+        save(&root.0, id, &credentials).unwrap();
+        let loaded = load(&root.0, id).unwrap().unwrap();
+        assert_eq!(loaded.accessory_id.len(), MAX_IDENTITY_BYTES);
+        assert_eq!(loaded.controller_id.len(), MAX_IDENTITY_BYTES);
+        let bytes = std::fs::read(path(&root.0, id)).unwrap();
+        assert!(bytes.len() <= MAX_FILE_BYTES);
+    }
+
+    #[test]
+    fn oversized_password_payload_is_rejected_without_replacing_the_stored_file() {
+        let root = TemporaryRoot::new();
+        let id = "synthetic-accessory";
+        save_password(&root.0, id, "synthetic-password").unwrap();
+        let target = path(&root.0, id).with_extension("password.dpapi");
+        let before = std::fs::read(&target).unwrap();
+        let oversized = "x".repeat(MAX_FILE_BYTES);
+        let error = expect_error(save_password(&root.0, id, &oversized));
+        assert_eq!(error.to_string(), "password payload too large");
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        assert_eq!(
+            load_password(&root.0, id).unwrap().unwrap().as_str(),
+            "synthetic-password"
+        );
+        assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 1);
+    }
+
     #[test]
     fn password_lookup_distinguishes_open_absence_from_other_failures() {
         let target = Path::new("synthetic-password.dpapi");

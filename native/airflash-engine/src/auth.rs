@@ -166,12 +166,41 @@ pub fn transient_password(conn: &mut Connection, password: &str) -> Result<Zeroi
     Ok(key)
 }
 
+pub const MAX_IDENTITY_BYTES: usize = 256;
+
+pub fn validate_accessory_id(id: &[u8]) -> Result<()> {
+    ensure!(!id.is_empty(), "invalid accessory identity: empty");
+    ensure!(
+        id.len() <= MAX_IDENTITY_BYTES,
+        "invalid accessory identity: exceeds {MAX_IDENTITY_BYTES} bytes"
+    );
+    Ok(())
+}
+
 #[derive(serde::Serialize, serde::Deserialize, zeroize::Zeroize, zeroize::ZeroizeOnDrop)]
 pub struct Credentials {
     pub accessory_id: Vec<u8>,
     pub accessory_public: [u8; 32],
     pub controller_id: Vec<u8>,
     pub controller_secret: [u8; 32],
+}
+
+impl Credentials {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.controller_id.is_empty() && !self.accessory_id.is_empty(),
+            "empty credential identity"
+        );
+        ensure!(
+            self.accessory_id.len() <= MAX_IDENTITY_BYTES,
+            "accessory identifier exceeds {MAX_IDENTITY_BYTES} bytes"
+        );
+        ensure!(
+            self.controller_id.len() <= MAX_IDENTITY_BYTES,
+            "controller identifier exceeds {MAX_IDENTITY_BYTES} bytes"
+        );
+        Ok(())
+    }
 }
 
 pub fn pair(conn: &mut Connection, pin: &str) -> Result<Credentials> {
@@ -227,6 +256,7 @@ pub fn pair_prompt(
         .get(&1)
         .context("missing accessory identifier")?
         .clone();
+    validate_accessory_id(&accessory_id)?;
     let accessory_public: [u8; 32] = peer
         .get(&3)
         .context("missing accessory public key")?
@@ -244,12 +274,14 @@ pub fn pair_prompt(
             &signature,
         )
         .context("accessory signature mismatch")?;
-    Ok(Credentials {
+    let credentials = Credentials {
         accessory_id,
         accessory_public,
         controller_id: id,
         controller_secret: *secret,
-    })
+    };
+    credentials.validate()?;
+    Ok(credentials)
 }
 pub fn verify(conn: &mut Connection, credentials: &Credentials) -> Result<Zeroizing<Vec<u8>>> {
     use crate::crypto::{auth_open, auth_seal};
@@ -435,7 +467,7 @@ pub(crate) mod protocol_tests {
         respond(c, &request, &tlv_encode(&[(6, &[4]), (4, &proof)]));
         key
     }
-    fn pair_server(c: &mut Connection, corrupt: bool) {
+    fn pair_server(c: &mut Connection, corrupt: bool, accessory_id: &[u8]) {
         let key = server_srp(c, "1234");
         let request = c.read().unwrap();
         let m5 = tlv_decode(&request.body).unwrap();
@@ -457,7 +489,7 @@ pub(crate) mod protocol_tests {
             .unwrap();
         let signing = SigningKey::from_bytes(&[99; 32]);
         let public = signing.verifying_key().to_bytes();
-        let id = b"synthetic-accessory";
+        let id = accessory_id;
         let x = derive(
             &key,
             "Pair-Setup-Accessory-Sign-Salt",
@@ -485,13 +517,48 @@ pub(crate) mod protocol_tests {
             let server = thread::spawn(move || {
                 let (socket, _) = listener.accept().unwrap();
                 let mut conn = Connection::from_stream(socket, Cancellation::default()).unwrap();
-                pair_server(&mut conn, corrupt);
+                pair_server(&mut conn, corrupt, b"synthetic-accessory");
             });
             let mut client = Connection::connect(addr, Cancellation::default()).unwrap();
             let result = pair(&mut client, "1234");
             assert_eq!(result.is_ok(), !corrupt);
             server.join().unwrap();
         }
+    }
+    #[test]
+    fn persistent_pair_rejects_invalid_accessory_identity() {
+        for id in [
+            Vec::new(),
+            vec![b'x'; MAX_IDENTITY_BYTES + 1],
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                let mut conn = Connection::from_stream(socket, Cancellation::default()).unwrap();
+                pair_server(&mut conn, false, &id);
+            });
+            let mut client = Connection::connect(addr, Cancellation::default()).unwrap();
+            let error = match pair(&mut client, "1234") {
+                Ok(_) => panic!("invalid accessory identity must fail pairing"),
+                Err(error) => error,
+            };
+            let message = format!("{error:#}");
+            assert!(message.contains("accessory identity"), "{message}");
+            server.join().unwrap();
+        }
+        let boundary = vec![b'x'; MAX_IDENTITY_BYTES];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut conn = Connection::from_stream(socket, Cancellation::default()).unwrap();
+            pair_server(&mut conn, false, &boundary);
+        });
+        let mut client = Connection::connect(addr, Cancellation::default()).unwrap();
+        let credentials = pair(&mut client, "1234").unwrap();
+        assert_eq!(credentials.accessory_id.len(), MAX_IDENTITY_BYTES);
+        server.join().unwrap();
     }
     #[test]
     fn persistent_verify_encrypts_control_and_rejects_identity_swap() {

@@ -58,6 +58,67 @@ impl Drop for Running {
         }
     }
 }
+const MAX_CAPABILITY_QUERIES: usize = 4;
+struct CapabilityQuery {
+    id: String,
+    session: String,
+    cancel: Cancellation,
+    worker: Option<JoinHandle<()>>,
+}
+impl Drop for CapabilityQuery {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
+        {
+            send(
+                &self.id,
+                &self.session,
+                json!({"event":"error","message":"receiver capability query worker failed"}),
+            );
+        }
+    }
+}
+fn prune_capability_queries(queries: &mut Vec<CapabilityQuery>) {
+    let mut index = 0;
+    while index < queries.len() {
+        if queries[index]
+            .worker
+            .as_ref()
+            .is_some_and(JoinHandle::is_finished)
+        {
+            let query = queries.remove(index);
+            drop(query);
+        } else {
+            index += 1;
+        }
+    }
+}
+fn cancel_capability_queries(queries: &mut Vec<CapabilityQuery>, session: &str) {
+    let mut index = 0;
+    while index < queries.len() {
+        if queries[index].session == session {
+            let query = queries.remove(index);
+            drop(query);
+        } else {
+            index += 1;
+        }
+    }
+}
+fn capability_cancelled_event() -> Value {
+    airflash_engine::transport::Fault::new(
+        "",
+        "setup",
+        "cancelled",
+        false,
+        "receiver capability query cancelled",
+    )
+    .event()
+}
+fn validate_pair_device_id(id: &str) -> anyhow::Result<()> {
+    airflash_engine::credentials::validate_storage_id(id)
+}
+
 fn capabilities() -> Vec<&'static str> {
     let mut values = vec![
         "receiver_profiles",
@@ -199,10 +260,12 @@ fn equalizer_event(running: Option<&Running>, session: &str, params: Value) -> V
 
 fn main() {
     let mut running: Option<Running> = None;
+    let mut capability_queries: Vec<CapabilityQuery> = Vec::new();
     // Limit individual IPC commands; no unbounded read_line allocation.
     let mut input = io::stdin().lock();
     let mut bytes = Vec::new();
     loop {
+        prune_capability_queries(&mut capability_queries);
         bytes.clear();
         let mut exceeded = false;
         loop {
@@ -263,7 +326,7 @@ fn main() {
                 json!({"event":"hello","engine_version":env!("CARGO_PKG_VERSION"),"mode":"native","qualification":"experimental","live_loopback":true,"capabilities":capabilities(),"commands":["hello","get_receiver_capabilities","list_applications","start","probe","stop","set_gain","set_sound_glow","set_equalizer","set_standby","set_device_volume","set_lead","set_now_playing","pair","pair_pin","diag_summary"],"production_ready":false}),
             ),
             "get_receiver_capabilities" => {
-                let result = (|| -> anyhow::Result<_> {
+                let prepared = (|| -> anyhow::Result<Vec<airflash_engine::session::Peer>> {
                     let peers: Vec<airflash_engine::session::Peer> = serde_json::from_value(
                         request.params.get("peers").cloned().unwrap_or(Value::Null),
                     )?;
@@ -271,22 +334,71 @@ fn main() {
                         !peers.is_empty(),
                         "capability query requires at least one receiver"
                     );
-                    airflash_engine::receiver_capabilities::query_group(
-                        &peers,
-                        Cancellation::default(),
-                    )
+                    Ok(peers)
                 })();
-                match result {
-                    Ok(members) => send(
-                        &request.id,
-                        &request.session_id,
-                        json!({"event":"receiver_capabilities","members":members}),
-                    ),
-                    Err(error) => send(
+                let peers = match prepared {
+                    Ok(peers) => peers,
+                    Err(error) => {
+                        send(
+                            &request.id,
+                            &request.session_id,
+                            airflash_engine::transport::error_event(&error),
+                        );
+                        continue;
+                    }
+                };
+                prune_capability_queries(&mut capability_queries);
+                cancel_capability_queries(&mut capability_queries, &request.session_id);
+                if capability_queries.len() >= MAX_CAPABILITY_QUERIES {
+                    let error = anyhow::anyhow!("too many concurrent capability queries");
+                    send(
                         &request.id,
                         &request.session_id,
                         airflash_engine::transport::error_event(&error),
-                    ),
+                    );
+                    continue;
+                }
+                let id = request.id.clone();
+                let session = request.session_id.clone();
+                let worker_id = id.clone();
+                let worker_session = session.clone();
+                let cancel = Cancellation::default();
+                let worker_cancel = cancel.clone();
+                match thread::Builder::new()
+                    .name("airplay-capabilities".into())
+                    .spawn(move || {
+                        let event = match airflash_engine::receiver_capabilities::query_group(
+                            &peers,
+                            worker_cancel.clone(),
+                        ) {
+                            Ok(_) if worker_cancel.is_cancelled() => {
+                                capability_cancelled_event()
+                            }
+                            Ok(members) => {
+                                json!({"event":"receiver_capabilities","members":members})
+                            }
+                            Err(error) => airflash_engine::transport::error_event(&error),
+                        };
+                        send(&worker_id, &worker_session, event);
+                    }) {
+                    Ok(worker) => {
+                        capability_queries.push(CapabilityQuery {
+                            id,
+                            session,
+                            cancel,
+                            worker: Some(worker),
+                        });
+                    }
+                    Err(error) => {
+                        let error = anyhow::anyhow!(
+                            "cannot start capability query worker: {error}"
+                        );
+                        send(
+                            &id,
+                            &session,
+                            airflash_engine::transport::error_event(&error),
+                        );
+                    }
                 }
             }
             "list_applications" => match airflash_engine::applications::list() {
@@ -350,6 +462,7 @@ fn main() {
                     );
                     continue;
                 }
+                cancel_capability_queries(&mut capability_queries, &request.session_id);
                 if let Some(old) = running.take() {
                     drop(old);
                 }
@@ -532,6 +645,7 @@ fn main() {
                         continue;
                     }
                 };
+                cancel_capability_queries(&mut capability_queries, &request.session_id);
                 if let Some(old) = running.take() {
                     drop(old);
                 }
@@ -557,6 +671,7 @@ fn main() {
                             .and_then(plist::Value::as_string)
                             .ok_or_else(|| anyhow::anyhow!("missing device identifier"))?
                             .to_owned();
+                        validate_pair_device_id(&device_id)?;
                         let get_secret = || {
                             send(
                                 &request.id,
@@ -625,6 +740,7 @@ fn main() {
                 });
             }
             "stop" => {
+                cancel_capability_queries(&mut capability_queries, &request.session_id);
                 if running.as_ref().is_some_and(|r| r.id == request.session_id) {
                     let old = running.take().unwrap();
                     drop(old);
@@ -655,6 +771,7 @@ fn main() {
             ),
         }
     }
+    drop(capability_queries);
     if let Some(old) = running {
         drop(old);
     }
@@ -681,6 +798,20 @@ mod tests {
             standby: airflash_engine::standby::Control::default(),
             equalizer: Some((Control::new(Settings::default(), rate).unwrap(), rate)),
         }
+    }
+
+    #[test]
+    fn pair_device_id_boundary_rejects_empty_and_oversized_identities() {
+        let identity = |id: &str| validate_pair_device_id(id).unwrap_err().to_string();
+        assert!(identity("").contains("identity"));
+        let oversized = "a".repeat(airflash_engine::auth::MAX_IDENTITY_BYTES + 1);
+        let message = identity(&oversized);
+        assert!(message.contains("identity"), "{message}");
+        assert!(message.contains("256"), "{message}");
+        assert!(validate_pair_device_id("synthetic-accessory").is_ok());
+        assert!(
+            validate_pair_device_id(&"a".repeat(airflash_engine::auth::MAX_IDENTITY_BYTES)).is_ok()
+        );
     }
 
     #[test]
