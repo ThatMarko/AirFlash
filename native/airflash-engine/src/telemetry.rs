@@ -7,7 +7,7 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io::Write,
     path::{Path, PathBuf},
     sync::{
@@ -1104,80 +1104,276 @@ pub fn diagnostics() -> Value {
 /// MAC addresses, paths and credential-looking keys are replaced by stable
 /// pseudonyms (`host-1`, `host-2`, ...) rather than dropped: two members keep two
 /// different names, and the same host keeps the same name across the document.
+/// Sensitive object keys (segmented on separators and camelCase) become
+/// `[redacted]` as whole values. Free-text diagnostics such as `message` and
+/// `error` keep their prose while tokens, addresses, paths, URLs and sensitive
+/// assignments inside them are scrubbed.
 pub fn redact(value: &Value) -> Value {
-    let mut names = std::collections::BTreeMap::new();
-    redact_into(value, None, &mut names)
+    Redactor::default().value(value, None)
 }
-fn redact_into(
-    value: &Value,
-    key: Option<&str>,
-    names: &mut std::collections::BTreeMap<String, String>,
-) -> Value {
-    match value {
-        Value::Object(fields) => Value::Object(
-            fields
-                .iter()
-                .map(|(name, inner)| {
-                    let lowered = name.to_ascii_lowercase();
-                    if matches!(
-                        lowered.as_str(),
-                        "secret" | "password" | "key" | "authorization" | "token"
-                    ) {
-                        (name.clone(), Value::String("[redacted]".into()))
-                    } else {
-                        (name.clone(), redact_into(inner, Some(&lowered), names))
+
+#[derive(Default)]
+struct Redactor {
+    names: BTreeMap<String, String>,
+}
+
+impl Redactor {
+    fn value(&mut self, value: &Value, key: Option<&str>) -> Value {
+        match value {
+            Value::Object(fields) => self.object(fields),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|item| self.value(item, key)).collect())
+            }
+            Value::String(text) if key.is_some_and(is_identity_key) => {
+                if text.is_empty() {
+                    Value::String(String::new())
+                } else {
+                    let canonical = canonical_identity(text);
+                    Value::String(self.pseudonym(canonical))
+                }
+            }
+            Value::String(text) => Value::String(self.text(text)),
+            other => other.clone(),
+        }
+    }
+
+    fn object(&mut self, fields: &serde_json::Map<String, Value>) -> Value {
+        let mut used = BTreeSet::new();
+        let mut out = serde_json::Map::new();
+        for (name, inner) in fields {
+            let mut scrubbed_key = self.text(name);
+            if used.contains(&scrubbed_key) {
+                let base = scrubbed_key.clone();
+                let mut suffix = 2;
+                loop {
+                    let candidate = format!("{base}#{suffix}");
+                    if !used.contains(&candidate) {
+                        scrubbed_key = candidate;
+                        break;
                     }
-                })
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| redact_into(item, key, names))
-                .collect(),
-        ),
-        Value::String(text) if key.is_some_and(is_identity_key) => {
-            Value::String(pseudonym(text, names))
+                    suffix += 1;
+                }
+            }
+            used.insert(scrubbed_key.clone());
+            let redacted = if sensitive_key(name) {
+                Value::String("[redacted]".into())
+            } else {
+                self.value(inner, Some(name))
+            };
+            out.insert(scrubbed_key, redacted);
         }
-        Value::String(text) if looks_like_path(text) => Value::String(pseudonym(text, names)),
-        Value::String(text) => Value::String(scrub_text(text, names)),
-        other => other.clone(),
+        Value::Object(out)
     }
-}
-/// Replace addresses that appear inside free text (log lines, messages).
-fn scrub_text(text: &str, names: &mut std::collections::BTreeMap<String, String>) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut token = String::new();
-    for ch in text.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '-') {
-            token.push(ch);
+
+    fn text(&mut self, text: &str) -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0usize;
+        while i < chars.len() {
+            if let Some((authority_start, authority_end)) = url_span(&chars, i) {
+                out.extend(&chars[i..authority_start]);
+                let authority: String = chars[authority_start..authority_end].iter().collect();
+                out.push_str(&self.scrub_url_authority(&authority));
+                i = authority_end;
+                continue;
+            }
+            if is_word_start(&chars, i)
+                && starts_with_ignore_case(&chars, i, "bearer")
+                && chars
+                    .get(i + 6)
+                    .is_some_and(|ch| ch.is_whitespace())
+            {
+                let mut ws = i + 6;
+                while ws < chars.len() && chars[ws].is_whitespace() {
+                    ws += 1;
+                }
+                let mut token_end = ws;
+                while token_end < chars.len() && !is_value_delimiter(chars[token_end]) {
+                    token_end += 1;
+                }
+                let content_end = trim_value_end(&chars, ws, token_end);
+                if content_end > ws {
+                    out.extend(&chars[i..ws]);
+                    out.push_str("[redacted]");
+                    out.extend(&chars[content_end..token_end]);
+                    i = token_end;
+                    continue;
+                }
+            }
+            if is_word_start(&chars, i) && is_key_char(chars[i]) {
+                let mut key_end = i;
+                while key_end < chars.len() && is_key_char(chars[key_end]) {
+                    key_end += 1;
+                }
+                let key: String = chars[i..key_end].iter().collect();
+                if sensitive_key(&key)
+                    && let Some(assignment) = sensitive_assignment(&chars, key_end)
+                {
+                    out.extend(&chars[i..assignment.prefix_end]);
+                    out.push_str("[redacted]");
+                    out.extend(&chars[assignment.tail_start..assignment.tail_end]);
+                    i = assignment.consumed_end;
+                    continue;
+                }
+            }
+            if path_start(&chars, i) {
+                let (end, content_end) = path_span(&chars, i);
+                let path: String = chars[i..content_end].iter().collect();
+                let label = self.pseudonym(format!("path:{path}"));
+                out.push_str(&label);
+                out.extend(&chars[content_end..end]);
+                i = end;
+                continue;
+            }
+            if is_candidate_char(chars[i]) {
+                let mut end = i;
+                while end < chars.len() && is_candidate_char(chars[end]) {
+                    end += 1;
+                }
+                let token: String = chars[i..end].iter().collect();
+                out.push_str(&self.scrub_candidate(&token));
+                i = end;
+                continue;
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        out
+    }
+
+    fn scrub_url_authority(&mut self, authority: &str) -> String {
+        let (core, suffix) = split_trailing_punctuation(authority);
+        if core.is_empty() {
+            return authority.to_string();
+        }
+        let (userinfo, hostport) = match core.rsplit_once('@') {
+            Some((userinfo, hostport)) => (Some(userinfo), hostport),
+            None => (None, core),
+        };
+        let mut out = String::new();
+        if userinfo.is_some() {
+            out.push_str("[redacted]@");
+        }
+        let (host, port) = split_host_port(hostport);
+        if host.is_empty() {
+            out.push_str(hostport);
         } else {
-            flush_token(&mut token, &mut out, names);
-            out.push(ch);
+            let key = canonical_host_or_ip(host);
+            out.push_str(&self.pseudonym(key));
+            out.push_str(port);
         }
+        out.push_str(suffix);
+        out
     }
-    flush_token(&mut token, &mut out, names);
-    out
+
+    fn scrub_candidate(&mut self, token: &str) -> String {
+        if let Some(scrubbed) = self.classify_token(token) {
+            return scrubbed;
+        }
+        let mut end = token.len();
+        while end > 0 && matches!(token.as_bytes()[end - 1], b'.' | b':' | b'-') {
+            end -= 1;
+        }
+        if end > 0 && end < token.len() {
+            let core = &token[..end];
+            if let Some(scrubbed) = self.classify_token(core) {
+                return format!("{scrubbed}{}", &token[end..]);
+            }
+        }
+        token.to_string()
+    }
+
+    fn classify_token(&mut self, token: &str) -> Option<String> {
+        if let Some(rest) = token.strip_prefix('[')
+            && let Some(close) = rest.find(']')
+        {
+            let inside = &rest[..close];
+            let remainder = &rest[close + 1..];
+            if !inside.is_empty()
+                && remainder.bytes().all(|b| b == b':' || b.is_ascii_digit())
+                && let Some(key) = canonical_ip(inside)
+                    .or_else(|| canonical_mac(inside))
+                    .or_else(|| canonical_hostname(inside))
+            {
+                return Some(format!("[{}]{remainder}", self.pseudonym(key)));
+            }
+        }
+        if let Ok(addr) = token.parse::<std::net::SocketAddr>()
+            && let Some(key) = canonical_ip(&addr.ip().to_string())
+        {
+            return Some(format!("{}:{}", self.pseudonym(key), addr.port()));
+        }
+        if let Some(key) = canonical_mac(token) {
+            return Some(self.pseudonym(key));
+        }
+        if let Some(key) = canonical_ip(token) {
+            return Some(self.pseudonym(key));
+        }
+        let (host, port) = split_host_port(token);
+        if !port.is_empty() && port.len() > 1 {
+            if let Some(key) = canonical_ip(host).or_else(|| canonical_hostname(host)) {
+                return Some(format!("{}{}", self.pseudonym(key), port));
+            }
+            if host.bytes().any(|b| b.is_ascii_alphabetic())
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            {
+                let key = format!("host:{}", host.to_ascii_lowercase());
+                return Some(format!("{}{}", self.pseudonym(key), port));
+            }
+        }
+        if let Some(key) = canonical_hostname(token) {
+            return Some(self.pseudonym(key));
+        }
+        let lower = token.to_ascii_lowercase();
+        for key in [
+            format!("value:{token}"),
+            format!("host:{lower}"),
+            format!("value:{lower}"),
+        ] {
+            if let Some(existing) = self.names.get(&key) {
+                return Some(existing.clone());
+            }
+        }
+        None
+    }
+
+    fn pseudonym(&mut self, canonical: String) -> String {
+        if let Some(existing) = self.names.get(&canonical) {
+            return existing.clone();
+        }
+        let label = format!("host-{}", self.names.len() + 1);
+        self.names.insert(canonical, label.clone());
+        label
+    }
 }
-fn flush_token(
-    token: &mut String,
-    out: &mut String,
-    names: &mut std::collections::BTreeMap<String, String>,
-) {
-    if token.is_empty() {
-        return;
+
+fn canonical_identity(text: &str) -> String {
+    let trimmed = text.trim();
+    if let Some(key) = canonical_ip(trimmed) {
+        return key;
     }
-    if is_ipv4(token)
-        || is_mac(token)
-        || token.parse::<std::net::IpAddr>().is_ok()
-        || token.parse::<std::net::SocketAddr>().is_ok()
-    {
-        out.push_str(&pseudonym(token, names));
-    } else {
-        out.push_str(token);
+    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
+        return format!("socket:{addr}");
     }
-    token.clear();
+    if let Some(key) = canonical_mac(trimmed) {
+        return key;
+    }
+    let host_text = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if let Some(key) = canonical_hostname(host_text) {
+        return key;
+    }
+    format!("value:{text}")
 }
+
+fn canonical_ip(text: &str) -> Option<String> {
+    if let Ok(ip) = text.parse::<std::net::IpAddr>() {
+        return Some(format!("ip:{ip}"));
+    }
+    is_ipv4(text).then(|| format!("ip:{text}"))
+}
+
 fn is_ipv4(token: &str) -> bool {
     let parts: Vec<_> = token.split('.').collect();
     parts.len() == 4
@@ -1188,54 +1384,434 @@ fn is_ipv4(token: &str) -> bool {
                 && part.parse::<u16>().is_ok_and(|value| value <= 255)
         })
 }
-fn is_mac(token: &str) -> bool {
-    let separator = if token.contains(':') {
-        ':'
-    } else if token.contains('-') {
-        '-'
-    } else {
-        return false;
-    };
-    let parts: Vec<_> = token.split(separator).collect();
-    parts.len() == 6
-        && parts
-            .iter()
-            .all(|part| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_hexdigit()))
+
+fn mac_hex(token: &str) -> Option<String> {
+    for separator in [':', '-', '.'] {
+        if !token.contains(separator) {
+            continue;
+        }
+        let parts: Vec<_> = token.split(separator).collect();
+        let valid = match parts.len() {
+            6 => parts
+                .iter()
+                .all(|part| part.len() == 2 && part.bytes().all(|b| b.is_ascii_hexdigit())),
+            3 if separator == '.' => parts
+                .iter()
+                .all(|part| part.len() == 4 && part.bytes().all(|b| b.is_ascii_hexdigit())),
+            _ => false,
+        };
+        if valid {
+            return Some(parts.concat().to_ascii_lowercase());
+        }
+    }
+    None
 }
+
+fn canonical_mac(token: &str) -> Option<String> {
+    mac_hex(token).map(|hex| format!("mac:{hex}"))
+}
+
+fn is_hostname(token: &str) -> bool {
+    let mut labels = 0;
+    let mut any_alpha = false;
+    for label in token.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if label.bytes().any(|byte| byte.is_ascii_alphabetic()) {
+            any_alpha = true;
+        }
+        labels += 1;
+    }
+    labels >= 2 && any_alpha
+}
+
+fn canonical_hostname(token: &str) -> Option<String> {
+    is_hostname(token).then(|| format!("host:{}", token.to_ascii_lowercase()))
+}
+
+fn canonical_host_or_ip(host: &str) -> String {
+    if let Some(key) = canonical_ip(host) {
+        key
+    } else if let Some(key) = canonical_mac(host) {
+        key
+    } else if let Some(key) = canonical_hostname(host) {
+        key
+    } else {
+        format!("host:{}", host.trim_end_matches('.').to_ascii_lowercase())
+    }
+}
+
+fn split_host_port(text: &str) -> (&str, &str) {
+    if let Some(rest) = text.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+    {
+        let host = &rest[..close];
+        let remainder = &rest[close + 1..];
+        if remainder.is_empty()
+            || remainder
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return (host, remainder);
+        }
+    }
+    if let Some((host, port)) = text.rsplit_once(':')
+        && !host.is_empty()
+        && !port.is_empty()
+        && port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return (host, &text[host.len()..]);
+    }
+    (text, "")
+}
+
+fn key_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words = Vec::new();
+    let mut current = String::new();
+    for (index, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current).to_ascii_lowercase());
+            }
+            continue;
+        }
+        if ch.is_ascii_uppercase() && !current.is_empty() {
+            let prev = chars[index - 1];
+            let next_lower = chars
+                .get(index + 1)
+                .is_some_and(|next| next.is_ascii_lowercase());
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower)
+            {
+                words.push(std::mem::take(&mut current).to_ascii_lowercase());
+            }
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        words.push(current.to_ascii_lowercase());
+    }
+    words
+}
+
+fn sensitive_key(name: &str) -> bool {
+    const SENSITIVE: [&str; 15] = [
+        "secret",
+        "secrets",
+        "password",
+        "passwd",
+        "passphrase",
+        "token",
+        "authorization",
+        "credential",
+        "credentials",
+        "key",
+        "apikey",
+        "accesskey",
+        "sessionkey",
+        "privatekey",
+        "cookie",
+    ];
+    key_words(name)
+        .iter()
+        .any(|word| SENSITIVE.contains(&word.as_str()))
+}
+
 fn is_identity_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
     matches!(
-        key,
+        normalized.as_str(),
         "host"
             | "ip"
             | "address"
             | "addr"
             | "mac"
             | "deviceid"
-            | "receiver_id"
+            | "receiverid"
             | "id"
             | "path"
-            | "message"
-            | "error"
+            | "enginepath"
+            | "file"
+            | "filepath"
             | "title"
             | "artist"
             | "album"
             | "genre"
     )
 }
-fn looks_like_path(text: &str) -> bool {
-    text.len() > 3
-        && (text.contains(":\\")
-            || text.starts_with("\\\\")
-            || text.starts_with("/home/")
-            || text.starts_with("/Users/"))
+
+fn is_candidate_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '%' | '-' | '[' | ']')
 }
-fn pseudonym(text: &str, names: &mut std::collections::BTreeMap<String, String>) -> String {
-    if let Some(existing) = names.get(text) {
-        return existing.clone();
+
+fn is_key_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-')
+}
+
+fn is_word_start(chars: &[char], index: usize) -> bool {
+    index == 0 || {
+        let prev = chars[index - 1];
+        !prev.is_ascii_alphanumeric() && prev != '_'
     }
-    let label = format!("host-{}", names.len() + 1);
-    names.insert(text.to_string(), label.clone());
-    label
+}
+
+fn starts_with_str(chars: &[char], index: usize, text: &str) -> bool {
+    text.chars()
+        .enumerate()
+        .all(|(offset, expected)| chars.get(index + offset) == Some(&expected))
+}
+
+fn starts_with_ignore_case(chars: &[char], index: usize, word: &str) -> bool {
+    let expected: Vec<char> = word.chars().collect();
+    chars.len() >= index + expected.len()
+        && chars[index..index + expected.len()]
+            .iter()
+            .zip(&expected)
+            .all(|(actual, expected)| actual.eq_ignore_ascii_case(expected))
+}
+
+fn is_value_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            ',' | ';' | '&' | ')' | ']' | '}' | '"' | '\'' | '<' | '>'
+        )
+}
+
+fn trim_value_end(chars: &[char], start: usize, mut end: usize) -> usize {
+    while end > start && matches!(chars[end - 1], '.' | '!' | '?' | ':' | ';' | ',') {
+        end -= 1;
+    }
+    end
+}
+
+struct Assignment {
+    prefix_end: usize,
+    tail_start: usize,
+    tail_end: usize,
+    consumed_end: usize,
+}
+
+fn sensitive_assignment(chars: &[char], key_end: usize) -> Option<Assignment> {
+    let mut i = key_end;
+    if i < chars.len() && matches!(chars[i], '"' | '\'') {
+        i += 1;
+    }
+    while i < chars.len() && chars[i] == ' ' {
+        i += 1;
+    }
+    if i >= chars.len() || !matches!(chars[i], '=' | ':') {
+        return None;
+    }
+    i += 1;
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i >= chars.len() {
+        return None;
+    }
+    let first = chars[i];
+    if first == '"' || first == '\'' {
+        let quote = first;
+        let content_start = i + 1;
+        let mut end = content_start;
+        while end < chars.len() {
+            if chars[end] == '\\' && end + 1 < chars.len() {
+                end += 2;
+                continue;
+            }
+            if chars[end] == quote {
+                break;
+            }
+            end += 1;
+        }
+        if end >= chars.len() {
+            return Some(Assignment {
+                prefix_end: content_start,
+                tail_start: chars.len(),
+                tail_end: chars.len(),
+                consumed_end: chars.len(),
+            });
+        }
+        return Some(Assignment {
+            prefix_end: content_start,
+            tail_start: end,
+            tail_end: end + 1,
+            consumed_end: end + 1,
+        });
+    }
+    let content_start = i;
+    if starts_with_ignore_case(chars, content_start, "bearer")
+        && chars
+            .get(content_start + 6)
+            .is_some_and(|ch| ch.is_whitespace())
+    {
+        let mut value_start = content_start + 6;
+        while value_start < chars.len() && chars[value_start].is_whitespace() {
+            value_start += 1;
+        }
+        let mut value_end = value_start;
+        while value_end < chars.len() && !is_value_delimiter(chars[value_end]) {
+            value_end += 1;
+        }
+        let content_end = trim_value_end(chars, value_start, value_end);
+        if content_end > value_start {
+            return Some(Assignment {
+                prefix_end: value_start,
+                tail_start: content_end,
+                tail_end: value_end,
+                consumed_end: value_end,
+            });
+        }
+    }
+    let mut value_end = content_start;
+    while value_end < chars.len() && !is_value_delimiter(chars[value_end]) {
+        value_end += 1;
+    }
+    if value_end == content_start {
+        return None;
+    }
+    let content_end = trim_value_end(chars, content_start, value_end);
+    if content_end == content_start {
+        return None;
+    }
+    Some(Assignment {
+        prefix_end: content_start,
+        tail_start: content_end,
+        tail_end: value_end,
+        consumed_end: value_end,
+    })
+}
+
+fn url_span(chars: &[char], start: usize) -> Option<(usize, usize)> {
+    if !chars.get(start).is_some_and(|ch| ch.is_ascii_alphabetic()) {
+        return None;
+    }
+    let mut i = start;
+    while i < chars.len()
+        && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '+' | '-' | '.'))
+    {
+        i += 1;
+    }
+    if i == start
+        || chars.get(i) != Some(&':')
+        || chars.get(i + 1) != Some(&'/')
+        || chars.get(i + 2) != Some(&'/')
+    {
+        return None;
+    }
+    let authority_start = i + 3;
+    let mut end = authority_start;
+    while end < chars.len() && !is_url_authority_delimiter(chars[end]) {
+        end += 1;
+    }
+    Some((authority_start, end))
+}
+
+fn is_url_authority_delimiter(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '/' | '?' | '#' | '"' | '\'' | '<' | '>' | '(' | ')' | ',' | ';' | '|'
+        )
+}
+
+fn split_trailing_punctuation(text: &str) -> (&str, &str) {
+    let mut end = text.len();
+    while end > 0 && matches!(text.as_bytes()[end - 1], b'.' | b',' | b';' | b':' | b'!' | b'?') {
+        end -= 1;
+    }
+    (&text[..end], &text[end..])
+}
+
+fn path_start(chars: &[char], index: usize) -> bool {
+    if chars.get(index) == Some(&'\\') && chars.get(index + 1) == Some(&'\\') {
+        return true;
+    }
+    if chars.get(index) == Some(&'~') && chars.get(index + 1) == Some(&'/') {
+        return true;
+    }
+    if chars.get(index).is_some_and(|ch| ch.is_ascii_alphabetic())
+        && chars.get(index + 1) == Some(&':')
+        && matches!(chars.get(index + 2), Some('\\' | '/'))
+    {
+        return true;
+    }
+    const ROOTS: [&str; 9] = [
+        "/home/", "/Users/", "/tmp/", "/var/", "/etc/", "/opt/", "/mnt/", "/root/",
+        "/private/",
+    ];
+    ROOTS
+        .iter()
+        .any(|root| starts_with_str(chars, index, root))
+}
+
+fn path_span(chars: &[char], start: usize) -> (usize, usize) {
+    let quoted = start > 0 && matches!(chars[start - 1], '"' | '\'');
+    if quoted {
+        let quote = chars[start - 1];
+        let mut end = start;
+        while end < chars.len() && chars[end] != quote {
+            end += 1;
+        }
+        return (end, end);
+    }
+    let mut end = start;
+    while end < chars.len()
+        && !chars[end].is_whitespace()
+        && !matches!(chars[end], '"' | '\'' | '<' | '>' | '|')
+    {
+        end += 1;
+    }
+    loop {
+        let mut ws = end;
+        while ws < chars.len() && chars[ws].is_whitespace() {
+            ws += 1;
+        }
+        if ws == end || ws >= chars.len() {
+            break;
+        }
+        let mut token_end = ws;
+        while token_end < chars.len()
+            && !chars[token_end].is_whitespace()
+            && !matches!(chars[token_end], '"' | '\'' | '<' | '>' | '|')
+        {
+            token_end += 1;
+        }
+        let has_separator = chars[ws..token_end]
+            .iter()
+            .any(|ch| matches!(ch, '\\' | '/'));
+        if !has_separator {
+            break;
+        }
+        end = token_end;
+    }
+    let mut content_end = end;
+    while content_end > start
+        && matches!(
+            chars[content_end - 1],
+            '.' | ',' | ';' | ':' | '!' | '?'
+        )
+    {
+        content_end -= 1;
+    }
+    (end, content_end)
 }
 
 #[cfg(test)]
@@ -1270,6 +1846,160 @@ mod tests {
             redacted["members"][1]["host"]
         );
         assert_eq!(redacted["members"][1]["send_errors"], json!(3));
+    }
+
+    #[test]
+    fn redaction_handles_sensitive_key_variants_and_host_keyed_maps() {
+        let raw = json!({
+            "access_token": "one",
+            "apiKey": "two",
+            "pairing_key": "three",
+            "client_secret": "four",
+            "password_hash": "five",
+            "nested": {"sessionKey": "six", "authorization": "Bearer seven", "safe": "kept"},
+            "hosts": {"192.168.1.20": {"packets": 1}, "receiver.local": {"packets": 2}},
+            "ordinary": "unchanged",
+        });
+        let redacted = redact(&raw);
+        let text = redacted.to_string();
+        for secret in ["one", "two", "three", "four", "five", "six", "seven"] {
+            assert!(!text.contains(&format!("\"{secret}\"")), "{text}");
+        }
+        for key in [
+            "access_token",
+            "apiKey",
+            "pairing_key",
+            "client_secret",
+            "password_hash",
+        ] {
+            assert_eq!(redacted[key], json!("[redacted]"), "{key}");
+        }
+        assert_eq!(redacted["nested"]["sessionKey"], json!("[redacted]"));
+        assert_eq!(redacted["nested"]["authorization"], json!("[redacted]"));
+        assert_eq!(redacted["nested"]["safe"], json!("kept"));
+        assert_eq!(redacted["ordinary"], json!("unchanged"));
+        let hosts = redacted["hosts"].as_object().unwrap();
+        assert_eq!(hosts.len(), 2, "host-keyed map cardinality is preserved");
+        let keys: Vec<_> = hosts.keys().cloned().collect();
+        assert_ne!(keys[0], keys[1]);
+        assert!(
+            keys.iter().all(|key| key.starts_with("host-")),
+            "{keys:?}"
+        );
+        let packets: Vec<_> = hosts
+            .values()
+            .map(|value| value["packets"].as_u64().unwrap())
+            .collect();
+        assert_eq!(packets, vec![1, 2]);
+    }
+
+    #[test]
+    fn redaction_scrubs_punctuation_terminated_addresses_and_macs() {
+        let raw = json!({
+            "host": "192.168.1.20",
+            "detail": "Connect 192.168.1.20. Port 192.168.1.20:7000, peer (fe80::1234) bracket [fe80::1234]:7000 mac 02:57:32:41:50:01.",
+        });
+        let redacted = redact(&raw);
+        let host = redacted["host"].as_str().unwrap();
+        let detail = redacted["detail"].as_str().unwrap();
+        for forbidden in ["192.168.1.20", "fe80::1234", "02:57:32:41:50:01"] {
+            assert!(!detail.contains(forbidden), "{detail}");
+        }
+        assert!(host.starts_with("host-"), "{host}");
+        assert!(detail.contains(&format!("Connect {host}.")), "{detail}");
+        assert!(detail.contains(&format!("Port {host}:7000,")), "{detail}");
+        assert!(detail.contains("(host-"), "{detail}");
+        assert!(detail.contains("]:7000"), "{detail}");
+        assert!(detail.contains("mac host-") && detail.ends_with('.'), "{detail}");
+        assert!(detail.contains(" peer "), "{detail}");
+    }
+
+    #[test]
+    fn redaction_keeps_free_text_prose_and_scrubs_paths_hosts_and_secrets() {
+        let raw = json!({
+            "message": "failed at C:\\Program Files\\AirFlash\\log.txt with password=secret-value and token: abc at 44100 Hz",
+            "error": "Bearer xyz while reading /var/log/airflash.log from \\\\server\\share\\file and ~/secret on receiver.local via speaker.lan:7000 and rtsp://speaker.lan:7000/stream?token=query-secret",
+            "detail": "speaker.lan and RECEIVER.LOCAL reported 3 errors",
+            "host": "receiver.local",
+        });
+        let redacted = redact(&raw);
+        let message = redacted["message"].as_str().unwrap();
+        let error = redacted["error"].as_str().unwrap();
+        let detail = redacted["detail"].as_str().unwrap();
+        let host = redacted["host"].as_str().unwrap();
+        for forbidden in [
+            "Program Files",
+            "AirFlash",
+            "log.txt",
+            "secret-value",
+            "abc",
+            "C:\\",
+        ] {
+            assert!(!message.contains(forbidden), "{message}");
+        }
+        assert!(message.contains("failed at"), "{message}");
+        assert!(message.contains(" with "), "{message}");
+        assert!(message.contains("password=[redacted]"), "{message}");
+        assert!(message.contains("token: [redacted]"), "{message}");
+        assert!(message.contains("44100 Hz"), "{message}");
+        for forbidden in [
+            "xyz",
+            "/var/log/airflash.log",
+            "\\\\server\\share\\file",
+            "~/secret",
+            "receiver.local",
+            "RECEIVER.LOCAL",
+            "speaker.lan",
+            "query-secret",
+        ] {
+            assert!(!error.contains(forbidden), "{error}");
+        }
+        assert!(error.contains("Bearer [redacted]"), "{error}");
+        assert!(error.contains("while reading"), "{error}");
+        assert!(error.contains(" from "), "{error}");
+        assert!(error.contains(" and "), "{error}");
+        assert!(error.contains(" on "), "{error}");
+        assert!(error.contains(" via "), "{error}");
+        assert!(!detail.contains("speaker.lan"), "{detail}");
+        assert!(!detail.contains("RECEIVER.LOCAL"), "{detail}");
+        assert!(detail.contains("reported 3 errors"), "{detail}");
+        assert!(detail.contains(host), "{detail} vs {host}");
+        let speaker = detail.split_whitespace().next().unwrap();
+        assert_eq!(
+            speaker,
+            error
+                .split(" via ")
+                .nth(1)
+                .unwrap()
+                .split(':')
+                .next()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn redaction_preserves_shape_types_and_is_deterministic() {
+        let raw = json!({
+            "model": "AppleTV6,2",
+            "sourceVersion": "366.0",
+            "numeric_text": "44100",
+            "values": [1, 2.5, true, null, "44100", "alac"],
+            "nested": {"a": 1, "b": {"c": 2}},
+            "host": "",
+        });
+        let once = redact(&raw);
+        let twice = redact(&raw);
+        assert_eq!(once, twice);
+        assert_eq!(once["model"], json!("AppleTV6,2"));
+        assert_eq!(once["sourceVersion"], json!("366.0"));
+        assert_eq!(once["numeric_text"], json!("44100"));
+        assert_eq!(once["values"], raw["values"]);
+        assert_eq!(once["nested"], raw["nested"]);
+        assert_eq!(once["host"], json!(""));
+        assert_eq!(
+            once.as_object().unwrap().len(),
+            raw.as_object().unwrap().len()
+        );
     }
 
     #[test]
