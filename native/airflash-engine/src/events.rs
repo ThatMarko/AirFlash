@@ -91,7 +91,9 @@ impl RemoteCommand {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedEvent {
     pub commands: Vec<RemoteCommand>,
-    /// Absolute volume in the receiver's own unit (0..1 when normalised).
+    /// Absolute volume normalised to 0..1. Integers are receiver percent
+    /// (0..=100; negative values are dBFS), while reals are already normalised
+    /// (0..=1, with negative dBFS and 0..=100 fallbacks for older receivers).
     /// Forwarded for diagnostics only; nothing acts on it (see the module docs).
     pub volume: Option<f64>,
     /// Key that supplied the command, for diagnostics.
@@ -163,22 +165,38 @@ fn commands_of(value: &Value) -> Vec<RemoteCommand> {
 }
 
 fn normalised_volume(value: &Value) -> Option<f64> {
+    if let Some(raw) = value.as_real() {
+        if !raw.is_finite() {
+            return None;
+        }
+        return Some(if (0.0..=1.0).contains(&raw) {
+            raw
+        } else if (-144.0..=0.0).contains(&raw) {
+            // dBFS form used by some receivers.
+            10f64.powf(raw / 20.0)
+        } else if (0.0..=100.0).contains(&raw) {
+            raw / 100.0
+        } else {
+            raw.clamp(0.0, 1.0)
+        });
+    }
     let raw = value
-        .as_real()
-        .or_else(|| value.as_unsigned_integer().map(|v| v as f64))
-        .or_else(|| value.as_signed_integer().map(|v| v as f64))?;
+        .as_signed_integer()
+        .map(|v| v as f64)
+        .or_else(|| value.as_unsigned_integer().map(|v| v as f64))?;
     if !raw.is_finite() {
         return None;
     }
-    Some(if (0.0..=1.0).contains(&raw) {
-        raw
-    } else if (-144.0..=0.0).contains(&raw) {
-        // dBFS form used by some receivers.
-        10f64.powf(raw / 20.0)
-    } else if (0.0..=100.0).contains(&raw) {
+    // Plist integers are receiver percent (0..=100); negative values keep the
+    // dBFS form used by older receivers.
+    Some(if (0.0..=100.0).contains(&raw) {
         raw / 100.0
+    } else if (-144.0..0.0).contains(&raw) {
+        10f64.powf(raw / 20.0)
+    } else if raw > 100.0 {
+        1.0
     } else {
-        raw.clamp(0.0, 1.0)
+        0.0
     })
 }
 
@@ -291,15 +309,35 @@ mod tests {
     #[test]
     fn volume_is_normalised_from_each_wire_form() {
         for (value, expected) in [
-            (Value::Real(0.25), 0.25),
+            (Value::Integer(0.into()), 0.0),
+            (Value::Integer(1.into()), 0.01),
             (Value::Integer(42.into()), 0.42),
+            (Value::Integer(100.into()), 1.0),
+            (Value::Integer(101.into()), 1.0),
+            (Value::Integer((-1i64).into()), 10f64.powf(-1.0 / 20.0)),
+            (Value::Integer((-144i64).into()), 10f64.powf(-144.0 / 20.0)),
+            (Value::Real(0.25), 0.25),
+            (Value::Real(1.0), 1.0),
             (Value::Real(-20.0), 0.1),
+            (Value::Real(-144.0), 10f64.powf(-144.0 / 20.0)),
         ] {
             let mut dict = Dictionary::new();
             dict.insert("volume".into(), value);
             let parsed = parse(&binary(dict));
             let volume = parsed.volume.expect("volume");
             assert!((volume - expected).abs() < 0.01, "{volume} vs {expected}");
+            assert!(parsed.commands.is_empty());
+        }
+        for value in [
+            Value::Real(f64::NAN),
+            Value::Real(f64::INFINITY),
+            Value::Real(f64::NEG_INFINITY),
+        ] {
+            let mut dict = Dictionary::new();
+            dict.insert("volume".into(), value);
+            let parsed = parse(&binary(dict));
+            assert_eq!(parsed.volume, None);
+            assert!(parsed.commands.is_empty());
         }
     }
 
