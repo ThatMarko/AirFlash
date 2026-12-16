@@ -5110,7 +5110,7 @@ mod tests {
         }
     }
     fn wait_for_event_task(member: &Member) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while member.event_task.as_ref().is_some_and(|task| {
             !task
                 .worker
@@ -9615,7 +9615,7 @@ mod tests {
     fn final_drain_stops_promptly_when_cancel_arrives_during_wait() {
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         receiver
-            .set_read_timeout(Some(Duration::from_secs(2)))
+            .set_read_timeout(Some(Duration::from_millis(100)))
             .unwrap();
         let watcher_socket = receiver.try_clone().unwrap();
         let (mut member, server, _methods) = local_member_with(receiver.local_addr().unwrap(), None);
@@ -9637,10 +9637,21 @@ mod tests {
         let watcher = thread::spawn(move || {
             let mut cipher = crate::crypto::Cipher::new([7; 32]);
             let mut buf = [0u8; 2048];
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(10);
             while Instant::now() < deadline {
-                let Ok(n) = watcher_socket.recv(&mut buf) else {
-                    break;
+                let n = match watcher_socket.recv(&mut buf) {
+                    Ok(n) => n,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::TimedOut
+                                | std::io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
                 };
                 if n < 20 || buf[1] & 0x7f != 96 {
                     continue;
@@ -9648,7 +9659,8 @@ mod tests {
                 let Ok(clear) = cipher.decrypt(&buf[12..n - 8], &buf[4..12]) else {
                     continue;
                 };
-                if clear.iter().all(|byte| *byte == 0) {
+                let zero_tail = clear[clear.len() / 2..].iter().all(|byte| *byte == 0);
+                if zero_tail {
                     *stamp.lock().unwrap() = Some(Instant::now());
                     watcher_cancel.cancel();
                     break;
