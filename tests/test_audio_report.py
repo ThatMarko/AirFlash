@@ -190,6 +190,18 @@ def test_compare_rejects_mismatched_sample_widths(tmp_path):
         compare(sixteen, thirty_two)
 
 
+@pytest.mark.parametrize(("first_channels", "second_channels"), [(1, 2), (2, 1)])
+def test_compare_rejects_mismatched_channel_counts(tmp_path, first_channels, second_channels):
+    first = write_pcm_wav(
+        tmp_path / "first.wav", np.zeros((16, first_channels), dtype="<i2")
+    )
+    second = write_pcm_wav(
+        tmp_path / "second.wav", np.zeros((16, second_channels), dtype="<i2")
+    )
+    with pytest.raises(ValueError, match="channel counts differ"):
+        compare(first, second)
+
+
 def test_human_report_prints_max_difference_for_silent_reference(tmp_path, capsys):
     silent = write_pcm_wav(tmp_path / "silent.wav", np.zeros((64, 2), dtype="<i2"))
     loud = np.zeros((64, 2), dtype="<i2")

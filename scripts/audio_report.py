@@ -110,6 +110,9 @@ def compare(first: Path, second: Path) -> dict:
     bits_a, bits_b = codes_a.dtype.itemsize * 8, codes_b.dtype.itemsize * 8
     if bits_a != bits_b:
         raise ValueError(f"sample widths differ: {bits_a} vs {bits_b} bits")
+    channels_a, channels_b = codes_a.shape[1], codes_b.shape[1]
+    if channels_a != channels_b:
+        raise ValueError(f"channel counts differ: {channels_a} vs {channels_b}")
     a, b = _normalize(codes_a), _normalize(codes_b)
     frames = min(codes_a.shape[0], codes_b.shape[0])
     identical = codes_a.shape == codes_b.shape and bool(np.array_equal(codes_a, codes_b))
