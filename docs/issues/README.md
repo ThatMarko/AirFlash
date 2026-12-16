@@ -2,9 +2,11 @@
 
 ## Current source state — 2026-12-16
 
-Repository HEAD is `4419b9da0b1eb79262eea0a42163cf4bbe4953c2` on `fix/ulw-audit-remediation`.
-The dated sections below retain their recorded source and qualification states; the
-"Current field repair — 2026-10-22" section is historical relative to this entry.
+Base fork `main` is `4419b9da0b1eb79262eea0a42163cf4bbe4953c2`. The local
+`fix/ulw-audit-remediation` branch head is `2f377b8ef5e36d63d8146a86ec039464440ce295`
+(20 commits ahead of the base). The dated sections below retain their recorded source
+and qualification states; the "Current field repair — 2026-10-22" section is
+historical relative to this entry.
 
 ## Current field repair — 2026-10-22
 

@@ -2,10 +2,11 @@
 
 ## Settings-schema boundary — 2026-12-16
 
-The subsystem maps below retain their pinned schema-4 sources. Current fork `4419b9d` writes
-schema 5 (`Settings.cs:95`), adding the mixed-group migration marker while keeping schema-4
-files until the one-time migration completes. Read the schema-4 statements below as historical
-to their stated bases.
+The subsystem maps below retain their pinned schema-4 sources. Base fork `main`
+`4419b9d` and the current `fix/ulw-audit-remediation` branch both write schema 5
+(`Settings.cs:95`), adding the mixed-group migration marker while keeping schema-4
+files until the one-time migration completes. Read the schema-4 statements below as
+historical to their stated bases.
 
 ## Current implementation overlay — 2026-10-21
 
