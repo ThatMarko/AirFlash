@@ -4,8 +4,9 @@ import json
 import wave
 
 import numpy as np
+import pytest
 
-from scripts.audio_report import compare, wrap
+from scripts.audio_report import compare, main, wrap
 
 
 def write_wav(path, data, rate=44100):
@@ -16,6 +17,19 @@ def write_wav(path, data, rate=44100):
         handle.setsampwidth(2)
         handle.setframerate(rate)
         handle.writeframes(codes.reshape(-1).tobytes())
+    return path
+
+
+def write_pcm_wav(path, codes, rate=44100):
+    array = np.asarray(codes)
+    if array.ndim == 1:
+        array = array.reshape(-1, 1)
+    dtype = array.dtype.newbyteorder("<")
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(array.shape[1])
+        handle.setsampwidth(dtype.itemsize)
+        handle.setframerate(rate)
+        handle.writeframes(np.ascontiguousarray(array, dtype=dtype).tobytes())
     return path
 
 
@@ -81,3 +95,107 @@ def test_the_high_band_only_moves_for_high_frequency_content(tmp_path):
     filtered = tone(1000) + tone(16000, amplitude=0.0025)
     high = write_wav(tmp_path / "high.wav", filtered)
     assert compare(low, high)["bands"]["16000"] > 6.0
+
+
+def test_32bit_single_lsb_difference_is_reported_exactly(tmp_path):
+    baseline = np.full((64, 2), 1_000_000, dtype="<i4")
+    altered = baseline.copy()
+    altered[10, 1] += 1
+    first = write_pcm_wav(tmp_path / "a.wav", baseline)
+    second = write_pcm_wav(tmp_path / "b.wav", altered)
+    report = compare(first, second)
+    assert report["identical"] is False
+    assert report["bits"] == 32
+    assert report["max_difference_lsb"] == 1
+
+
+def test_32bit_difference_is_reported_in_native_lsb_not_16bit_units(tmp_path):
+    baseline = np.full((64, 2), 2_000_000, dtype="<i4")
+    altered = baseline.copy()
+    altered[5, 0] += 65_537
+    first = write_pcm_wav(tmp_path / "a.wav", baseline)
+    second = write_pcm_wav(tmp_path / "b.wav", altered)
+    report = compare(first, second)
+    assert report["identical"] is False
+    assert report["bits"] == 32
+    assert report["max_difference_lsb"] == 65_537
+
+
+def test_32bit_extreme_samples_use_64bit_difference(tmp_path):
+    first_codes = np.full((64, 2), 12_345, dtype="<i4")
+    second_codes = first_codes.copy()
+    first_codes[0, 0] = -2_147_483_648
+    second_codes[0, 0] = 2_147_483_647
+    first = write_pcm_wav(tmp_path / "a.wav", first_codes)
+    second = write_pcm_wav(tmp_path / "b.wav", second_codes)
+    report = compare(first, second)
+    assert report["identical"] is False
+    assert report["bits"] == 32
+    assert report["max_difference_lsb"] == 4_294_967_295
+
+
+@pytest.mark.parametrize(
+    ("dtype", "bits", "sample"),
+    [("<i2", 16, 1234), ("<i4", 32, 1_234_567)],
+)
+def test_silent_reference_still_reports_max_difference_lsb(tmp_path, dtype, bits, sample):
+    silent = np.zeros((64, 2), dtype=dtype)
+    loud = silent.copy()
+    loud[7, 1] = sample
+    first = write_pcm_wav(tmp_path / "silent.wav", silent)
+    second = write_pcm_wav(tmp_path / "loud.wav", loud)
+    report = compare(first, second)
+    assert report["identical"] is False
+    assert report["bits"] == bits
+    assert "null_db" not in report
+    assert "level_delta_db" not in report
+    assert report["max_difference_lsb"] == sample
+
+
+def test_both_silent_captures_report_zero_max_difference(tmp_path):
+    silent = np.zeros((64, 2), dtype="<i2")
+    first = write_pcm_wav(tmp_path / "a.wav", silent)
+    second = write_pcm_wav(tmp_path / "b.wav", silent)
+    report = compare(first, second)
+    assert report["identical"] is True
+    assert report["max_difference_lsb"] == 0
+    assert "null_db" not in report
+
+
+def test_wrap_preserves_32bit_tap_exactly(tmp_path):
+    rate, frames = 48000, 777
+    codes = (
+        np.arange(frames * 2, dtype=np.int64) * 1_000_003 % 4_000_000_000 - 2_000_000_000
+    ).astype("<i4")
+    raw = tmp_path / "tap.raw"
+    raw.write_bytes(codes.tobytes())
+    raw.with_suffix(".json").write_text(
+        json.dumps({"rate": rate, "channels": 2, "bits": 32, "frames": frames, "capped": False}),
+        encoding="utf-8",
+    )
+    summary = wrap(raw, tmp_path / "tap.wav")
+    assert summary == {"wav": str(tmp_path / "tap.wav"), "rate": rate, "frames": frames}
+    with wave.open(str(tmp_path / "tap.wav"), "rb") as handle:
+        assert handle.getframerate() == rate
+        assert handle.getnchannels() == 2
+        assert handle.getsampwidth() == 4
+        assert handle.getnframes() == frames
+        assert handle.readframes(frames) == codes.tobytes()
+
+
+def test_compare_rejects_mismatched_sample_widths(tmp_path):
+    sixteen = write_pcm_wav(tmp_path / "16.wav", np.zeros((16, 2), dtype="<i2"))
+    thirty_two = write_pcm_wav(tmp_path / "32.wav", np.zeros((16, 2), dtype="<i4"))
+    with pytest.raises(ValueError, match="sample widths differ"):
+        compare(sixteen, thirty_two)
+
+
+def test_human_report_prints_max_difference_for_silent_reference(tmp_path, capsys):
+    silent = write_pcm_wav(tmp_path / "silent.wav", np.zeros((64, 2), dtype="<i2"))
+    loud = np.zeros((64, 2), dtype="<i2")
+    loud[1, 0] = 321
+    second = write_pcm_wav(tmp_path / "loud.wav", loud)
+    assert main(["compare", str(silent), str(second)]) == 0
+    output = capsys.readouterr().out
+    assert "max difference: 321 LSB" in output
+    assert "null residual" not in output

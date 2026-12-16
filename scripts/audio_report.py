@@ -25,8 +25,8 @@ import numpy as np
 BAND_CENTERS = (125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0)
 
 
-def read_wav(path: Path) -> tuple[np.ndarray, int]:
-    """Stereo frames as int16 or float32 plus the sample rate."""
+def _read_pcm(path: Path) -> tuple[np.ndarray, int]:
+    """Exact little-endian 16-bit or 32-bit PCM codes plus the sample rate."""
     with wave.open(str(path), "rb") as handle:
         channels, width, rate, frames = (
             handle.getnchannels(),
@@ -36,36 +36,51 @@ def read_wav(path: Path) -> tuple[np.ndarray, int]:
         )
         raw = handle.readframes(frames)
     if width == 2:
-        data = np.frombuffer(raw, dtype="<i2").astype(np.float64) / 32768.0
+        codes = np.frombuffer(raw, dtype="<i2")
     elif width == 4:
-        data = np.frombuffer(raw, dtype="<i4").astype(np.float64) / 2147483648.0
+        codes = np.frombuffer(raw, dtype="<i4")
     else:
         raise ValueError(f"unsupported sample width {width} bytes")
-    return data.reshape(-1, channels), rate
+    return codes.reshape(-1, channels), rate
+
+
+def _normalize(codes: np.ndarray) -> np.ndarray:
+    """Scale exact PCM codes to normalized float64 samples for level analysis."""
+    return codes.astype(np.float64) / float(1 << (codes.dtype.itemsize * 8 - 1))
+
+
+def read_wav(path: Path) -> tuple[np.ndarray, int]:
+    """Normalized float64 frames plus the sample rate."""
+    codes, rate = _read_pcm(path)
+    return _normalize(codes), rate
+
+
+def _read_raw_codes(path: Path, sidecar: Path) -> tuple[np.ndarray, int]:
+    spec = json.loads(sidecar.read_text(encoding="utf-8"))
+    channels, bits = int(spec["channels"]), int(spec["bits"])
+    if bits not in (16, 32):
+        raise ValueError(f"only 16-bit and 32-bit taps are supported, got {bits}")
+    codes = np.frombuffer(path.read_bytes(), dtype="<i2" if bits == 16 else "<i4")
+    usable = len(codes) - len(codes) % channels
+    return codes[:usable].reshape(-1, channels), int(spec["rate"])
 
 
 def read_raw(path: Path, sidecar: Path) -> tuple[np.ndarray, int]:
-    """Read an ``AIRFLASH_PCM_DUMP`` tap and the format its sidecar recorded."""
-    spec = json.loads(sidecar.read_text(encoding="utf-8"))
-    channels, bits = int(spec["channels"]), int(spec["bits"])
-    if bits != 16:
-        raise ValueError(f"only 16-bit taps are supported, got {bits}")
-    data = np.frombuffer(path.read_bytes(), dtype="<i2").astype(np.float64) / 32768.0
-    usable = len(data) - len(data) % channels
-    return data[:usable].reshape(-1, channels), int(spec["rate"])
+    """Read an ``AIRFLASH_PCM_DUMP`` tap as normalized float64 frames and rate."""
+    codes, rate = _read_raw_codes(path, sidecar)
+    return _normalize(codes), rate
 
 
 def wrap(raw: Path, out: Path) -> dict:
     """Write the tap as a WAV next to its sidecar and return a short summary."""
     sidecar = raw.with_suffix(".json")
-    data, rate = read_raw(raw, sidecar)
-    codes = np.clip(np.round(data * 32768.0), -32768, 32767).astype("<i2")
+    codes, rate = _read_raw_codes(raw, sidecar)
     with wave.open(str(out), "wb") as handle:
-        handle.setnchannels(data.shape[1])
-        handle.setsampwidth(2)
+        handle.setnchannels(codes.shape[1])
+        handle.setsampwidth(codes.dtype.itemsize)
         handle.setframerate(rate)
         handle.writeframes(codes.tobytes())
-    return {"wav": str(out), "rate": rate, "frames": int(data.shape[0])}
+    return {"wav": str(out), "rate": rate, "frames": int(codes.shape[0])}
 
 
 def band_levels(data: np.ndarray, rate: int) -> dict[str, float]:
@@ -88,12 +103,14 @@ def band_levels(data: np.ndarray, rate: int) -> dict[str, float]:
 
 def compare(first: Path, second: Path) -> dict:
     """Level, band and null-residual differences between two captures."""
-    a, rate_a = read_wav(first)
-    b, rate_b = read_wav(second)
+    codes_a, rate_a = _read_pcm(first)
+    codes_b, rate_b = _read_pcm(second)
     if rate_a != rate_b:
         raise ValueError(f"sample rates differ: {rate_a} vs {rate_b}")
-    codes_a = np.round(a * 32768.0)
-    codes_b = np.round(b * 32768.0)
+    bits_a, bits_b = codes_a.dtype.itemsize * 8, codes_b.dtype.itemsize * 8
+    if bits_a != bits_b:
+        raise ValueError(f"sample widths differ: {bits_a} vs {bits_b} bits")
+    a, b = _normalize(codes_a), _normalize(codes_b)
     frames = min(codes_a.shape[0], codes_b.shape[0])
     identical = codes_a.shape == codes_b.shape and bool(np.array_equal(codes_a, codes_b))
     overlap_a, overlap_b = a[:frames], b[:frames]
@@ -104,12 +121,15 @@ def compare(first: Path, second: Path) -> dict:
     difference = {
         "identical": identical,
         "rate": rate_a,
+        "bits": bits_a,
         "frames": [int(codes_a.shape[0]), int(codes_b.shape[0])],
     }
-    if frames and rms_a > 0:
-        residual_rms = float(np.sqrt(np.mean(residual**2)))
-        difference["null_db"] = float(20.0 * np.log10(max(residual_rms, 1e-12) / rms_a))
-        difference["max_difference_lsb"] = int(np.max(np.abs(codes_a[:frames] - codes_b[:frames])))
+    if frames:
+        exact_delta = codes_a[:frames].astype(np.int64) - codes_b[:frames].astype(np.int64)
+        difference["max_difference_lsb"] = int(np.max(np.abs(exact_delta)))
+        if rms_a > 0:
+            residual_rms = float(np.sqrt(np.mean(residual**2)))
+            difference["null_db"] = float(20.0 * np.log10(max(residual_rms, 1e-12) / rms_a))
     if rms_a > 0 and rms_b > 0:
         difference["level_delta_db"] = float(20.0 * np.log10(rms_b / rms_a))
     difference["bands"] = {
@@ -146,6 +166,8 @@ def main(argv: list[str] | None = None) -> int:
             f"null residual: {report['null_db']:.1f} dB re the first file; "
             f"max {report['max_difference_lsb']} LSB"
         )
+    elif "max_difference_lsb" in report:
+        print(f"max difference: {report['max_difference_lsb']} LSB")
     for name, delta in report["bands"].items():
         print(f"  {name:>6} Hz band: {delta:+.2f} dB")
     return 0
