@@ -366,10 +366,11 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
 
         // DNS_RECORDW x64: pNext 0, pName 8, wType 16, wDataLength 18, Flags 20,
         // dwTtl 24, dwReserved 28, Data 32. Data: A bytes at 32; PTR pNameHost
-        // at 32; TXT dwStringCount at 32 + pStringArray at 40; SRV pNameTarget at
-        // 32 + wPriority 40, wWeight 42, wPort 44. Malformed records are skipped
-        // without throwing into the reverse P/Invoke; strings are copied before
-        // the callback returns and Browse frees the native list exactly once.
+        // at 32; TXT dwStringCount at 32 + inline PWSTR pStringArray[] at 40;
+        // SRV pNameTarget at 32 + wPriority 40, wWeight 42, wPort 44. Malformed
+        // records are skipped without throwing into the reverse P/Invoke;
+        // strings are copied before the callback returns and Browse frees the
+        // native list exactly once.
         private static DnsBrowseFrame ParseBrowseFrame(IntPtr records, string serviceType)
         {
             var frame = new DnsBrowseFrame();
@@ -411,7 +412,6 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
                     }
                     case 16:
                     {
-                        if (dataLength < 16) continue;
                         var owner = ReadName(Marshal.ReadIntPtr(item, 8));
                         if (owner is null) continue;
                         if (!TryReadTxt(item, dataLength, out var txt)) continue;
@@ -482,16 +482,18 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
         private static bool TryReadTxt(IntPtr item, int dataLength, out IReadOnlyDictionary<string, string> txt)
         {
             txt = null!;
-            if (dataLength < 16) return false;
+            // DNS_TXT_DATAW: dwStringCount followed by the inline pStringArray[]
+            // after x64 pointer alignment (8 bytes before the first PWSTR).
+            if (dataLength < 8) return false;
             var count = unchecked((uint)Marshal.ReadInt32(item, 32));
             if (count > DnsBrowseLimits.MaximumTxtPairs) return false;
-            var array = Marshal.ReadIntPtr(item, 40);
-            if (array == IntPtr.Zero) return false;
+            if (count > 0 && 8L + (long)count * IntPtr.Size > dataLength) return false;
             var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var total = 0;
             for (var index = 0; index < (int)count; ++index)
             {
-                var pointer = Marshal.ReadIntPtr(array, index * IntPtr.Size);
+                var pointer = Marshal.ReadIntPtr(item, 40 + index * IntPtr.Size);
+                if (pointer == IntPtr.Zero) return false;
                 var entry = ReadBoundedUtf16(pointer, DnsBrowseLimits.MaximumTxtStringCodeUnits);
                 if (entry is null || entry.Length > DnsBrowseLimits.MaximumTxtStringCodeUnits
                     || entry.Contains('\0') || !IsWellFormedUtf16(entry)) return false;
