@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     net::{SocketAddr, UdpSocket},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, TryLockError},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -353,39 +353,71 @@ impl EventWorker {
         Self::start(connection, addr.ip().to_string(), health, stop)
     }
     pub fn start(
-        mut connection: Connection,
+        connection: Connection,
         host: String,
         health: Health,
         stop: Cancellation,
     ) -> Result<Self> {
+        Self::start_with_spawner(connection, host, health, stop, spawn_event_loop)
+    }
+    fn start_with_spawner(
+        connection: Connection,
+        host: String,
+        health: Health,
+        stop: Cancellation,
+        spawn: impl FnOnce(
+            Connection,
+            String,
+            Health,
+            Cancellation,
+        ) -> std::io::Result<JoinHandle<()>>,
+    ) -> Result<Self> {
         // Clear the previous channel fault before this worker can record a new
-        // one; the caller must not erase an immediate reconnect failure.
+        // one; the caller must not erase an immediate reconnect failure. Restore
+        // it if the thread cannot start so the rebuild budget keeps retrying.
+        let previous = health.degraded_channel("events");
         health.clear_degraded_channel("events");
-        let done = stop.clone();
-        let worker = thread::Builder::new()
-            .name("airplay-events".into())
-            .spawn(move || {
-                if let Err(error) = event_loop(&mut connection, &health, &done) {
-                    if !done.is_cancelled() {
-                        let fault = Fault::from_error(host, "events", &error);
-                        if matches!(
-                            fault.code.as_str(),
-                            "authentication_failed" | "session_rejected"
-                        ) {
-                            health.fail(fault);
-                        } else {
-                            // Losing the event channel silences buttons and metadata;
-                            // it does not stop audio that is still flowing.
-                            health.degrade(fault);
-                        }
-                    }
+        let worker = match spawn(connection, host, health.clone(), stop.clone()) {
+            Ok(worker) => worker,
+            Err(error) => {
+                if let Some(fault) = previous {
+                    health.degrade(fault);
                 }
-            })?;
+                return Err(error.into());
+            }
+        };
         Ok(Self {
             stop,
             worker: Some(worker),
         })
     }
+}
+fn spawn_event_loop(
+    mut connection: Connection,
+    host: String,
+    health: Health,
+    stop: Cancellation,
+) -> std::io::Result<JoinHandle<()>> {
+    let done = stop.clone();
+    thread::Builder::new()
+        .name("airplay-events".into())
+        .spawn(move || {
+            if let Err(error) = event_loop(&mut connection, &health, &done) {
+                if !done.is_cancelled() {
+                    let fault = Fault::from_error(host, "events", &error);
+                    if matches!(
+                        fault.code.as_str(),
+                        "authentication_failed" | "session_rejected"
+                    ) {
+                        health.fail(fault);
+                    } else {
+                        // Losing the event channel silences buttons and metadata;
+                        // it does not stop audio that is still flowing.
+                        health.degrade(fault);
+                    }
+                }
+            }
+        })
 }
 fn event_loop(connection: &mut Connection, health: &Health, stop: &Cancellation) -> Result<()> {
     while !stop.is_cancelled() {
@@ -701,10 +733,21 @@ pub(crate) fn observe_queued_ownership_signals(
     host: &str,
     health: &Health,
 ) -> Option<Fault> {
-    let stop = Cancellation::default();
-    observe_queued_ownership_signals_cancellable(connection, host, health, &stop)
-        .ok()
-        .flatten()
+    let deadline = Instant::now() + WORKER_JOIN_BUDGET;
+    let mut connection = loop {
+        match connection.try_lock() {
+            Ok(guard) => break guard,
+            Err(TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                thread::sleep(POLL.min(remaining));
+            }
+            Err(TryLockError::Poisoned(_)) => return None,
+        }
+    };
+    inspect_queued_ownership_signals(&mut connection, host, health)
 }
 fn observe_queued_ownership_signals_cancellable(
     connection: &Mutex<Connection>,
@@ -713,26 +756,33 @@ fn observe_queued_ownership_signals_cancellable(
     stop: &Cancellation,
 ) -> Result<Option<Fault>> {
     let mut connection = lock_with_cancel(connection, stop)?;
+    Ok(inspect_queued_ownership_signals(&mut connection, host, health))
+}
+fn inspect_queued_ownership_signals(
+    connection: &mut Connection,
+    host: &str,
+    health: &Health,
+) -> Option<Fault> {
     if connection.drain_unsolicited(|| health.preemption_signal(Signal::UnexpectedTeardown)) {
-        return Ok(Some(Fault::new(
+        return Some(Fault::new(
             host,
             "feedback",
             "peer_teardown",
             true,
             "Receiver ended the session with an unexpected TEARDOWN",
-        )));
+        ));
     }
     if connection.take_close_requested() {
         health.preemption_signal(Signal::ConnectionClose);
-        return Ok(Some(Fault::new(
+        return Some(Fault::new(
             host,
             "feedback",
             "peer_closed",
             true,
             "Receiver asked to close the control connection",
-        )));
+        ));
     }
-    Ok(None)
+    None
 }
 impl Drop for FeedbackWorker {
     fn drop(&mut self) {
@@ -1677,6 +1727,49 @@ mod schedule_tests {
         assert!(health.degraded_channel("events").is_none());
         assert!(health.degraded_channel("feedback").is_some());
         drop(worker);
+        drop(listener);
+    }
+
+    #[test]
+    fn event_worker_start_restores_events_degradation_when_spawn_fails() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let health = Health::default();
+        health.degrade(Fault::new(
+            "127.0.0.1",
+            "events",
+            "old_event_fault",
+            true,
+            "old",
+        ));
+        health.degrade(Fault::new(
+            "127.0.0.1",
+            "feedback",
+            "feedback_timeout",
+            true,
+            "timeout",
+        ));
+        let connection = Connection::connect(address, Cancellation::default()).unwrap();
+        let error = EventWorker::start_with_spawner(
+            connection,
+            address.ip().to_string(),
+            health.clone(),
+            Cancellation::default(),
+            |_: Connection, _: String, _: Health, _: Cancellation| {
+                Err(std::io::Error::other("spawn failed"))
+            },
+        )
+        .err()
+        .expect("spawn failure must be reported");
+        assert!(error.to_string().contains("spawn failed"));
+        assert_eq!(
+            health.degraded_channel("events").unwrap().code,
+            "old_event_fault"
+        );
+        assert_eq!(
+            health.degraded_channel("feedback").unwrap().code,
+            "feedback_timeout"
+        );
         drop(listener);
     }
 

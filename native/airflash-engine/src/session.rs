@@ -528,8 +528,8 @@ struct EventTask {
 }
 impl Drop for EventTask {
     fn drop(&mut self) {
-        self.stop.cancel();
         if let Some(worker) = self.worker.take() {
+            self.stop.cancel();
             let _ = join_bounded(worker, WORKER_JOIN_BUDGET);
         }
     }
@@ -1541,7 +1541,7 @@ fn lock_connection_bounded<'a>(
                 }
                 thread::sleep(Duration::from_millis(2));
             }
-            Err(std::sync::TryLockError::Poisoned(error)) => return Some(error.into_inner()),
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
         }
     }
 }
@@ -1578,9 +1578,16 @@ fn probe_member(peer: &Peer, cancel: &Cancellation, emit: &dyn Fn(Json)) -> Resu
                     return Err(Fault::from_setup_error(peer.host, &stop).into());
                 }
             }
-            Err(error) => return Err(Fault::from_setup_error(peer.host, &error).into()),
+            Err(error) => return Err(setup_failure(peer, cancel, &error).into()),
         }
     }
+}
+fn setup_failure(peer: &Peer, cancel: &Cancellation, error: &anyhow::Error) -> Fault {
+    if !cancel.is_cancelled() {
+        return Fault::from_setup_error(peer.host, error);
+    }
+    let cancelled: anyhow::Error = crate::rtsp::WireError::Cancelled.into();
+    Fault::from_setup_error(peer.host, &cancelled)
 }
 
 /// The member a group-level fault should name.
@@ -2284,7 +2291,7 @@ fn run_stream(
                         return Err(Fault::from_setup_error(peer.host, &stop).into());
                     }
                 }
-                Err(error) => return Err(Fault::from_setup_error(peer.host, &error).into()),
+                Err(error) => return Err(setup_failure(peer, cancel, &error).into()),
             }
         };
         members.push(member);
@@ -2533,7 +2540,7 @@ fn send_packets(
     if let Some(reason) = reset_before {
         telemetry.record_timeline_reset(reason);
     }
-    let mut capture_baseline: Option<crate::live::Metrics> = None;
+    let mut capture_baseline = live.map(|source| source.capture_metrics_report().metrics);
     for member in members.iter_mut() {
         member.start_feedback(start)?;
     }
@@ -3434,6 +3441,8 @@ fn ownership_timeout_warning(
             }
             Err(error) => {
                 event["outcome"] = json!("error");
+                event["status_flags"] = Json::Null;
+                event["status_flags_state"] = json!("not_read");
                 event["probe_error"] = json!(format!("{error:#}"));
             }
         }
@@ -3709,12 +3718,20 @@ fn sample_capture(
     let report = source.capture_metrics_report();
     let metrics = &report.metrics;
     if let Some(previous) = baseline {
+        let startup_trim = metrics
+            .startup_trim_frames
+            .saturating_sub(previous.startup_trim_frames);
         telemetry.input_drops += metrics
             .dropped_frames
-            .saturating_sub(previous.dropped_frames);
-        telemetry.capture_glitches += metrics
+            .saturating_sub(previous.dropped_frames)
+            .saturating_sub(startup_trim);
+        let glitches = metrics
             .discontinuities
-            .saturating_sub(previous.discontinuities);
+            .saturating_add(metrics.overflow_events);
+        let previous_glitches = previous
+            .discontinuities
+            .saturating_add(previous.overflow_events);
+        telemetry.capture_glitches += glitches.saturating_sub(previous_glitches);
         let servo = source.servo_metrics();
         telemetry.servo_engagements = servo.engagements;
         telemetry.servo_releases = servo.releases;
@@ -7501,6 +7518,44 @@ mod tests {
         );
     }
     #[test]
+    fn capture_baseline_counts_pre_first_sample_deltas_once() {
+        let source = crate::live::tests::source();
+        let mut baseline = Some(source.capture_metrics_report().metrics);
+        let mut telemetry = crate::telemetry::SessionTelemetry::new();
+        let capacity = source.depth().1;
+        crate::live::tests::enqueue(&source, capacity + 3, 0.01);
+        crate::live::tests::note_discontinuity(&source, "endpoint_lost");
+        let first = sample_capture(&source, &mut baseline, &mut telemetry);
+        assert_eq!(first.metrics.overflow_events, 1);
+        assert_eq!(first.metrics.discontinuities, 1);
+        assert_eq!(telemetry.input_drops, 3);
+        assert_eq!(telemetry.capture_glitches, 2);
+        let drops = telemetry.input_drops;
+        let glitches = telemetry.capture_glitches;
+        let _ = sample_capture(&source, &mut baseline, &mut telemetry);
+        assert_eq!(telemetry.input_drops, drops);
+        assert_eq!(telemetry.capture_glitches, glitches);
+    }
+    #[test]
+    fn capture_baseline_excludes_intentional_startup_trim() {
+        let source = crate::live::tests::source();
+        let capacity = source.depth().1;
+        let target = crate::live::tests::queue_target(&source);
+        let mut baseline = Some(source.capture_metrics_report().metrics);
+        let mut telemetry = crate::telemetry::SessionTelemetry::new();
+        crate::live::tests::enqueue(&source, capacity, -0.25);
+        let now = source.last_audio();
+        let _ = source.first_live_packet(1.0, now).unwrap();
+        let report = sample_capture(&source, &mut baseline, &mut telemetry);
+        assert_eq!(report.metrics.dropped_frames, (capacity - target) as u64);
+        assert_eq!(
+            report.metrics.startup_trim_frames,
+            (capacity - target) as u64
+        );
+        assert_eq!(telemetry.input_drops, 0);
+        assert_eq!(telemetry.capture_glitches, 0);
+    }
+    #[test]
     fn session_summary_copies_every_number_from_its_existing_counter() {
         let options = summary_options("abc", "software_stereo", 0);
         let (mut member, _receiver, _server) = local_member();
@@ -8462,6 +8517,61 @@ mod tests {
         member.close();
         assert!(started.elapsed() < Duration::from_millis(500));
         drop(guard);
+        drop(connection);
+        drop(member);
+        server.join().unwrap();
+        assert!(!methods.lock().unwrap().iter().any(|method| method == "TEARDOWN"));
+    }
+    #[test]
+    fn group_drop_skips_queued_signal_observation_when_the_connection_lock_is_held() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (member, server, methods) =
+            local_member_with(receiver.local_addr().unwrap(), None);
+        let connection = member.conn.clone();
+        let guard = connection.lock().unwrap();
+        let (done, finished) = std::sync::mpsc::channel();
+        let closer = thread::spawn(move || {
+            let mut members = vec![member];
+            let started = Instant::now();
+            drop(GroupCleanup(&mut members));
+            let elapsed = started.elapsed();
+            drop(members);
+            let _ = done.send(elapsed);
+        });
+        let elapsed = match finished.recv_timeout(Duration::from_millis(1200)) {
+            Ok(elapsed) => elapsed,
+            Err(_) => {
+                drop(guard);
+                drop(connection);
+                let _ = closer.join();
+                panic!("group close blocked on the held connection lock");
+            }
+        };
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "group close waited {elapsed:?} on a held connection lock"
+        );
+        drop(guard);
+        drop(connection);
+        closer.join().unwrap();
+        server.join().unwrap();
+        assert!(!methods.lock().unwrap().iter().any(|method| method == "TEARDOWN"));
+    }
+    #[test]
+    fn poisoned_connection_lock_is_not_used_for_teardown() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut member, server, methods) =
+            local_member_with(receiver.local_addr().unwrap(), None);
+        let connection = member.conn.clone();
+        let _ = thread::spawn(move || {
+            let _guard = connection.lock().unwrap();
+            panic!("poison connection mutex");
+        })
+        .join();
+        assert!(member.conn.is_poisoned());
+        let started = Instant::now();
+        member.close();
+        assert!(started.elapsed() < Duration::from_millis(500));
         drop(member);
         server.join().unwrap();
         assert!(!methods.lock().unwrap().iter().any(|method| method == "TEARDOWN"));
@@ -8524,6 +8634,29 @@ mod tests {
         let fault = error.downcast_ref::<Fault>().unwrap();
         assert_eq!(fault.code, "cancelled");
         assert_eq!(fault.channel, "setup");
+    }
+    #[test]
+    fn cancelled_retry_guard_classifies_setup_failure_as_cancelled() {
+        let peer = Peer {
+            receiver_id: String::new(),
+            group_id: None,
+            host: "127.0.0.1".parse().unwrap(),
+            port: 7000,
+            codecs: Vec::new(),
+            profile: crate::profile::Profile::default(),
+            volume: None,
+        };
+        let cancel = Cancellation::default();
+        let error: anyhow::Error =
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset").into();
+        let fault = setup_failure(&peer, &cancel, &error);
+        assert_eq!(fault.code, "connection_reset");
+        assert!(fault.retryable);
+        cancel.cancel();
+        let fault = setup_failure(&peer, &cancel, &error);
+        assert_eq!(fault.code, "cancelled");
+        assert_eq!(fault.channel, "setup");
+        assert!(!fault.retryable);
     }
     #[test]
     fn event_rebuild_budget_resets_only_after_stable_health() {
@@ -8604,15 +8737,52 @@ mod tests {
         recover.poll_event_rebuild(started, &|event| events.lock().unwrap().push(event));
         assert!(recover.health.degraded_channel("events").is_none());
         assert_eq!(recover.event_rebuild.failures, 1);
+        assert!(recover.events.is_some());
         assert!(events
             .lock()
             .unwrap()
             .iter()
             .any(|event| event["code"] == "event_channel_rebuilt"));
+        let mut command = Dictionary::new();
+        command.insert("command".into(), Value::String("play".into()));
+        let mut body = Vec::new();
+        Value::Dictionary(command)
+            .to_writer_binary(&mut body)
+            .unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let mut receiver = Connection::from_stream(socket, Cancellation::default()).unwrap();
+        receiver.set_timeout(Duration::from_millis(500)).unwrap();
+        receiver.encrypt(
+            derive(&[9; 32], "Events-Salt", "Events-Write-Encryption-Key"),
+            derive(&[9; 32], "Events-Salt", "Events-Read-Encryption-Key"),
+        );
+        let mut request = format!(
+            "POST /event HTTP/1.1\r\nCSeq: 1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        request.extend(body);
+        receiver.write(&request).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut delivered = Vec::new();
+        while delivered.is_empty() {
+            delivered = recover.health.commands();
+            assert!(
+                Instant::now() < deadline,
+                "rebuilt event channel stopped before delivering a command"
+            );
+            if delivered.is_empty() {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(delivered[0].commands, vec![crate::events::RemoteCommand::Play]);
+        let reply = receiver.read().unwrap();
+        assert_eq!(reply.status().unwrap(), 200);
         recover.poll_event_rebuild(started + EVENT_REBUILD_STABLE, &|event| {
             events.lock().unwrap().push(event)
         });
         assert_eq!(recover.event_rebuild.failures, 0);
+        drop(receiver);
         drop(recover);
         drop(listener);
         server.join().unwrap();
@@ -8831,6 +9001,55 @@ mod tests {
         assert_eq!(timeout["probe_in_flight"], false);
         assert_eq!(timeout["ownership_uncertain"], true);
         assert_eq!(timeout["queueing"], false);
+        drop(events);
+        drop(member);
+        server.join().unwrap();
+    }
+    #[test]
+    fn ownership_timeout_error_probe_emits_not_read_status_fields() {
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (mut member, server, _methods) = local_member_with(receiver.local_addr().unwrap(), None);
+        let now = Instant::now();
+        member.ownership_check_started = Some(now);
+        member.ownership_uncertain = true;
+        member
+            .health
+            .preemption_signal(preemption::Signal::FeedbackLost);
+        let signals = member.health.take_preemption_signals();
+        let round = PreemptionRound {
+            media_healthy: false,
+            signals,
+            probe: Some(RoundProbe {
+                liveness: preemption::ReceiverLiveness::Alive,
+                result: Err(anyhow::anyhow!("status probe failed")),
+                we_hold_session: false,
+            }),
+        };
+        let emitted = std::sync::Mutex::new(Vec::new());
+        let (poll, _) = member.apply_preemption(
+            round,
+            now + OWNERSHIP_CHECK_TIMEOUT,
+            &|event| emitted.lock().unwrap().push(event),
+            false,
+        );
+        let fault = match poll {
+            PreemptionPoll::Yield(fault) => fault,
+            other => panic!("timeout must yield ownership_unconfirmed: {other:?}"),
+        };
+        assert_eq!(fault.code, "ownership_unconfirmed");
+        assert!(!fault.retryable);
+        let events = emitted.lock().unwrap();
+        let timeout = events
+            .iter()
+            .find(|event| event["code"] == "ownership_timeout")
+            .expect("the timeout must emit evidence");
+        assert_eq!(timeout["outcome"], "error");
+        assert!(timeout["status_flags"].is_null());
+        assert_eq!(timeout["status_flags_state"], "not_read");
+        assert!(timeout["probe_error"]
+            .as_str()
+            .unwrap()
+            .contains("status probe failed"));
         drop(events);
         drop(member);
         server.join().unwrap();

@@ -89,7 +89,11 @@ impl Packetizer {
             packet.deadline = if delta_ns >= 0 {
                 packet.deadline.checked_add(delta).unwrap_or(packet.deadline)
             } else {
-                packet.deadline.checked_sub(delta).unwrap_or(packet.sent_at)
+                packet
+                    .deadline
+                    .checked_sub(delta)
+                    .unwrap_or(packet.sent_at)
+                    .max(packet.sent_at)
             };
         }
         self.retention =
@@ -361,8 +365,18 @@ mod tests {
 
         // A large negative shift clamps at the send instant, never before it.
         sender.shift_playout_ns(-10_000_000_000, Duration::ZERO);
+        let restored = start + Duration::from_secs(1);
+        sender.shift_playout_ns(1_000_000_000, Duration::ZERO);
         assert!(matches!(
             sender.retransmit_packet(100, start),
+            Retransmit::Packet(_)
+        ));
+        assert!(matches!(
+            sender.retransmit_packet(100, restored - Duration::from_nanos(1)),
+            Retransmit::Packet(_)
+        ));
+        assert!(matches!(
+            sender.retransmit_packet(100, restored),
             Retransmit::Expired
         ));
     }

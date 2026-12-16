@@ -90,6 +90,12 @@ pub struct Metrics {
     pub mmcss_registered: bool,
     pub mmcss_priority_set: bool,
     pub dropped_frames: u64,
+    /// Queue-overflow episodes: one per transition into a full queue.
+    #[serde(default)]
+    pub overflow_events: u64,
+    /// Frames discarded by the intentional first-pull startup trim.
+    #[serde(skip)]
+    pub startup_trim_frames: u64,
     pub underrun_packets: u64,
     pub capture_frames: u64,
     pub max_queue_age_ms: f64,
@@ -242,6 +248,7 @@ struct State {
     frames: VecDeque<QueuedFrame>,
     capacity: usize,
     target: usize,
+    overflow_active: bool,
     error: Option<String>,
     ended: bool,
     metrics: Metrics,
@@ -259,8 +266,14 @@ impl State {
         if self.frames.len() >= self.capacity {
             self.frames.pop_front();
             self.metrics.dropped_frames += 1;
+            if !self.overflow_active {
+                self.metrics.overflow_events += 1;
+                self.overflow_active = true;
+            }
             self.boundary_pending = true;
             self.metrics.last_discontinuity = Some("queue_overflow".into());
+        } else {
+            self.overflow_active = false;
         }
         self.frames.push_back(QueuedFrame {
             frame,
@@ -274,7 +287,7 @@ impl State {
         self.metrics.discontinuities += 1;
         self.metrics.last_discontinuity = Some(reason.into());
     }
-    fn trim_to_target(&mut self, cutoff: u64) -> bool {
+    fn trim_to_target(&mut self, cutoff: u64) -> usize {
         let before = self.frames.len();
         while self.frames.len() > self.target
             || self
@@ -286,7 +299,10 @@ impl State {
         }
         let dropped = before - self.frames.len();
         self.metrics.dropped_frames += dropped as u64;
-        dropped != 0
+        if self.frames.len() < self.capacity {
+            self.overflow_active = false;
+        }
+        dropped
     }
     fn warn(&mut self, warning: CaptureWarning) {
         if self.warnings.len() == WARNING_QUEUE_CAP {
@@ -367,6 +383,7 @@ impl Loopback {
             frames: VecDeque::with_capacity(capacity),
             capacity,
             target: queue_target,
+            overflow_active: false,
             error: None,
             ended: false,
             metrics: Metrics::default(),
@@ -479,7 +496,9 @@ impl Loopback {
         // Trim and pull under one lock so no burst can refill the gap in between.
         if let Some(start) = start_qpc {
             let cutoff = start.saturating_sub(QUEUE_CAPACITY_MS as u64 * 1_000_000);
-            if s.trim_to_target(cutoff) {
+            let trimmed = s.trim_to_target(cutoff);
+            if trimmed != 0 {
+                s.metrics.startup_trim_frames += trimmed as u64;
                 // An empty queue already transitions to missing audio below.
                 if !s.frames.is_empty() {
                     s.boundary_pending = true;
@@ -568,7 +587,7 @@ impl Loopback {
     pub fn discard_stale(&self) {
         let mut s = self.state.lock().unwrap();
         let cutoff = qpc_ns().saturating_sub(20_000_000);
-        s.trim_to_target(cutoff);
+        let _ = s.trim_to_target(cutoff);
         s.boundary_pending = true;
         s.metrics.last_discontinuity = Some("scheduler_recovery".into());
     }
@@ -2378,6 +2397,7 @@ pub(crate) mod tests {
                 frames: VecDeque::new(),
                 capacity: rate as usize * 60 / 1000,
                 target: rate as usize * 20 / 1000,
+                overflow_active: false,
                 error: None,
                 ended: false,
                 metrics: Metrics::default(),
@@ -2460,7 +2480,7 @@ pub(crate) mod tests {
         source.discard_stale();
         assert_eq!(source.last_audio(), activity);
     }
-    fn enqueue(source: &Loopback, count: usize, sample: f32) {
+    pub(crate) fn enqueue(source: &Loopback, count: usize, sample: f32) {
         let mut state = source.state.lock().unwrap();
         let qpc = qpc_ns();
         for _ in 0..count {
@@ -2471,6 +2491,12 @@ pub(crate) mod tests {
                 clean: false,
             });
         }
+    }
+    pub(crate) fn queue_target(source: &Loopback) -> usize {
+        source.state.lock().unwrap().target
+    }
+    pub(crate) fn note_discontinuity(source: &Loopback, reason: &str) {
+        source.state.lock().unwrap().note_rebind(reason);
     }
     #[test]
     fn capture_age_ignores_padding_and_scheduled_silence() {
@@ -2929,6 +2955,57 @@ pub(crate) mod tests {
             "{right} vs -{expected}"
         );
         assert!(marker.is_some());
+    }
+    #[test]
+    fn metrics_overflow_events_are_additive_for_older_snapshots() {
+        let mut value = serde_json::to_value(Metrics::default()).unwrap();
+        assert_eq!(value["overflow_events"].as_u64(), Some(0));
+        assert!(value.get("startup_trim_frames").is_none());
+        value.as_object_mut().unwrap().remove("overflow_events");
+        let decoded: Metrics = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.overflow_events, 0);
+    }
+    #[test]
+    fn overflow_events_count_one_episode_until_the_queue_recovers() {
+        let source = source();
+        let capacity = source.depth().1;
+        {
+            let mut s = source.state.lock().unwrap();
+            let push = |s: &mut State| {
+                s.push_frame(Frame {
+                    left: 0.01,
+                    right: 0.01,
+                    qpc: 0,
+                    clean: false,
+                });
+            };
+            for _ in 0..capacity {
+                push(&mut s);
+            }
+            assert_eq!(s.metrics.overflow_events, 0);
+            for _ in 0..5 {
+                push(&mut s);
+            }
+            assert_eq!(s.metrics.overflow_events, 1);
+            assert_eq!(s.metrics.dropped_frames, 5);
+            assert_eq!(s.metrics.discontinuities, 0);
+
+            s.trim_to_target(0);
+            assert!(!s.overflow_active);
+            for _ in 0..capacity + 1 {
+                push(&mut s);
+            }
+            assert_eq!(s.metrics.overflow_events, 2);
+            assert_eq!(s.metrics.discontinuities, 0);
+
+            s.frames.pop_front();
+            push(&mut s);
+            assert!(!s.overflow_active);
+            assert_eq!(s.metrics.overflow_events, 2);
+            push(&mut s);
+            assert_eq!(s.metrics.overflow_events, 3);
+            assert_eq!(s.metrics.discontinuities, 0);
+        }
     }
     #[test]
     fn overflow_and_scheduler_recovery_drop_old_frames_without_failure() {
