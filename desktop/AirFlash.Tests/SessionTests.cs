@@ -2201,6 +2201,66 @@ public sealed class SessionTests
         Assert.Empty(controller.Snapshot.Diagnostics!.Warnings ?? []);
     }
     [Fact]
+    public async Task Pre_start_automatic_start_probe_evidence_survives_ownership_failure_export()
+    {
+        var process = new FakeConnection(autoReady: false);
+        var factory = new FakeFactory(process);
+        await using var controller = TestSessionController.Create(factory, new FakeAudio(), timing: Fast);
+        var fault = new TaskCompletionSource<SessionSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += snapshot => { if (snapshot.State == PlaybackState.Error) fault.TrySetResult(snapshot); };
+        await controller.StartAsync(Pod(), Settings(), SessionStartIntent.Automatic);
+        await process.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        process.EmitData(new { @event = "warning", code = "automatic_start_probe", channel = "preemption", host = "192.0.2.10", round = 1, status_flags = 0, automatic_recovery_allowed = false, recovered = false, message = "probing ownership before start" });
+        process.EmitData(new { @event = "warning", code = "automatic_start_probe", channel = "preemption", host = "192.0.2.10", round = 2, status_flags = (ulong?)null, recovered = false, message = "probe flags unavailable" });
+        process.EmitData(new { @event = "error", code = "ownership_unconfirmed", channel = "preemption", host = "192.0.2.10", retryable = false, message = "ownership not confirmed" });
+        var failed = await fault.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var diagnostics = failed.Diagnostics!;
+        Assert.Equal("ownership_unconfirmed", diagnostics.LastFault?.Code);
+        Assert.True(controller.RequiresManualReconnect);
+        var history = diagnostics.WarningHistory;
+        Assert.NotNull(history);
+        Assert.Equal(2, history!.Count);
+        Assert.Equal(0UL, history[0].StatusFlags);
+        Assert.Equal(1, history[0].Round);
+        Assert.Null(history[1].StatusFlags);
+        Assert.Equal(2, history[1].Round);
+        var exported = await DiagnosticExport.ComposeAsync("test", "test", controller);
+        using var bundle = JsonDocument.Parse(exported);
+        var playback = bundle.RootElement.GetProperty("playback_diagnostics");
+        var warnings = playback.GetProperty("warnings");
+        Assert.Equal(2, warnings.GetArrayLength());
+        Assert.Equal("automatic_start_probe", warnings[0].Text("code"));
+        Assert.Equal(0UL, warnings[0].GetProperty("status_flags").GetUInt64());
+        Assert.Equal(JsonValueKind.Null, warnings[1].GetProperty("status_flags").ValueKind);
+        Assert.DoesNotContain("192.0.2.10", exported);
+    }
+    [Fact]
+    public async Task Recovered_preemption_probe_evidence_is_retained_without_becoming_active_warning()
+    {
+        var process = new FakeConnection(); var factory = new FakeFactory(process);
+        await using var controller = TestSessionController.Create(factory, new FakeAudio(), timing: Fast);
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        process.EmitData(new { @event = "warning", code = "preemption_probe", channel = "preemption", host = "192.0.2.10", recovered = true, status_flags = 0x10UL, outcome = "BusyElsewhere", round = 3, message = "probe recovered" });
+        await Until(() => controller.Snapshot.Diagnostics?.WarningHistory?.Any(warning => warning.Code == "preemption_probe") == true);
+        var diagnostics = controller.Snapshot.Diagnostics!;
+        Assert.DoesNotContain(diagnostics.Warnings ?? [], warning => warning.Code == "preemption_probe");
+        var evidence = Assert.Single(diagnostics.WarningHistory!, warning => warning.Code == "preemption_probe");
+        Assert.Equal(true, evidence.Recovered);
+        Assert.Equal(0x10UL, evidence.StatusFlags);
+        Assert.Equal("BusyElsewhere", evidence.Outcome);
+        Assert.Equal(3, evidence.Round);
+        Assert.Null(diagnostics.LastFault);
+        await controller.StopAsync();
+        var exported = await DiagnosticExport.ComposeAsync("test", "test", controller);
+        using var bundle = JsonDocument.Parse(exported);
+        var warnings = bundle.RootElement.GetProperty("playback_diagnostics").GetProperty("warnings");
+        var entry = Assert.Single(warnings.EnumerateArray(), warning => warning.Text("code") == "preemption_probe");
+        Assert.Equal("BusyElsewhere", entry.Text("outcome"));
+        Assert.Equal(16UL, entry.GetProperty("status_flags").GetUInt64());
+        Assert.DoesNotContain("192.0.2.10", exported);
+    }
+    [Fact]
     public async Task ReconnectRetainsFailureAndMetricsUntilANewPlayback()
     {
         var first = new FakeConnection(); var second = new FakeConnection(); var third = new FakeConnection(); var factory = new FakeFactory(first, second, third);

@@ -16,11 +16,13 @@ public interface ICorrelatedEngineConnection : IEngineConnection
     Task SendCorrelatedAsync(string requestId, string session, string command, object? parameters, CancellationToken cancellation);
 }
 public interface IEngineFactory { IEngineConnection Open(); }
+/// <summary>Process-backed connections expose the exit code once known.</summary>
+public interface IEngineProcessExit { int? ExitCode { get; } }
 public sealed class ProcessEngineFactory(string executable, Action<string>? log = null) : IEngineFactory
 {
     public IEngineConnection Open() => new ProcessEngineConnection(executable, log);
 }
-public sealed class ProcessEngineConnection : ICorrelatedEngineConnection
+public sealed class ProcessEngineConnection : ICorrelatedEngineConnection, IEngineProcessExit
 {
     private readonly Process _process;
     private readonly SemaphoreSlim _writer = new(1, 1);
@@ -34,7 +36,10 @@ public sealed class ProcessEngineConnection : ICorrelatedEngineConnection
     private Task? _disposeTask;
     private long _shutdownStarted;
     private int _disposing;
+    private int _exitCode;
+    private int _exitCodeKnown;
     private static readonly TimeSpan ShutdownBudget = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ExitObservationBudget = TimeSpan.FromMilliseconds(250);
     public ProcessEngineConnection(string executable, Action<string>? log = null) : this(new ProcessStartInfo(executable), log) { }
     internal ProcessEngineConnection(ProcessStartInfo startInfo, Action<string>? log = null)
     {
@@ -69,7 +74,23 @@ public sealed class ProcessEngineConnection : ICorrelatedEngineConnection
     private async Task ObserveExitAsync()
     {
         await _process.WaitForExitAsync().ConfigureAwait(false);
-        _log?.Invoke($"Engine process-exit code={_process.ExitCode} hex=0x{unchecked((uint)_process.ExitCode):X8}");
+        var code = _process.ExitCode;
+        RecordExitCode(code);
+        _log?.Invoke($"Engine process-exit code={code} hex=0x{unchecked((uint)code):X8}");
+    }
+    private void RecordExitCode(int code)
+    {
+        _exitCode = code;
+        Volatile.Write(ref _exitCodeKnown, 1);
+    }
+    public int? ExitCode
+    {
+        get
+        {
+            if (Volatile.Read(ref _exitCodeKnown) != 0) return _exitCode;
+            try { return _process.HasExited ? _process.ExitCode : null; }
+            catch (Exception error) when (error is InvalidOperationException or ObjectDisposedException or NotSupportedException) { return null; }
+        }
     }
     public string FailureDescription => _process.HasExited
         ? $"{L.Get("The engine did not return hello.")} Exit code {_process.ExitCode} (0x{unchecked((uint)_process.ExitCode):X8})."
@@ -101,7 +122,11 @@ public sealed class ProcessEngineConnection : ICorrelatedEngineConnection
         try
         {
             var line = await _process.StandardOutput.ReadLineAsync(linked.Token).ConfigureAwait(false);
-            if (line is null) return null;
+            if (line is null)
+            {
+                await Task.WhenAny(_exit, Task.Delay(ExitObservationBudget, linked.Token)).ConfigureAwait(false);
+                return null;
+            }
             if (line.Length > 65536) throw new IOException(L.Get("The audio engine returned too much data."));
             using var document = JsonDocument.Parse(line);
             return document.RootElement.Clone();
@@ -169,6 +194,8 @@ public sealed class ProcessEngineConnection : ICorrelatedEngineConnection
             if (output is not null) _ = output.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             if (exited)
             {
+                try { if (_process.HasExited) RecordExitCode(_process.ExitCode); }
+                catch (Exception error) when (error is InvalidOperationException or ObjectDisposedException or NotSupportedException) { }
                 // Accessed Process streams are caller-owned. Close them even
                 // when output draining reached its own deadline.
                 foreach (var stream in new IDisposable[] { _process.StandardInput, _process.StandardOutput, _process.StandardError })

@@ -1,4 +1,6 @@
+using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 namespace AirFlash.Core;
 
 /// <summary>
@@ -33,7 +35,7 @@ public static class DiagnosticExport
         CancellationToken cancellation = default)
     {
         var capture = await CaptureAsync(controller, cancellation).ConfigureAwait(false);
-        return Compose(appVersion, engineVersion, capture.Summary, capture.CounterHistory);
+        return Compose(appVersion, engineVersion, capture.Summary, capture.CounterHistory, null, capture.Diagnostics);
     }
 
     /// <summary>Build a bundle from runtime information and a redacted snapshot.</summary>
@@ -44,6 +46,14 @@ public static class DiagnosticExport
     /// optional recent numeric counter changes.</summary>
     public static string Compose(string appVersion, string engineVersion, JsonElement? snapshot,
         IReadOnlyList<PlaybackCounterDelta>? counterHistory = null, DiscoveryDiagnosticsSnapshot? discovery = null)
+        => Compose(appVersion, engineVersion, snapshot, counterHistory, discovery, null);
+
+    /// <summary>Build a bundle that also carries a redacted projection of the
+    /// desktop's playback diagnostics when one is available.</summary>
+    public static string Compose(string appVersion, string engineVersion, JsonElement? snapshot,
+        IReadOnlyList<PlaybackCounterDelta>? counterHistory,
+        DiscoveryDiagnosticsSnapshot? discovery,
+        PlaybackDiagnostics? diagnostics)
     {
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
@@ -102,12 +112,323 @@ public static class DiagnosticExport
                 writer.WritePropertyName("discovery");
                 JsonSerializer.Serialize(writer, discovery with { Demand = discovery.Demand & allowed, History = history }, AppSettings.JsonOptions);
             }
+            if (diagnostics is not null)
+            {
+                writer.WritePropertyName("playback_diagnostics");
+                WritePlaybackDiagnostics(writer, diagnostics);
+            }
             writer.WriteEndObject();
         }
         return System.Text.Encoding.UTF8.GetString(buffer.ToArray());
     }
 
     private static string? SafeToken(string? token) => token is { Length: 64 } && token.All(char.IsAsciiHexDigit) ? token : null;
+
+    private sealed class IdentityTokens
+    {
+        private readonly Dictionary<string, string> _tokens = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> _order = [];
+        private int _next;
+
+        public string? Lookup(string? raw)
+            => !string.IsNullOrWhiteSpace(raw) && _tokens.TryGetValue(raw, out var token) ? token : null;
+
+        public string? Token(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            if (_tokens.TryGetValue(raw, out var existing)) return existing;
+            var token = "receiver-" + (++_next).ToString(CultureInfo.InvariantCulture);
+            _tokens[raw] = token;
+            _order.Add(raw);
+            return token;
+        }
+
+        public void Alias(string? raw, string token)
+        {
+            if (string.IsNullOrWhiteSpace(raw) || _tokens.ContainsKey(raw)) return;
+            _tokens[raw] = token;
+            _order.Add(raw);
+        }
+
+        public IEnumerable<(string Raw, string Token)> Ordered => _order
+            .Select(raw => (Raw: raw, Token: _tokens[raw]))
+            .OrderByDescending(pair => pair.Raw.Length)
+            .ThenBy(pair => pair.Raw, StringComparer.Ordinal);
+    }
+
+    private static string? LinkIdentity(IdentityTokens tokens, string? host, string? receiverId)
+    {
+        var primary = string.IsNullOrWhiteSpace(host) ? receiverId : host;
+        var token = tokens.Lookup(host) ?? tokens.Lookup(receiverId) ?? tokens.Token(primary);
+        if (token is null) return null;
+        tokens.Alias(host, token);
+        tokens.Alias(receiverId, token);
+        return token;
+    }
+
+    private static void WritePlaybackDiagnostics(Utf8JsonWriter writer, PlaybackDiagnostics diagnostics)
+    {
+        var warnings = (diagnostics.WarningHistory ?? diagnostics.Warnings ?? Array.Empty<EngineNotice>())
+            .TakeLast(32).ToArray();
+        var negotiated = (diagnostics.Negotiated ?? Array.Empty<JsonElement>()).ToArray();
+        var peers = (diagnostics.PeerInfo ?? Array.Empty<JsonElement>()).TakeLast(16).ToArray();
+        var clock = diagnostics.ClockStatus is { ValueKind: JsonValueKind.Object } status ? status : (JsonElement?)null;
+
+        var tokens = new IdentityTokens();
+        foreach (var warning in warnings) tokens.Token(warning.Host);
+        if (diagnostics.LastFault is { } fault) tokens.Token(fault.Host);
+        foreach (var item in negotiated)
+            LinkIdentity(tokens, item.ValueKind == JsonValueKind.Object ? StringProperty(item, "host") : null,
+                item.ValueKind == JsonValueKind.Object ? StringProperty(item, "receiver_id") : null);
+        foreach (var peer in peers)
+            tokens.Token(peer.ValueKind == JsonValueKind.Object ? StringProperty(peer, "host") : null);
+        if (clock is { } clockStatus && clockStatus.TryGetProperty("members", out var members) && members.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var member in members.EnumerateArray())
+            {
+                if (member.ValueKind != JsonValueKind.Object) continue;
+                var host = StringProperty(member, "host");
+                var local = StringProperty(member, "local_address");
+                var primary = string.IsNullOrWhiteSpace(host) ? local : host;
+                var token = tokens.Lookup(primary) ?? tokens.Token(primary);
+                if (token is null) continue;
+                tokens.Alias(host, token);
+                tokens.Alias(local, token);
+            }
+        }
+
+        writer.WriteStartObject();
+        writer.WritePropertyName("last_fault");
+        if (diagnostics.LastFault is { } lastFault) WriteNotice(writer, lastFault, tokens);
+        else writer.WriteNullValue();
+
+        writer.WriteStartArray("warnings");
+        foreach (var warning in warnings) WriteNotice(writer, warning, tokens);
+        writer.WriteEndArray();
+
+        writer.WriteStartArray("negotiated");
+        foreach (var item in negotiated) WriteNegotiated(writer, item, tokens);
+        writer.WriteEndArray();
+
+        writer.WritePropertyName("clock_status");
+        if (clock is { } clockValue) WriteClockStatus(writer, clockValue, tokens);
+        else writer.WriteNullValue();
+
+        writer.WriteStartArray("peer_info");
+        foreach (var peer in peers) WritePeerInfo(writer, peer, tokens);
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
+    private static void WriteNotice(Utf8JsonWriter writer, EngineNotice notice, IdentityTokens tokens)
+    {
+        writer.WriteStartObject();
+        WriteNullableString(writer, "code", notice.Code);
+        WriteNullableString(writer, "channel", notice.Channel);
+        WriteNullableBool(writer, "retryable", notice.Retryable);
+        WriteNullableString(writer, "reason", notice.Reason);
+        WriteNullableBool(writer, "recovered", notice.Recovered);
+        if (notice.StatusFlags is { } flags) writer.WriteNumber("status_flags", flags); else writer.WriteNull("status_flags");
+        WriteNullableString(writer, "outcome", notice.Outcome);
+        if (notice.Round is { } round) writer.WriteNumber("round", round); else writer.WriteNull("round");
+        WriteNullableBool(writer, "automatic_recovery_allowed", notice.AutomaticRecoveryAllowed);
+        WriteNullableString(writer, "fault_code", notice.FaultCode);
+        if (notice.ElapsedMs is { } elapsed) writer.WriteNumber("elapsed_ms", elapsed); else writer.WriteNull("elapsed_ms");
+        if (notice.Signals is { } signals)
+        {
+            writer.WriteStartArray("signals");
+            foreach (var signal in signals) writer.WriteStringValue(signal);
+            writer.WriteEndArray();
+        }
+        else writer.WriteNull("signals");
+        if (notice.ProcessExitCode is { } exit) writer.WriteNumber("process_exit_code", exit); else writer.WriteNull("process_exit_code");
+        WriteNullableString(writer, "member", tokens.Lookup(notice.Host));
+        WriteNullableString(writer, "message", SanitizeMessage(notice.Message, tokens));
+        writer.WriteEndObject();
+    }
+
+    private static void WriteNegotiated(Utf8JsonWriter writer, JsonElement item, IdentityTokens tokens)
+    {
+        var has = item.ValueKind == JsonValueKind.Object;
+        var host = has ? StringProperty(item, "host") : null;
+        var receiver = has ? StringProperty(item, "receiver_id") : null;
+        writer.WriteStartObject();
+        WriteNullableString(writer, "member", tokens.Lookup(host) ?? tokens.Lookup(receiver));
+        WriteNullableString(writer, "codec", has ? StringProperty(item, "codec") : null);
+        WriteNullableString(writer, "transport", has ? StringProperty(item, "transport") : null);
+        WriteNullableString(writer, "timing", has ? StringProperty(item, "timing") : null);
+        WriteNullableString(writer, "clock_role", has ? StringProperty(item, "clock_role") : null);
+        WriteNullableString(writer, "channel", has ? StringProperty(item, "channel") : null);
+        WriteNullableScalar(writer, "sync_offset_ms", has ? NumberProperty(item, "sync_offset_ms") : null);
+        WriteNullableString(writer, "qualification", has ? StringProperty(item, "qualification") : null);
+        WriteNullableScalar(writer, "sample_rate", has ? NumberProperty(item, "sample_rate") : null);
+        WriteNullableScalar(writer, "requested_latency_ms", has ? NumberProperty(item, "requested_latency_ms") : null);
+        WriteNullableScalar(writer, "effective_latency_ms", has ? NumberProperty(item, "effective_latency_ms") : null);
+        WriteNullableScalar(writer, "force_latency", has ? BoolProperty(item, "force_latency") : null);
+        WriteNullableScalar(writer, "receiver_latency_min_ms", has ? NumberProperty(item, "receiver_latency_min_ms") : null);
+        WriteNullableScalar(writer, "receiver_latency_min_samples", has ? NumberProperty(item, "receiver_latency_min_samples") : null);
+        writer.WriteEndObject();
+    }
+
+    private static void WriteClockStatus(Utf8JsonWriter writer, JsonElement status, IdentityTokens tokens)
+    {
+        writer.WriteStartObject();
+        WriteNullableString(writer, "phase", StringProperty(status, "phase"));
+        WriteNullableScalar(writer, "event_port", NumberProperty(status, "event_port"));
+        WriteNullableScalar(writer, "general_port", NumberProperty(status, "general_port"));
+        writer.WritePropertyName("mmcss");
+        if (status.TryGetProperty("mmcss", out var mmcss) && mmcss.ValueKind == JsonValueKind.Array
+            && mmcss.EnumerateArray().All(entry => entry.ValueKind is JsonValueKind.True or JsonValueKind.False))
+        {
+            writer.WriteStartArray();
+            foreach (var entry in mmcss.EnumerateArray()) writer.WriteBooleanValue(entry.GetBoolean());
+            writer.WriteEndArray();
+        }
+        else writer.WriteNullValue();
+        writer.WritePropertyName("network");
+        if (status.TryGetProperty("network", out var network) && network.ValueKind == JsonValueKind.Object)
+        {
+            writer.WriteStartObject();
+            WriteNullableScalar(writer, "event_received", NumberProperty(network, "event_received"));
+            WriteNullableScalar(writer, "general_received", NumberProperty(network, "general_received"));
+            WriteNullableScalar(writer, "unknown_peer", NumberProperty(network, "unknown_peer"));
+            WriteNullableScalar(writer, "receive_errors", NumberProperty(network, "receive_errors"));
+            WriteSocketFailure(writer, "last_receive_error", network);
+            writer.WriteEndObject();
+        }
+        else writer.WriteNullValue();
+        writer.WriteStartArray("members");
+        if (status.TryGetProperty("members", out var members) && members.ValueKind == JsonValueKind.Array)
+            foreach (var member in members.EnumerateArray()) WriteClockMember(writer, member, tokens);
+        writer.WriteEndArray();
+        writer.WriteEndObject();
+    }
+
+    private static void WriteClockMember(Utf8JsonWriter writer, JsonElement member, IdentityTokens tokens)
+    {
+        if (member.ValueKind != JsonValueKind.Object) { writer.WriteNullValue(); return; }
+        var host = StringProperty(member, "host");
+        var local = StringProperty(member, "local_address");
+        writer.WriteStartObject();
+        WriteNullableString(writer, "member", tokens.Lookup(host) ?? tokens.Lookup(local));
+        WriteNullableString(writer, "mode", StringProperty(member, "mode"));
+        WriteNullableScalar(writer, "exchanges", NumberProperty(member, "exchanges"));
+        WriteNullableScalar(writer, "ready", BoolProperty(member, "ready"));
+        WriteNullableScalar(writer, "last_exchange_age_ms", NumberProperty(member, "last_exchange_age_ms"));
+        WriteNullableScalar(writer, "offset_ns", NumberProperty(member, "offset_ns"));
+        WriteNullableString(writer, "offset_source", StringProperty(member, "offset_source"));
+        WriteNullableScalar(writer, "grants", NumberProperty(member, "grants"));
+        WriteNullableScalar(writer, "received_grants", NumberProperty(member, "received_grants"));
+        WriteNullableScalar(writer, "active_subscriptions", NumberProperty(member, "active_subscriptions"));
+        WriteNullableScalar(writer, "round_trip_ns", NumberProperty(member, "round_trip_ns"));
+        WriteNullableScalar(writer, "jitter_ns", NumberProperty(member, "jitter_ns"));
+        WriteNullableString(writer, "phase", StringProperty(member, "phase"));
+        WriteNullableScalar(writer, "exchange_timeout_ms", NumberProperty(member, "exchange_timeout_ms"));
+        WriteNullableScalar(writer, "bmca_priority1", NumberProperty(member, "bmca_priority1"));
+        WriteNullableScalar(writer, "bmca_clock_class", NumberProperty(member, "bmca_clock_class"));
+        WriteNullableScalar(writer, "bmca_priority2", NumberProperty(member, "bmca_priority2"));
+        WriteNullableScalar(writer, "bmca_steps_removed", NumberProperty(member, "bmca_steps_removed"));
+        WriteNullableScalar(writer, "better_master", BoolProperty(member, "better_master"));
+        writer.WritePropertyName("packets");
+        if (member.TryGetProperty("packets", out var packets) && packets.ValueKind == JsonValueKind.Object)
+            WriteClockPackets(writer, packets);
+        else writer.WriteNullValue();
+        writer.WriteEndObject();
+    }
+
+    private static void WriteClockPackets(Utf8JsonWriter writer, JsonElement packets)
+    {
+        writer.WriteStartObject();
+        WriteNullableScalar(writer, "raw_received", NumberProperty(packets, "raw_received"));
+        writer.WritePropertyName("received_by_type");
+        if (packets.TryGetProperty("received_by_type", out var types) && types.ValueKind == JsonValueKind.Array
+            && types.EnumerateArray().All(entry => entry.ValueKind == JsonValueKind.Number))
+        {
+            writer.WriteStartArray();
+            foreach (var entry in types.EnumerateArray()) entry.WriteTo(writer);
+            writer.WriteEndArray();
+        }
+        else writer.WriteNullValue();
+        WriteNullableScalar(writer, "rejected", NumberProperty(packets, "rejected"));
+        WriteNullableString(writer, "last_rejection", StringProperty(packets, "last_rejection"));
+        WriteNullableScalar(writer, "last_round_trip_ns", NumberProperty(packets, "last_round_trip_ns"));
+        WriteNullableScalar(writer, "send_errors", NumberProperty(packets, "send_errors"));
+        WriteSocketFailure(writer, "last_send_error", packets);
+        WriteNullableScalar(writer, "pdelay_responses", NumberProperty(packets, "pdelay_responses"));
+        WriteNullableScalar(writer, "subscription_requests_sent", NumberProperty(packets, "subscription_requests_sent"));
+        WriteNullableScalar(writer, "subscription_send_errors", NumberProperty(packets, "subscription_send_errors"));
+        WriteNullableScalar(writer, "grant_tlv_checked", NumberProperty(packets, "grant_tlv_checked"));
+        WriteNullableScalar(writer, "grant_accepted", NumberProperty(packets, "grant_accepted"));
+        WriteNullableScalar(writer, "grant_rejected_replay", NumberProperty(packets, "grant_rejected_replay"));
+        WriteNullableScalar(writer, "grant_rejected_fields", NumberProperty(packets, "grant_rejected_fields"));
+        WriteNullableScalar(writer, "grant_rejected_no_pending_or_stale", NumberProperty(packets, "grant_rejected_no_pending_or_stale"));
+        writer.WriteEndObject();
+    }
+
+    private static void WriteSocketFailure(Utf8JsonWriter writer, string name, JsonElement owner)
+    {
+        writer.WritePropertyName(name);
+        if (owner.TryGetProperty(name, out var error) && error.ValueKind == JsonValueKind.Object)
+        {
+            writer.WriteStartObject();
+            WriteNullableString(writer, "kind", StringProperty(error, "kind"));
+            WriteNullableScalar(writer, "os_code", NumberProperty(error, "os_code"));
+            writer.WriteEndObject();
+        }
+        else writer.WriteNullValue();
+    }
+
+    private static void WritePeerInfo(Utf8JsonWriter writer, JsonElement peer, IdentityTokens tokens)
+    {
+        var has = peer.ValueKind == JsonValueKind.Object;
+        writer.WriteStartObject();
+        WriteNullableString(writer, "member", has ? tokens.Lookup(StringProperty(peer, "host")) : null);
+        WriteNullableString(writer, "model", has ? StringProperty(peer, "model") : null);
+        WriteNullableString(writer, "source_version", has ? StringProperty(peer, "source_version") : null);
+        writer.WriteEndObject();
+    }
+
+    private static string? StringProperty(JsonElement owner, string name)
+        => Scalar(owner, name, value => value.ValueKind == JsonValueKind.String) is { } value ? value.GetString() : null;
+
+    private static JsonElement? NumberProperty(JsonElement owner, string name)
+        => Scalar(owner, name, value => value.ValueKind == JsonValueKind.Number);
+
+    private static JsonElement? BoolProperty(JsonElement owner, string name)
+        => Scalar(owner, name, value => value.ValueKind is JsonValueKind.True or JsonValueKind.False);
+
+    private static JsonElement? Scalar(JsonElement owner, string name, Func<JsonElement, bool> allowed)
+        => owner.ValueKind == JsonValueKind.Object && owner.TryGetProperty(name, out var value) && allowed(value) ? value.Clone() : null;
+
+    private static void WriteNullableString(Utf8JsonWriter writer, string name, string? value)
+    {
+        if (value is null) writer.WriteNull(name); else writer.WriteString(name, value);
+    }
+
+    private static void WriteNullableBool(Utf8JsonWriter writer, string name, bool? value)
+    {
+        if (value is null) writer.WriteNull(name); else writer.WriteBoolean(name, value.Value);
+    }
+
+    private static void WriteNullableScalar(Utf8JsonWriter writer, string name, JsonElement? value)
+    {
+        writer.WritePropertyName(name);
+        if (value is { } scalar) scalar.WriteTo(writer); else writer.WriteNullValue();
+    }
+
+    private static string? SanitizeMessage(string? message, IdentityTokens tokens)
+    {
+        if (message is null) return null;
+        foreach (var (raw, token) in tokens.Ordered)
+            message = message.Replace(raw, token, StringComparison.OrdinalIgnoreCase);
+        message = DiagnosticText.Protect(message);
+        message = Regex.Replace(message, @"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", "[redacted]");
+        message = Regex.Replace(message, @"\b[0-9A-Fa-f]{12}\b", "[redacted]");
+        message = Regex.Replace(message, @"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4})?::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?(?![0-9A-Fa-f:])", "[redacted]");
+        message = Regex.Replace(message, @"(?<![0-9A-Fa-f:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){3,7}(?![0-9A-Fa-f:])", "[redacted]");
+        message = Regex.Replace(message, @"\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b", "[redacted]");
+        return message;
+    }
 
     private static IReadOnlyDictionary<string, ulong> SelectCounters(IReadOnlyDictionary<string, ulong>? counters, string[] names)
     {

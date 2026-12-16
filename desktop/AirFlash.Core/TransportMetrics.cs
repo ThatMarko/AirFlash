@@ -49,10 +49,34 @@ public sealed record TransportMetrics(double? SessionUptimeMs, long? SenderLateR
 }
 public sealed record EngineNotice(string Code, string Host, string Channel, string Message, bool? Retryable = null, string? Reason = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Recovered { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ulong? StatusFlags { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Outcome { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? Round { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? AutomaticRecoveryAllowed { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<string>? Signals { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? FaultCode { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? ElapsedMs { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? ProcessExitCode { get; init; }
+
     public static EngineNotice Parse(JsonElement item)
     {
         var reason = item.Text("reason");
-        return new(item.Text("code", "engine_error"), item.Text("host"), item.Text("channel"), item.Text("message", L.Get("Audio engine error.")), item.Boolean("retryable"), string.IsNullOrEmpty(reason) ? null : reason);
+        var outcome = item.Text("outcome");
+        var faultCode = item.Text("fault_code");
+        return new(item.Text("code", "engine_error"), item.Text("host"), item.Text("channel"), item.Text("message", L.Get("Audio engine error.")), item.Boolean("retryable"), string.IsNullOrEmpty(reason) ? null : reason)
+        {
+            Recovered = item.Boolean("recovered"),
+            StatusFlags = item.Unsigned("status_flags"),
+            Outcome = string.IsNullOrEmpty(outcome) ? null : outcome,
+            Round = item.Integer("round"),
+            AutomaticRecoveryAllowed = item.Boolean("automatic_recovery_allowed"),
+            Signals = item.TryGetProperty("signals", out var signals) && signals.ValueKind == JsonValueKind.Array
+                ? signals.EnumerateArray().Where(signal => signal.ValueKind == JsonValueKind.String).Select(signal => signal.GetString()!).ToArray()
+                : null,
+            FaultCode = string.IsNullOrEmpty(faultCode) ? null : faultCode,
+            ElapsedMs = item.Integer("elapsed_ms")
+        };
     }
     public string Detail => string.Join(" · ", new[] { Message, Host, Channel, Code }.Where(s => !string.IsNullOrWhiteSpace(s)));
 }
@@ -61,6 +85,8 @@ public sealed record PlaybackDiagnostics(long ReconnectCount = 0, EngineNotice? 
     IReadOnlyList<JsonElement>? Negotiated = null, JsonElement? ClockStatus = null, JsonElement? SchedulerStatus = null)
 {
     public IReadOnlyList<PlaybackCounterDelta>? CounterDeltaHistory { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<EngineNotice>? WarningHistory { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<JsonElement>? PeerInfo { get; init; }
 
     // Build the key when diagnostics are serialized. An observation survives
     // its receiver leaving, and its host expires with the last retained delta.

@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.Sockets;
 using System.Text.Json;
 namespace AirFlash.Core;
@@ -41,7 +42,10 @@ public sealed record SessionTiming(TimeSpan Connect, TimeSpan Read, TimeSpan Pin
     public static SessionTiming Default { get; } = new(TimeSpan.FromSeconds(40), TimeSpan.FromSeconds(15), TimeSpan.FromSeconds(120), TimeSpan.FromSeconds(1));
 }
 public sealed record SessionCapture(SessionSnapshot Snapshot, long Owner, long AutomaticIntent);
-public sealed record DiagnosticCapture(JsonElement? Summary, IReadOnlyList<PlaybackCounterDelta>? CounterHistory);
+public sealed record DiagnosticCapture(JsonElement? Summary, IReadOnlyList<PlaybackCounterDelta>? CounterHistory)
+{
+    public PlaybackDiagnostics? Diagnostics { get; init; }
+}
 internal readonly record struct StreamingAttempt(long Owner, long Intent, long Transport);
 
 public sealed class SessionController(IEngineFactory factory, IAudioService audio, Action<string>? log = null, SessionTiming? timing = null, Action<DesktopSessionRecord>? sessionRecords = null, TimeProvider? clock = null) : IAsyncDisposable
@@ -1186,7 +1190,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             ICorrelatedEngineConnection connection;
             lock (_sync)
             {
-                fallback = new(null, FreezeCounterHistoryLocked());
+                fallback = new(null, FreezeCounterHistoryLocked()) { Diagnostics = SnapshotDiagnosticsLocked() };
                 if (_passiveDisposed || !_snapshot.IsActive) return AvailableDiagnosticsLocked();
                 if (_connection is not ICorrelatedEngineConnection current || _sessionId is not { } session
                     || !_transportStreaming || _snapshot.State != PlaybackState.Streaming || !_diagnosticsSupported)
@@ -1229,7 +1233,17 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         && (scope.NativeEpoch is null || scope.NativeEpoch == _nativeSessionEpoch);
 
     private DiagnosticCapture AvailableDiagnosticsLocked() =>
-        !_snapshot.IsActive && _lastDiagnostic is { } cached ? cached : new(null, FreezeCounterHistoryLocked());
+        !_snapshot.IsActive && _lastDiagnostic is { } cached
+            ? cached with { Diagnostics = SnapshotDiagnosticsLocked() }
+            : new(null, FreezeCounterHistoryLocked()) { Diagnostics = SnapshotDiagnosticsLocked() };
+
+    private PlaybackDiagnostics SnapshotDiagnosticsLocked() => _diagnostics with
+    {
+        Warnings = _diagnostics.Warnings is { } warnings ? warnings.ToArray() : null,
+        WarningHistory = _diagnostics.WarningHistory is { } history ? history.ToArray() : null,
+        Negotiated = _diagnostics.Negotiated is { } negotiated ? negotiated.ToArray() : null,
+        PeerInfo = _diagnostics.PeerInfo is { } peers ? peers.ToArray() : null
+    };
 
     private IReadOnlyList<PlaybackCounterDelta>? FreezeCounterHistoryLocked() =>
         _diagnostics.CounterDeltaHistory is not { } history ? null : Array.AsReadOnly(history.Select(report => report with
@@ -1252,7 +1266,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             pending.Reply.TrySetResult(pending.Fallback);
             return;
         }
-        var capture = new DiagnosticCapture(item.Clone(), FreezeCounterHistoryLocked());
+        var capture = new DiagnosticCapture(item.Clone(), FreezeCounterHistoryLocked()) { Diagnostics = SnapshotDiagnosticsLocked() };
         pending.Reply.TrySetResult(capture);
     }
 
@@ -1385,7 +1399,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 lock (_sync) _adaptive.BeginAttempt(_settings.Latency(receiver));
                 try
                 {
-                    lock (_sync) { if (epoch == _generation) { _diagnostics = _diagnostics with { Transport = null, Warnings = [], Negotiated = [], ClockStatus = null }; _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear(); foreach (var member in receiver.Members) _memberHosts[member.Id] = member.IsGroup ? member.Id : hosts[member.Id]; _volumeEdit?.Cancel(); _snapshot = _snapshot with { Metrics = null }; } }
+                    lock (_sync) { if (epoch == _generation) { _diagnostics = _diagnostics with { Transport = null, Warnings = [], Negotiated = [], ClockStatus = null, WarningHistory = [], PeerInfo = [] }; _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear(); foreach (var member in receiver.Members) _memberHosts[member.Id] = member.IsGroup ? member.Id : hosts[member.Id]; _volumeEdit?.Cancel(); _snapshot = _snapshot with { Metrics = null }; } }
                     Publish(epoch, PlaybackState.Connecting, retryFault is not null ? L.Format("Reconnecting ({0}/{1})", attempts, settings.MaxReconnectAttempts) : L.Get("Connecting…"), failure: retryFault, isRetrying: retryFault is not null);
                     var deadline = DateTime.UtcNow + _timing.Connect;
                     await connection.SendAsync(session, "hello", null, cancellation).ConfigureAwait(false);
@@ -1505,6 +1519,18 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         {
                             // Authoritative `/info` evidence; manual receivers have no mDNS TXT record.
                             log?.Invoke($"Receiver info: host {item.Text("host")}; model {item.Text("model", "unknown")}; source_version {item.Text("source_version", "unknown")}");
+                            lock (_sync)
+                            {
+                                if (epoch != _generation) continue;
+                                var host = item.Text("host");
+                                var entries = (_diagnostics.PeerInfo ?? Array.Empty<JsonElement>())
+                                    .Where(existing => !existing.Text("host").Equals(host, StringComparison.Ordinal))
+                                    .Append(item.Clone())
+                                    .TakeLast(8)
+                                    .ToArray();
+                                _diagnostics = _diagnostics with { PeerInfo = entries };
+                            }
+                            PublishCurrent(epoch);
                         }
                         if (kind == "negotiated")
                         {
@@ -1628,20 +1654,26 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                 catch (Exception error) { log?.Invoke($"Remote command {command.Name} failed: {error.Message}"); }
                             }
                         }
-                        else if (kind == "warning" && (startedAt != 0 || item.Text("code") == "forced_latency_below_minimum"))
+                        else if (kind == "warning")
                         {
                             var notice = EngineNotice.Parse(item);
-                            if (notice.Channel is "feedback" or "clock" or "preemption" && item.Boolean("recovered") != true)
+                            if (startedAt != 0 && (notice.Channel is "feedback" or "clock" or "preemption") && notice.Recovered != true)
                                 recoveryHealth.ResetStability();
                             lock (_sync)
                             {
                                 if (epoch != _generation) continue;
                                 var key = notice.Host + ":" + notice.Channel;
-                                if (item.Boolean("recovered") == true) _warnings.Remove(key); else _warnings[key] = notice;
-                                _diagnostics = _diagnostics with { Warnings = _warnings.Values.ToArray() };
+                                if (notice.Recovered == true) _warnings.Remove(key); else _warnings[key] = notice;
+                                var history = (_diagnostics.WarningHistory ?? Array.Empty<EngineNotice>()).ToList();
+                                history.Add(notice);
+                                _diagnostics = _diagnostics with
+                                {
+                                    Warnings = _warnings.Values.ToArray(),
+                                    WarningHistory = history.TakeLast(32).ToArray()
+                                };
                             }
                             log?.Invoke($"Engine warning: {item}");
-                            if (AdaptivePlan() is not null) lock (_sync) _adaptive.Recovery(item.Text("code"));
+                            if (startedAt != 0 && AdaptivePlan() is not null) lock (_sync) _adaptive.Recovery(notice.Code);
                             // Republish so the warning reaches the diagnostics snapshot. A
                             // takeover is never a warning: under receiver_ownership_guard the
                             // engine ends the session with a terminal `preempted` error and
@@ -1902,6 +1934,10 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             EngineFailure engineFailure => engineFailure.Notice,
             AdaptiveRebuild adaptive => new EngineNotice("adaptive_rebuild", "", "scheduler", adaptive.Message, true),
             EngineShutdownException shutdown => new EngineNotice("engine_cleanup_failed", "", "desktop", shutdown.Message, false),
+            EngineProcessExitException exit => new EngineNotice("host_error", "", "desktop",
+                L.Format("The audio engine exited with code {0} (0x{1}).", exit.ExitCode,
+                    unchecked((uint)exit.ExitCode).ToString("X8", CultureInfo.InvariantCulture)))
+                { ProcessExitCode = exit.ExitCode },
             SocketException socket => new EngineNotice("network_error", "", "desktop", socket.Message, true),
             NetworkFailure network => new EngineNotice("network_error", "", "desktop", network.Message, true),
             _ => new EngineNotice("host_error", "", "desktop", error.Message)
@@ -1918,6 +1954,10 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         return notice;
     }
     private sealed class PairCancelledException : OperationCanceledException;
+    private sealed class EngineProcessExitException(int exitCode) : IOException(L.Get("The audio engine exited."))
+    {
+        public int ExitCode { get; } = exitCode;
+    }
     private sealed class AdaptiveRebuild(int target, string reason) : IOException(reason)
     {
         public int Target { get; } = target;
@@ -1971,9 +2011,13 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         {
             while (true)
             {
-                var item = await EngineEvents.ReadAsync(connection, timeout.Token).ConfigureAwait(false) ?? throw new IOException(L.Get("The audio engine exited."));
-                if (EngineEvents.IsProcessRejection(item)) return item;
-                if (item.Number("version") == 1 && item.Text("session_id") == session) return item;
+                var item = await EngineEvents.ReadAsync(connection, timeout.Token).ConfigureAwait(false);
+                if (item is not { } value)
+                    throw connection is IEngineProcessExit { ExitCode: { } exitCode }
+                        ? new EngineProcessExitException(exitCode)
+                        : new IOException(L.Get("The audio engine exited."));
+                if (EngineEvents.IsProcessRejection(value)) return value;
+                if (value.Number("version") == 1 && value.Text("session_id") == session) return value;
             }
         }
         catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { throw new TimeoutException(L.Get("The audio engine response timed out.")); }

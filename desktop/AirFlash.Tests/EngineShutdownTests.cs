@@ -85,6 +85,21 @@ public sealed class EngineShutdownTests
         await Hello(connection);
         await connection.SendAsync("shutdown", "stop", null, CancellationToken.None);
         await connection.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.Equal(7, connection.ExitCode);
         Assert.Contains(log, line => line.Contains("process-exit code=7"));
+    }
+    [Fact]
+    public async Task FailedProcessExposesExitCodeAtEof()
+    {
+        var log = new ConcurrentQueue<string>();
+        await using var connection = Open("[Environment]::Exit(7)", log);
+        await Hello(connection);
+        await connection.SendAsync("shutdown", "stop", null, CancellationToken.None);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        Assert.Null(await connection.ReadAsync(timeout.Token));
+        Assert.Equal(7, connection.ExitCode);
+        Assert.Contains(log, line => line.Contains("process-exit code=7"));
+        await connection.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.Equal(7, connection.ExitCode);
     }
 }

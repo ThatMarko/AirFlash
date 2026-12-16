@@ -92,6 +92,183 @@ public sealed class DiagnosticExportTests
     }
 
     [Fact]
+    public void Compose_with_diagnostics_adds_redacted_playback_diagnostics()
+    {
+        var userPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "SyntheticPrivate", "config.json");
+        var diagnostics = new PlaybackDiagnostics
+        {
+            LastFault = new EngineNotice("host_error", "192.0.2.10", "desktop",
+                $"engine exited at 192.0.2.10; raw 203.0.113.77; mac AA:BB:CC:DD:EE:99; path {userPath}")
+            { Retryable = null, ProcessExitCode = unchecked((int)0xC0000374) },
+            WarningHistory = new[]
+            {
+                new EngineNotice("automatic_start_probe", "192.0.2.10", "preemption", "probe for 192.0.2.10")
+                { Recovered = false, StatusFlags = 0, Round = 1, AutomaticRecoveryAllowed = false, Signals = ["FeedbackLost"] },
+                new EngineNotice("preemption_probe", "192.0.2.10", "preemption", "outcome BusyElsewhere")
+                { Recovered = true, StatusFlags = null, Outcome = "BusyElsewhere", Round = 2 }
+            },
+            Negotiated = new[]
+            {
+                Json("""{"receiver_id":"AA:BB:CC:DD:EE:01","host":"192.0.2.10","port":7000,"data_port":7001,"control_port":7002,"clock_role":"sender","codec":"alac","transport":"realtime","timing":"ptp","channel":"stereo","sync_offset_ms":-12,"qualification":"experimental","sample_rate":48000,"requested_latency_ms":50,"effective_latency_ms":55.5,"force_latency":false,"receiver_latency_min_ms":40.0,"receiver_latency_min_samples":1920,"measured_latency_ms":null,"unknown_key":"secret-unknown"}""")
+            },
+            ClockStatus = Json("""{"event":"clock_status","phase":"ready","event_port":319,"general_port":320,"mmcss":[true,false],"engine_path":"C:/Synthetic/engine/airflash-engine.exe","network":{"event_received":12,"general_received":3,"unknown_peer":1,"receive_errors":2,"last_receive_error":{"operation":"recv","kind":"WouldBlock","os_code":10035},"unknown_network":"drop"},"members":[{"host":"192.0.2.10","local_address":"192.0.2.50","clock_id":123456789,"mode":"receiver","exchanges":8,"ready":true,"last_exchange_age_ms":120,"offset_ns":-1500.5,"offset_source":"delay","grants":4,"received_grants":5,"active_subscriptions":2,"round_trip_ns":250000.0,"jitter_ns":500.0,"phase":"locked","exchange_timeout_ms":3000,"bmca_priority1":128,"bmca_clock_class":6,"bmca_priority2":128,"bmca_grandmaster":999999,"bmca_steps_removed":2,"better_master":false,"packets":{"raw_received":100,"received_by_type":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16],"rejected":2,"last_rejection":"offset_jump","last_round_trip_ns":222.0,"send_errors":1,"last_send_error":{"operation":"send","kind":"TimedOut","os_code":10060},"pdelay_responses":3,"subscription_requests_sent":4,"subscription_send_errors":0,"grant_tlv_checked":5,"grant_accepted":2,"grant_rejected_replay":1,"grant_rejected_fields":0,"grant_rejected_no_pending_or_stale":1,"unknown_packet_field":"drop"}}]}"""),
+            PeerInfo = new[]
+            {
+                Json("""{"host":"192.0.2.10","model":"AudioAccessory5,1","source_version":"870.14.1","device_id":"AA:BB:CC:DD:EE:01","extra":"drop-me"}""")
+            }
+        };
+
+        var text = DiagnosticExport.Compose("test", "test", null, null, null, diagnostics);
+        using var bundle = JsonDocument.Parse(text);
+        var root = bundle.RootElement;
+        Assert.Equal("test", root.Text("app_version"));
+        Assert.Equal("test", root.Text("engine_version"));
+        Assert.False(root.TryGetProperty("session", out _));
+        Assert.False(root.TryGetProperty("counter_delta_history", out _));
+        Assert.False(root.TryGetProperty("discovery", out _));
+        var playback = root.GetProperty("playback_diagnostics");
+
+        var fault = playback.GetProperty("last_fault");
+        Assert.Equal("host_error", fault.Text("code"));
+        Assert.Equal("desktop", fault.Text("channel"));
+        Assert.Equal(unchecked((int)0xC0000374), fault.Integer("process_exit_code"));
+        Assert.Equal("receiver-1", fault.Text("member"));
+        Assert.Contains("receiver-1", fault.Text("message"));
+        Assert.Contains("[user-path]", fault.Text("message"));
+        Assert.Contains("[redacted]", fault.Text("message"));
+        Assert.Equal(JsonValueKind.Null, fault.GetProperty("retryable").ValueKind);
+        Assert.Equal(JsonValueKind.Null, fault.GetProperty("status_flags").ValueKind);
+
+        var warnings = playback.GetProperty("warnings");
+        Assert.Equal(2, warnings.GetArrayLength());
+        Assert.Equal("automatic_start_probe", warnings[0].Text("code"));
+        Assert.Equal(0UL, warnings[0].GetProperty("status_flags").GetUInt64());
+        Assert.Equal("receiver-1", warnings[0].Text("member"));
+        Assert.Equal("FeedbackLost", warnings[0].GetProperty("signals")[0].GetString());
+        Assert.False(warnings[0].GetProperty("automatic_recovery_allowed").GetBoolean());
+        Assert.Equal("preemption_probe", warnings[1].Text("code"));
+        Assert.Equal(JsonValueKind.Null, warnings[1].GetProperty("status_flags").ValueKind);
+        Assert.Equal("BusyElsewhere", warnings[1].Text("outcome"));
+        Assert.Equal(2, warnings[1].Integer("round"));
+        Assert.True(warnings[1].GetProperty("recovered").GetBoolean());
+
+        var negotiated = Assert.Single(playback.GetProperty("negotiated").EnumerateArray());
+        Assert.Equal("receiver-1", negotiated.Text("member"));
+        Assert.Equal("alac", negotiated.Text("codec"));
+        Assert.Equal("realtime", negotiated.Text("transport"));
+        Assert.Equal("ptp", negotiated.Text("timing"));
+        Assert.Equal("sender", negotiated.Text("clock_role"));
+        Assert.Equal("stereo", negotiated.Text("channel"));
+        Assert.Equal(-12, negotiated.Integer("sync_offset_ms"));
+        Assert.Equal("experimental", negotiated.Text("qualification"));
+        Assert.Equal(48000, negotiated.Integer("sample_rate"));
+        Assert.Equal(50, negotiated.Integer("requested_latency_ms"));
+        Assert.Equal(55.5, negotiated.Number("effective_latency_ms"));
+        Assert.False(negotiated.GetProperty("force_latency").GetBoolean());
+        Assert.Equal(40.0, negotiated.Number("receiver_latency_min_ms"));
+        Assert.Equal(1920, negotiated.Integer("receiver_latency_min_samples"));
+        Assert.False(negotiated.TryGetProperty("host", out _));
+        Assert.False(negotiated.TryGetProperty("receiver_id", out _));
+        Assert.False(negotiated.TryGetProperty("port", out _));
+        Assert.False(negotiated.TryGetProperty("data_port", out _));
+        Assert.False(negotiated.TryGetProperty("control_port", out _));
+        Assert.False(negotiated.TryGetProperty("measured_latency_ms", out _));
+        Assert.False(negotiated.TryGetProperty("unknown_key", out _));
+
+        var clock = playback.GetProperty("clock_status");
+        Assert.Equal("ready", clock.Text("phase"));
+        Assert.Equal(319, clock.Integer("event_port"));
+        Assert.Equal(320, clock.Integer("general_port"));
+        Assert.Equal(2, clock.GetProperty("mmcss").GetArrayLength());
+        Assert.True(clock.GetProperty("mmcss")[0].GetBoolean());
+        Assert.Equal(12, clock.GetProperty("network").Integer("event_received"));
+        Assert.Equal(10035, clock.GetProperty("network").GetProperty("last_receive_error").Integer("os_code"));
+        Assert.False(clock.GetProperty("network").TryGetProperty("unknown_network", out _));
+        Assert.False(clock.TryGetProperty("engine_path", out _));
+        var member = Assert.Single(clock.GetProperty("members").EnumerateArray());
+        Assert.Equal("receiver-1", member.Text("member"));
+        Assert.Equal("receiver", member.Text("mode"));
+        Assert.Equal(8, member.Integer("exchanges"));
+        Assert.True(member.GetProperty("ready").GetBoolean());
+        Assert.Equal("delay", member.Text("offset_source"));
+        Assert.Equal(128, member.Integer("bmca_priority1"));
+        Assert.Equal(2, member.Integer("bmca_steps_removed"));
+        Assert.False(member.GetProperty("better_master").GetBoolean());
+        Assert.False(member.TryGetProperty("host", out _));
+        Assert.False(member.TryGetProperty("local_address", out _));
+        Assert.False(member.TryGetProperty("clock_id", out _));
+        Assert.False(member.TryGetProperty("bmca_grandmaster", out _));
+        var packets = member.GetProperty("packets");
+        Assert.Equal(100, packets.Integer("raw_received"));
+        Assert.Equal(16, packets.GetProperty("received_by_type").GetArrayLength());
+        Assert.Equal("offset_jump", packets.Text("last_rejection"));
+        Assert.Equal(10060, packets.GetProperty("last_send_error").Integer("os_code"));
+        Assert.Equal("TimedOut", packets.GetProperty("last_send_error").Text("kind"));
+        Assert.False(packets.TryGetProperty("unknown_packet_field", out _));
+
+        var peer = Assert.Single(playback.GetProperty("peer_info").EnumerateArray());
+        Assert.Equal("receiver-1", peer.Text("member"));
+        Assert.Equal("AudioAccessory5,1", peer.Text("model"));
+        Assert.Equal("870.14.1", peer.Text("source_version"));
+        Assert.False(peer.TryGetProperty("host", out _));
+        Assert.False(peer.TryGetProperty("device_id", out _));
+
+        foreach (var forbidden in new[]
+        {
+            "192.0.2.10", "192.0.2.50", "203.0.113.77", "AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:99",
+            userPath, "C:/Synthetic/engine", "secret-unknown", "drop-me", "action_hint", "\"host\""
+        })
+            Assert.DoesNotContain(forbidden, text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Compose_tolerates_missing_diagnostic_fields()
+    {
+        using (var emptyBundle = JsonDocument.Parse(DiagnosticExport.Compose("test", "test", null, null, null, new PlaybackDiagnostics())))
+        {
+            var playback = emptyBundle.RootElement.GetProperty("playback_diagnostics");
+            Assert.Equal(JsonValueKind.Null, playback.GetProperty("last_fault").ValueKind);
+            Assert.Equal(0, playback.GetProperty("warnings").GetArrayLength());
+            Assert.Equal(0, playback.GetProperty("negotiated").GetArrayLength());
+            Assert.Equal(JsonValueKind.Null, playback.GetProperty("clock_status").ValueKind);
+            Assert.Equal(0, playback.GetProperty("peer_info").GetArrayLength());
+        }
+
+        var malformed = new PlaybackDiagnostics
+        {
+            WarningHistory = new[] { new EngineNotice("synthetic", "192.0.2.10", "test", "text") },
+            Negotiated = new[] { Json("\"not-an-object\""), Json("""{"codec":42,"sample_rate":"fast","host":{"nested":true}}""") },
+            ClockStatus = Json("""{"phase":123,"members":"not-an-array","network":5,"mmcss":"bad"}"""),
+            PeerInfo = new[] { Json("42"), Json("""{"host":42,"model":false}""") }
+        };
+        using var bundle = JsonDocument.Parse(DiagnosticExport.Compose("test", "test", null, null, null, malformed));
+        var diagnostics = bundle.RootElement.GetProperty("playback_diagnostics");
+        Assert.Equal(JsonValueKind.Null, diagnostics.GetProperty("last_fault").ValueKind);
+        Assert.Single(diagnostics.GetProperty("warnings").EnumerateArray());
+        var negotiated = diagnostics.GetProperty("negotiated");
+        Assert.Equal(2, negotiated.GetArrayLength());
+        Assert.Equal(JsonValueKind.Null, negotiated[0].GetProperty("codec").ValueKind);
+        Assert.Equal(JsonValueKind.Null, negotiated[1].GetProperty("codec").ValueKind);
+        Assert.Equal(JsonValueKind.Null, negotiated[1].GetProperty("sample_rate").ValueKind);
+        var clock = diagnostics.GetProperty("clock_status");
+        Assert.Equal(JsonValueKind.Null, clock.GetProperty("phase").ValueKind);
+        Assert.Equal(0, clock.GetProperty("members").GetArrayLength());
+        Assert.Equal(JsonValueKind.Null, clock.GetProperty("network").ValueKind);
+        Assert.Equal(JsonValueKind.Null, clock.GetProperty("mmcss").ValueKind);
+        var peers = diagnostics.GetProperty("peer_info");
+        Assert.Equal(2, peers.GetArrayLength());
+        Assert.Equal(JsonValueKind.Null, peers[0].GetProperty("model").ValueKind);
+        Assert.Equal(JsonValueKind.Null, peers[1].GetProperty("model").ValueKind);
+        Assert.Equal(JsonValueKind.Null, peers[1].GetProperty("member").ValueKind);
+    }
+
+    private static JsonElement Json(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        return document.RootElement.Clone();
+    }
+
+    [Fact]
     public void Writing_the_bundle_creates_a_timestamped_file()
     {
         var directory = Path.Combine(Path.GetTempPath(), "airflash-diag-" + Guid.NewGuid().ToString("N"));

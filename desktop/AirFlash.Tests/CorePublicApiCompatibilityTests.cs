@@ -36,6 +36,11 @@ public sealed class CorePublicApiCompatibilityTests
         Assert.Equal(7, bundle.RootElement.GetProperty("session").Integer("synthetic_counter"));
         Assert.False(bundle.RootElement.TryGetProperty("counter_delta_history", out _));
         Assert.False(bundle.RootElement.TryGetProperty("discovery", out _));
+        Assert.False(bundle.RootElement.TryGetProperty("playback_diagnostics", out _));
+        using var full = JsonDocument.Parse(DiagnosticExport.Compose("synthetic-app", "synthetic-engine", summary.RootElement, null, null));
+        Assert.False(full.RootElement.TryGetProperty("playback_diagnostics", out _));
+        using var explicitNull = JsonDocument.Parse(DiagnosticExport.Compose("synthetic-app", "synthetic-engine", summary.RootElement, null, null, null));
+        Assert.False(explicitNull.RootElement.TryGetProperty("playback_diagnostics", out _));
     }
 
     [Theory]

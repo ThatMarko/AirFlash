@@ -162,5 +162,9 @@ public sealed class NowPlayingSessionTests
         await using var controller = TestSessionController.Create(new SessionTestEngine.Factory(connection), new SessionTestEngine.Audio(), log: lines.Enqueue, timing: Timing);
         await SessionTestEngine.StreamAsync(controller, connection);
         Assert.Contains("Receiver info: host 192.0.2.10; model AudioAccessory5,1; source_version 870.14.1", lines);
+        var peer = Assert.Single(controller.Snapshot.Diagnostics!.PeerInfo!);
+        Assert.Equal("192.0.2.10", peer.Text("host"));
+        Assert.Equal("AudioAccessory5,1", peer.Text("model"));
+        Assert.Equal("870.14.1", peer.Text("source_version"));
     }
 }

@@ -164,12 +164,48 @@ public sealed class IpcFailureTests
             var failed = await fault.Task.WaitAsync(Limit);
             Assert.Equal("host_error", failed.Diagnostics?.LastFault?.Code); Assert.Equal("desktop", failed.Diagnostics?.LastFault?.Channel);
             Assert.Equal(L.Get("The audio engine response timed out."), failed.Diagnostics?.LastFault?.Message);
+            Assert.Null(failed.Diagnostics?.LastFault?.ProcessExitCode);
             await audio.WhenRestoredAtLeastAsync(started.Restores + 2).WaitAsync(Limit);
             Assert.True(connection.Disposed); Assert.Contains("stop", connection.Commands);
             Assert.Equal(originalMute, audio.Muted); Assert.Equal(1, factory.OpenCount);
         }
         finally { await controller.StopAsync(); }
         Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+    }
+
+    [Fact]
+    public async Task Engine_eof_reports_host_error_with_process_exit_code()
+    {
+        const int code = unchecked((int)0xC0000374);
+        var connection = new Connection { ExitCode = code };
+        var factory = new Factory(connection);
+        var audio = new Audio(false);
+        await using var controller = TestSessionController.Create(factory, audio, timing: Timing);
+        var streaming = Signal();
+        var fault = new TaskCompletionSource<SessionSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += snapshot =>
+        {
+            if (snapshot.State == PlaybackState.Streaming) streaming.TrySetResult();
+            if (snapshot.State == PlaybackState.Error) fault.TrySetResult(snapshot);
+        };
+        var settings = Settings();
+        settings.ForceReconnect = false;
+        await controller.StartAsync(Receiver(), settings);
+        await connection.Starting.Task.WaitAsync(Limit);
+        connection.Current("streaming");
+        await streaming.Task.WaitAsync(Limit);
+        Assert.True(audio.Muted);
+        var restores = audio.Restores;
+        connection.EndOutput();
+        var failed = await fault.Task.WaitAsync(Limit);
+        var notice = failed.Diagnostics!.LastFault!;
+        Assert.Equal("host_error", notice.Code);
+        Assert.Equal("desktop", notice.Channel);
+        Assert.Equal(code, notice.ProcessExitCode);
+        Assert.Equal(L.Format("The audio engine exited with code {0} (0x{1}).", code, "C0000374"), notice.Message);
+        Assert.Null(notice.Retryable);
+        await audio.WhenRestoredAtLeastAsync(restores + 2).WaitAsync(Limit);
+        Assert.False(audio.Muted);
     }
 
     private static async Task AwaitPhaseAsync(Task phase, Task<SessionSnapshot> fault, string expected, TimeSpan? observationLimit = null)
@@ -384,12 +420,14 @@ public sealed class IpcFailureTests
         public int OpenCount;
         public IEngineConnection Open() { Interlocked.Increment(ref OpenCount); return _connections.TryDequeue(out var connection) ? connection : throw new IOException("unexpected retry"); }
     }
-    private sealed class Connection(bool autoHello = true) : IEngineConnection
+    private sealed class Connection(bool autoHello = true) : IEngineConnection, IEngineProcessExit
     {
         private readonly Channel<string> _events = Channel.CreateUnbounded<string>();
         public readonly ConcurrentQueue<string> Commands = new();
         public readonly TaskCompletionSource Started = Signal(), Starting = Signal(), Reading = Signal();
         public bool Disposed;
+        public int? ExitCode { get; init; }
+        public void EndOutput() => _events.Writer.TryComplete();
         private string _session = "";
         private int _reads;
         public Action<int>? ReadStarted { get; set; }
