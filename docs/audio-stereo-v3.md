@@ -67,15 +67,18 @@ schema v3 新增 `software_groups`，接收端选项增加 `codec`、`sample_rat
 
 ```json
 {
-  "schema_version": 4,
+  "schema_version": 5,
   "software_groups": [{
     "id": "software:0123456789abcdef0123456789abcdef",
     "name": "Office",
+    "group_mode": "software_stereo",
     "left_id": "aabbccddee01",
     "right_id": "aabbccddee02",
     "sample_rate": "48000",
     "left_offset_ms": -80,
-    "right_offset_ms": 25
+    "right_offset_ms": 25,
+    "members": [],
+    "mixed_invariant_version": 5
   }],
   "receivers": {
     "aabbccddee01": {"codec": "alac", "transport": "auto", "timing": "auto"},
@@ -83,6 +86,9 @@ schema v3 新增 `software_groups`，接收端选项增加 `codec`、`sample_rat
   }
 }
 ```
+
+多房间组使用 `"group_mode": "multi_room"`，成员列表写在 `members`（每项为
+`{"receiver_id": "...", "offset_ms": 0}`），同样携带 `mixed_invariant_version`。
 
 原生 IPC 仍为 v1，先 `hello` 检查 `receiver_profiles`、`software_stereo`、`continuity`、
 `buffered_audio`、`member_volume`、`initial_volume`、`receiver_password` 能力。

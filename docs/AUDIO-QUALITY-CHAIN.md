@@ -120,9 +120,9 @@ uv run python -m scripts.audio_report compare original.wav C:/tmp/tap.wav
 
 `compare` reports whether every sample matched, the level difference, the
 per-octave difference and the null residual. Identical files print
-`identical: True` and a residual below -100 dB. The comparison excludes the
-first 5 ms and any slip window; if it does not, the dump is telling you
-something the telemetry is not.
+`identical: True` and a residual below -100 dB. `compare` does not trim the
+first 5 ms fade-in or slip windows, so trim those regions from both files
+before expecting exact identity there.
 
 ## 5. When iPhone → HomePod still sounds better
 
