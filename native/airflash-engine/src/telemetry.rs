@@ -1231,6 +1231,13 @@ impl Redactor {
                     end += 1;
                 }
                 let token: String = chars[i..end].iter().collect();
+                if let Some(assignment) = candidate_sensitive_assignment(&chars, &token, end) {
+                    out.extend(&chars[i..assignment.prefix_end]);
+                    out.push_str("[redacted]");
+                    out.extend(&chars[assignment.tail_start..assignment.tail_end]);
+                    i = assignment.consumed_end;
+                    continue;
+                }
                 out.push_str(&self.scrub_candidate(&token));
                 i = end;
                 continue;
@@ -1371,6 +1378,18 @@ fn canonical_ip(text: &str) -> Option<String> {
     if let Ok(ip) = text.parse::<std::net::IpAddr>() {
         return Some(format!("ip:{ip}"));
     }
+    if let Some((address, zone)) = text.split_once('%')
+        && !zone.is_empty()
+        && !zone.contains('%')
+        && !zone.starts_with('.')
+        && !zone.ends_with('.')
+        && zone.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+        })
+        && let Ok(ip) = address.parse::<std::net::Ipv6Addr>()
+    {
+        return Some(format!("ip:{ip}"));
+    }
     is_ipv4(text).then(|| format!("ip:{text}"))
 }
 
@@ -1507,11 +1526,15 @@ fn key_words(name: &str) -> Vec<String> {
 }
 
 fn sensitive_key(name: &str) -> bool {
-    const SENSITIVE: [&str; 15] = [
+    const SENSITIVE: [&str; 21] = [
         "secret",
         "secrets",
         "password",
         "passwd",
+        "pwd",
+        "passcode",
+        "pin",
+        "pincode",
         "passphrase",
         "token",
         "authorization",
@@ -1522,11 +1545,15 @@ fn sensitive_key(name: &str) -> bool {
         "accesskey",
         "sessionkey",
         "privatekey",
+        "pairingcode",
+        "setupcode",
         "cookie",
     ];
-    key_words(name)
-        .iter()
-        .any(|word| SENSITIVE.contains(&word.as_str()))
+    let words = key_words(name);
+    words.iter().any(|word| SENSITIVE.contains(&word.as_str()))
+        || words.windows(2).any(|pair| {
+            matches!(pair[0].as_str(), "pairing" | "setup") && pair[1].as_str() == "code"
+        })
 }
 
 fn is_identity_key(key: &str) -> bool {
@@ -1608,18 +1635,58 @@ struct Assignment {
     consumed_end: usize,
 }
 
+fn candidate_sensitive_assignment(
+    chars: &[char],
+    token: &str,
+    end: usize,
+) -> Option<Assignment> {
+    if let Some(key) = token.strip_suffix(':') {
+        let component = key.rsplit('.').next().unwrap_or(key);
+        if !key.is_empty()
+            && sensitive_key(component)
+            && let Some(assignment) = assignment_value(chars, end)
+        {
+            return Some(assignment);
+        }
+    }
+    for (offset, _) in token.match_indices(':') {
+        let key = &token[..offset];
+        if key.is_empty() {
+            continue;
+        }
+        let component = key.rsplit('.').next().unwrap_or(key);
+        if !sensitive_key(component) {
+            continue;
+        }
+        let value_start = end - token.len() + offset + 1;
+        if let Some(assignment) = assignment_value(chars, value_start) {
+            return Some(assignment);
+        }
+    }
+    if !token.ends_with(':') {
+        let component = token.rsplit('.').next().unwrap_or(token);
+        if sensitive_key(component) {
+            return sensitive_assignment(chars, end);
+        }
+    }
+    None
+}
+
 fn sensitive_assignment(chars: &[char], key_end: usize) -> Option<Assignment> {
     let mut i = key_end;
     if i < chars.len() && matches!(chars[i], '"' | '\'') {
         i += 1;
     }
-    while i < chars.len() && chars[i] == ' ' {
+    while i < chars.len() && chars[i].is_whitespace() {
         i += 1;
     }
     if i >= chars.len() || !matches!(chars[i], '=' | ':') {
         return None;
     }
-    i += 1;
+    assignment_value(chars, i + 1)
+}
+
+fn assignment_value(chars: &[char], mut i: usize) -> Option<Assignment> {
     while i < chars.len() && chars[i].is_whitespace() {
         i += 1;
     }
@@ -1912,6 +1979,144 @@ mod tests {
         assert!(detail.contains("]:7000"), "{detail}");
         assert!(detail.contains("mac host-") && detail.ends_with('.'), "{detail}");
         assert!(detail.contains(" peer "), "{detail}");
+    }
+
+    #[test]
+    fn scoped_ipv6_addresses_are_redacted_in_text_and_errors() {
+        let raw = json!({
+            "host": "fe80::1234%12",
+            "message": "connect fe80::1234%12 failed",
+            "error": "connect [fe80::1234%12]:7000 while linking fe80::1234%12.",
+            "detail": "rtsp://[fe80::1234%12]:7000/stream and fe80::1234%12:7000",
+        });
+        let once = redact(&raw);
+        let twice = redact(&raw);
+        assert_eq!(once, twice);
+        let text = once.to_string();
+        for forbidden in ["fe80::1234", "%12"] {
+            assert!(!text.contains(forbidden), "{text}");
+        }
+        let host = once["host"].as_str().unwrap();
+        assert!(host.starts_with("host-"), "{host}");
+        let message = once["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("connect {host} failed")),
+            "{message}"
+        );
+        let error = once["error"].as_str().unwrap();
+        assert!(error.contains(&format!("[{host}]:7000")), "{error}");
+        assert!(error.contains(&format!("linking {host}.")), "{error}");
+        let detail = once["detail"].as_str().unwrap();
+        assert!(
+            detail.contains(&format!("rtsp://{host}:7000/stream")),
+            "{detail}"
+        );
+        assert!(
+            detail.contains(&format!("and {host}:7000")),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn redaction_scrubs_pin_passcode_pwd_and_compound_pairing_keys() {
+        let raw = json!({
+            "pin": "1234",
+            "passcode": "5678",
+            "pwd": "pwd-secret",
+            "pairingCode": "2468",
+            "pairing_code": "1357",
+            "setupCode": "9753",
+            "nested": {"clientSecret": "s3cr3t", "safe": "kept"},
+        });
+        let redacted = redact(&raw);
+        let twice = redact(&raw);
+        assert_eq!(redacted, twice);
+        for key in [
+            "pin",
+            "passcode",
+            "pwd",
+            "pairingCode",
+            "pairing_code",
+            "setupCode",
+        ] {
+            assert_eq!(redacted[key], json!("[redacted]"), "{key}");
+        }
+        assert_eq!(redacted["nested"]["clientSecret"], json!("[redacted]"));
+        assert_eq!(redacted["nested"]["safe"], json!("kept"));
+        assert_eq!(
+            redacted.as_object().unwrap().len(),
+            raw.as_object().unwrap().len()
+        );
+        assert_eq!(
+            redacted["nested"].as_object().unwrap().len(),
+            raw["nested"].as_object().unwrap().len()
+        );
+        let text = redacted.to_string();
+        for secret in [
+            "1234",
+            "5678",
+            "pwd-secret",
+            "2468",
+            "1357",
+            "9753",
+            "s3cr3t",
+        ] {
+            assert!(!text.contains(&format!("\"{secret}\"")), "{text}");
+        }
+    }
+
+    #[test]
+    fn redaction_scrubs_sensitive_assignments_in_prefixed_candidates_and_json_text() {
+        let raw = json!({
+            "message": "foo.access_token=secret-value and pairingCode=1234 and pin = 2468 and {\"pin\":\"1357\"} and foo.refresh_token:refresh-secret",
+            "error": "token \t : secret-with-tab pwd\n=\tpwd-value foo.access_token: secret-after-colon",
+        });
+        let redacted = redact(&raw);
+        let twice = redact(&raw);
+        assert_eq!(redacted, twice);
+        let message = redacted["message"].as_str().unwrap();
+        for forbidden in [
+            "secret-value",
+            "1234",
+            "2468",
+            "1357",
+            "refresh-secret",
+        ] {
+            assert!(!message.contains(forbidden), "{message}");
+        }
+        assert!(
+            message.contains("foo.access_token=[redacted]"),
+            "{message}"
+        );
+        assert!(message.contains("pairingCode=[redacted]"), "{message}");
+        assert!(message.contains("pin = [redacted]"), "{message}");
+        assert!(
+            message.contains("{\"pin\":\"[redacted]\"}"),
+            "{message}"
+        );
+        assert!(
+            message.contains("foo.refresh_token:[redacted]"),
+            "{message}"
+        );
+        assert!(message.contains(" and "), "{message}");
+        let error = redacted["error"].as_str().unwrap();
+        for forbidden in [
+            "secret-with-tab",
+            "pwd-value",
+            "secret-after-colon",
+        ] {
+            assert!(!error.contains(forbidden), "{error}");
+        }
+        assert!(error.contains("token \t : [redacted]"), "{error}");
+        assert!(error.contains("pwd\n=\t[redacted]"), "{error}");
+        assert!(
+            error.contains("foo.access_token: [redacted]"),
+            "{error}"
+        );
+        assert_eq!(
+            redacted.as_object().unwrap().len(),
+            raw.as_object().unwrap().len()
+        );
     }
 
     #[test]

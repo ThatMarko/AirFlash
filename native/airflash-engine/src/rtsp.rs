@@ -238,6 +238,15 @@ impl Connection {
         bytes: &[u8],
         stop: Option<&Cancellation>,
     ) -> Result<()> {
+        let deadline = Instant::now() + self.timeout;
+        self.write_cancellable_until(bytes, stop, deadline)
+    }
+    fn write_cancellable_until(
+        &mut self,
+        bytes: &[u8],
+        stop: Option<&Cancellation>,
+        deadline: Instant,
+    ) -> Result<()> {
         self.check_stop(stop)?;
         if self.poisoned {
             return Err(WireError::Poisoned.into());
@@ -253,7 +262,6 @@ impl Connection {
             None => bytes.to_vec(),
         };
         let encrypted = self.tx.is_some();
-        let deadline = Instant::now() + self.timeout;
         let mut offset = 0;
         let result = loop {
             if offset >= encoded.len() {
@@ -450,14 +458,14 @@ impl Connection {
     ) -> Result<()> {
         self.begin_request_cancellable(method, path, headers, body, None)
     }
-    pub(crate) fn begin_request_cancellable(
+    fn encode_request(
         &mut self,
         method: &str,
         path: &str,
         headers: &[(&str, String)],
         body: &[u8],
         stop: Option<&Cancellation>,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         self.check_stop(stop)?;
         self.cseq = self.cseq.checked_add(1).context("CSeq exhausted")?;
         let protocol = if path.starts_with("/pair-") {
@@ -477,7 +485,30 @@ impl Connection {
         req.push_str("\r\n");
         let mut bytes = req.into_bytes();
         bytes.extend(body);
+        Ok(bytes)
+    }
+    pub(crate) fn begin_request_cancellable(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        stop: Option<&Cancellation>,
+    ) -> Result<()> {
+        let bytes = self.encode_request(method, path, headers, body, stop)?;
         self.write_cancellable(&bytes, stop)
+    }
+    fn begin_request_cancellable_until(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        stop: Option<&Cancellation>,
+        deadline: Instant,
+    ) -> Result<()> {
+        let bytes = self.encode_request(method, path, headers, body, stop)?;
+        self.write_cancellable_until(&bytes, stop, deadline)
     }
     pub fn stale_response(&self, response: &Message) -> bool {
         response
@@ -510,8 +541,19 @@ impl Connection {
         body: &[u8],
         cancellation: Option<&Cancellation>,
     ) -> Result<Message> {
-        self.begin_request_cancellable(method, path, headers, body, cancellation)?;
         let deadline = Instant::now() + self.timeout;
+        self.request_cancellable_until(method, path, headers, body, cancellation, deadline)
+    }
+    fn request_cancellable_until(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(&str, String)],
+        body: &[u8],
+        cancellation: Option<&Cancellation>,
+        deadline: Instant,
+    ) -> Result<Message> {
+        self.begin_request_cancellable_until(method, path, headers, body, cancellation, deadline)?;
         let response = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let response = self
@@ -696,5 +738,63 @@ mod tests {
                 .unwrap(),
             7
         );
+    }
+
+    fn draining_server() -> (SocketAddr, JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match socket.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        });
+        (addr, server)
+    }
+
+    #[test]
+    fn zero_request_timeout_reports_structured_write_timeout() {
+        let (addr, server) = draining_server();
+        let mut connection = Connection::connect(addr, Cancellation::default()).unwrap();
+        connection.set_timeout(Duration::ZERO).unwrap();
+        let error = connection.request("GET", "/info", &[], &[]).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<WireError>(),
+            Some(WireError::WriteTimeout)
+        ));
+        drop(connection);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn explicit_request_deadline_bounds_write_and_read_together() {
+        let (addr, server) = draining_server();
+        let mut connection = Connection::connect(addr, Cancellation::default()).unwrap();
+        let started = Instant::now();
+        let error = connection
+            .request_cancellable_until(
+                "GET",
+                "/info",
+                &[],
+                &[],
+                None,
+                Instant::now() + Duration::from_millis(50),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<WireError>(),
+            Some(WireError::ReadTimeout)
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(connection);
+        server.join().unwrap();
     }
 }

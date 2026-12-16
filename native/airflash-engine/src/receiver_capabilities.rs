@@ -205,7 +205,9 @@ fn map_capability_error(host: std::net::IpAddr, error: anyhow::Error) -> anyhow:
     if let Some(wire) = error.downcast_ref::<WireError>() {
         match wire {
             WireError::Cancelled => return capability_cancelled().into(),
-            WireError::ReadTimeout => return capability_timeout(host).into(),
+            WireError::ReadTimeout | WireError::WriteTimeout => {
+                return capability_timeout(host).into();
+            }
             _ => {}
         }
     }
@@ -733,5 +735,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn capability_error_mapping_classifies_write_timeout_as_structured_timeout() {
+        let host: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let mapped = map_capability_error(host, WireError::WriteTimeout.into());
+        let fault = mapped.downcast_ref::<Fault>().unwrap();
+        assert_eq!(fault.host, "127.0.0.1");
+        assert_eq!(fault.channel, "setup");
+        assert_eq!(fault.code, "read_timeout");
+        assert!(fault.retryable);
+        assert_eq!(fault.message, "receiver capability query timed out");
+    }
+
+    #[test]
+    fn zero_and_tiny_query_deadlines_return_structured_timeouts() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        for window in [Duration::ZERO, Duration::from_millis(1)] {
+            let started = Instant::now();
+            let error = match query_group_until(
+                &[capability_peer(address)],
+                Cancellation::default(),
+                Instant::now() + window,
+            ) {
+                Ok(_) => panic!("deadline {window:?} must time out"),
+                Err(error) => error,
+            };
+            let fault = error.downcast_ref::<Fault>().unwrap();
+            assert_eq!(fault.host, address.ip().to_string());
+            assert_eq!(fault.channel, "setup");
+            assert_eq!(fault.code, "read_timeout");
+            assert!(fault.retryable);
+            assert_eq!(fault.message, "receiver capability query timed out");
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+        drop(listener);
     }
 }

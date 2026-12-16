@@ -63,10 +63,12 @@ struct CapabilityQuery {
     id: String,
     session: String,
     cancel: Cancellation,
+    gate: std::sync::Arc<std::sync::Mutex<bool>>,
     worker: Option<JoinHandle<()>>,
 }
 impl Drop for CapabilityQuery {
     fn drop(&mut self) {
+        cancel_capability_gate(&self.gate);
         self.cancel.cancel();
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
@@ -78,6 +80,27 @@ impl Drop for CapabilityQuery {
             );
         }
     }
+}
+fn cancel_capability_gate(gate: &std::sync::Mutex<bool>) {
+    *gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+}
+fn emit_capability_event(
+    gate: &std::sync::Mutex<bool>,
+    build: impl FnOnce() -> Value,
+    send: impl FnOnce(Value),
+) {
+    let guard = gate
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let event = if *guard {
+        capability_cancelled_event()
+    } else {
+        build()
+    };
+    send(event);
+    drop(guard);
 }
 fn prune_capability_queries(queries: &mut Vec<CapabilityQuery>) {
     let mut index = 0;
@@ -364,28 +387,32 @@ fn main() {
                 let worker_session = session.clone();
                 let cancel = Cancellation::default();
                 let worker_cancel = cancel.clone();
+                let gate = std::sync::Arc::new(std::sync::Mutex::new(false));
+                let worker_gate = gate.clone();
                 match thread::Builder::new()
                     .name("airplay-capabilities".into())
                     .spawn(move || {
-                        let event = match airflash_engine::receiver_capabilities::query_group(
+                        let result = airflash_engine::receiver_capabilities::query_group(
                             &peers,
-                            worker_cancel.clone(),
-                        ) {
-                            Ok(_) if worker_cancel.is_cancelled() => {
-                                capability_cancelled_event()
-                            }
-                            Ok(members) => {
-                                json!({"event":"receiver_capabilities","members":members})
-                            }
-                            Err(error) => airflash_engine::transport::error_event(&error),
-                        };
-                        send(&worker_id, &worker_session, event);
+                            worker_cancel,
+                        );
+                        emit_capability_event(
+                            worker_gate.as_ref(),
+                            move || match result {
+                                Ok(members) => {
+                                    json!({"event":"receiver_capabilities","members":members})
+                                }
+                                Err(error) => airflash_engine::transport::error_event(&error),
+                            },
+                            |event| send(&worker_id, &worker_session, event),
+                        );
                     }) {
                     Ok(worker) => {
                         capability_queries.push(CapabilityQuery {
                             id,
                             session,
                             cancel,
+                            gate,
                             worker: Some(worker),
                         });
                     }
@@ -798,6 +825,82 @@ mod tests {
             standby: airflash_engine::standby::Control::default(),
             equalizer: Some((Control::new(Settings::default(), rate).unwrap(), rate)),
         }
+    }
+
+    #[test]
+    fn delayed_capability_worker_emits_cancelled_when_cancellation_wins_the_gate() {
+        use std::sync::{Arc, Mutex, mpsc};
+        let gate = Arc::new(Mutex::new(false));
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (events_tx, events_rx) = mpsc::channel::<Value>();
+        let worker_gate = gate.clone();
+        let worker = thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            emit_capability_event(
+                worker_gate.as_ref(),
+                || json!({"event":"receiver_capabilities","members":[]}),
+                |event| events_tx.send(event).unwrap(),
+            );
+        });
+        ready_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        cancel_capability_gate(gate.as_ref());
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        let event = events_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(event["event"], "error");
+        assert_eq!(event["code"], "cancelled");
+        assert_eq!(event["retryable"], false);
+        assert_eq!(event["message"], "receiver capability query cancelled");
+        assert!(events_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn capability_emission_holds_the_gate_through_send() {
+        use std::sync::{Arc, Mutex, TryLockError, mpsc};
+        let gate = Arc::new(Mutex::new(false));
+        let (started_tx, started_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (events_tx, events_rx) = mpsc::channel::<Value>();
+        let worker_gate = gate.clone();
+        let worker = thread::spawn(move || {
+            emit_capability_event(
+                worker_gate.as_ref(),
+                || json!({"event":"receiver_capabilities","members":[]}),
+                |event| {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    events_tx.send(event).unwrap();
+                },
+            );
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert!(matches!(gate.try_lock(), Err(TryLockError::WouldBlock)));
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        let event = events_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(event["event"], "receiver_capabilities");
+        cancel_capability_gate(gate.as_ref());
+        let (cancelled_tx, cancelled_rx) = mpsc::channel::<Value>();
+        emit_capability_event(
+            gate.as_ref(),
+            || json!({"event":"receiver_capabilities","members":[]}),
+            |event| cancelled_tx.send(event).unwrap(),
+        );
+        let cancelled = cancelled_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(cancelled["event"], "error");
+        assert_eq!(cancelled["code"], "cancelled");
     }
 
     #[test]
