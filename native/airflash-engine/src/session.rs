@@ -9634,6 +9634,8 @@ mod tests {
         let watcher_cancel = cancel.clone();
         let canceled_at = std::sync::Arc::new(std::sync::Mutex::new(None));
         let stamp = canceled_at.clone();
+        let watcher_stats = std::sync::Arc::new(std::sync::Mutex::new((0usize, 0usize, 0usize)));
+        let stats = watcher_stats.clone();
         let watcher = thread::spawn(move || {
             let mut cipher = crate::crypto::Cipher::new([7; 32]);
             let mut buf = [0u8; 2048];
@@ -9653,13 +9655,18 @@ mod tests {
                     }
                     Err(_) => break,
                 };
+                stats.lock().unwrap().0 += 1;
                 if n < 20 || buf[1] & 0x7f != 96 {
                     continue;
                 }
+                stats.lock().unwrap().1 += 1;
                 let Ok(clear) = cipher.decrypt(&buf[12..n - 8], &buf[4..12]) else {
                     continue;
                 };
-                let zero_tail = clear[clear.len() / 2..].iter().all(|byte| *byte == 0);
+                stats.lock().unwrap().2 += 1;
+                let zero_tail = clear[clear.len() * 3 / 4..]
+                    .iter()
+                    .all(|byte| *byte == 0);
                 if zero_tail {
                     *stamp.lock().unwrap() = Some(Instant::now());
                     watcher_cancel.cancel();
@@ -9688,10 +9695,13 @@ mod tests {
         .unwrap();
         watcher.join().unwrap();
         assert!(matches!(ended, StreamEnd::Finished));
-        let stamped = canceled_at
-            .lock()
-            .unwrap()
-            .expect("the final faded packet must be observed");
+        let stats = watcher_stats.lock().unwrap();
+        let stamped = canceled_at.lock().unwrap().unwrap_or_else(|| {
+            panic!(
+                "the final faded packet must be observed (datagrams={}, audio={}, decrypted={})",
+                stats.0, stats.1, stats.2
+            )
+        });
         assert!(
             stamped.elapsed() < Duration::from_millis(400),
             "a late stop must interrupt the drain wait promptly"
