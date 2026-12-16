@@ -133,6 +133,48 @@ public sealed class SoftwareStereoTests
         ReceiverCatalog.ApplyMigrations(settings, new Dictionary<string,string> { ["old"] = "new" }); Assert.Equal("new", settings.SoftwareGroups[0].LeftId); Assert.Equal("alac", settings.Options("new").Codec); Assert.Equal("48000", settings.Options("new").SampleRate); Assert.Equal("ntp", settings.Options("new").Timing);
     }
     [Fact]
+    public void RemoveReceiverSplitsStereoTrimsMultiRoomAndPreservesOptions()
+    {
+        var settings = new AppSettings();
+        var stereo = new SoftwareStereoGroup { Id = "software:stereo", Name = "Stereo", LeftId = "manual", RightId = "b" };
+        var two = new SoftwareStereoGroup
+        {
+            Id = "software:two", Name = "Two", GroupMode = "multi_room",
+            Members = [new() { ReceiverId = "manual", OffsetMs = -10 }, new() { ReceiverId = "c", OffsetMs = 20 }]
+        };
+        var three = new SoftwareStereoGroup
+        {
+            Id = "software:three", Name = "Three", GroupMode = "multi_room",
+            Members = [new() { ReceiverId = "manual", OffsetMs = 0 }, new() { ReceiverId = "d", OffsetMs = -25 }, new() { ReceiverId = "e", OffsetMs = 50 }]
+        };
+        var unrelated = new SoftwareStereoGroup { Id = "software:unrelated", Name = "Other", LeftId = "f", RightId = "g" };
+        settings.SoftwareGroups.Add(stereo); settings.SoftwareGroups.Add(two); settings.SoftwareGroups.Add(three); settings.SoftwareGroups.Add(unrelated);
+        settings.Options(stereo.Id).Codec = "alac"; settings.Options(two.Id).Codec = "alac"; settings.Options(three.Id).SampleRate = "48000";
+        settings.Options("manual").Volume = 42; settings.Options("b").Volume = 31;
+        settings.Options("c").Volume = 17; settings.Options("d").Volume = 22; settings.Options("e").Volume = 23;
+
+        SoftwareStereo.RemoveReceiver(settings, "manual");
+
+        Assert.DoesNotContain(settings.SoftwareGroups, group => group.Id is "software:stereo" or "software:two");
+        Assert.False(settings.Receivers.ContainsKey(stereo.Id));
+        Assert.False(settings.Receivers.ContainsKey(two.Id));
+        Assert.Equal(42, settings.ReadOptions("manual").Volume);
+        Assert.Equal(31, settings.ReadOptions("b").Volume);
+        Assert.Equal(17, settings.ReadOptions("c").Volume);
+        var trimmed = settings.SoftwareGroups.Single(group => group.Id == three.Id);
+        Assert.Equal(new[] { "d", "e" }, trimmed.Members.Select(member => member.ReceiverId));
+        Assert.Equal(new[] { -25, 50 }, trimmed.Members.Select(member => member.OffsetMs));
+        Assert.Equal("48000", settings.ReadOptions(three.Id).SampleRate);
+        Assert.Contains(settings.SoftwareGroups, group => group.Id == unrelated.Id);
+        Assert.Equal("g", unrelated.RightId);
+        Assert.Null(settings.Validate());
+
+        var before = settings.SoftwareGroups.Select(group => group.Id).ToArray();
+        SoftwareStereo.RemoveReceiver(settings, "missing-id");
+        Assert.Equal(before, settings.SoftwareGroups.Select(group => group.Id));
+        Assert.Null(settings.Validate());
+    }
+    [Fact]
     public void CapabilityHandshakeRejectsAnOlderEngineBeforeSendingNewParameters()
     {
         Assert.Throws<IOException>(() => EngineHandshake.RequireStreamingCapabilities(System.Text.Json.JsonSerializer.SerializeToElement(new { version = 1, @event = "hello", capabilities = new[] { "continuity" } })));

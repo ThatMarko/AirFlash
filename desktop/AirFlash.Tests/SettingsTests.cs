@@ -35,7 +35,7 @@ public sealed class SettingsTests
             LatencyMode = "custom", CustomBufferMs = 650, StandbyEnabled = true,
             StandbySilenceSeconds = 22, CaptureMode = "endpoint", CaptureEndpoint = "b",
             MasterVolume = 41, LastReceiverId = "a", DiscoveryInterfaceId = "01db7c77-1016-49cb-8f5c-f5c194425d15",
-            BitExactPassthrough = false,
+            BitExactPassthrough = false, UseSoftwareRendering = true,
             Extra = new() { ["future_option"] = JsonSerializer.SerializeToElement(new { enabled = true }) }
         };
         source.Options("a").Volume = 52; source.Options("a").LastVolume = 63; source.Options("a").Hidden = true;
@@ -46,6 +46,7 @@ public sealed class SettingsTests
         Assert.Same(options, target.Options("a")); Assert.Same(manual, target.ManualReceivers);
         Assert.False(target.CheckUpdatesOnStartup);
         Assert.False(target.BitExactPassthrough);
+        Assert.True(target.UseSoftwareRendering);
         Assert.False(target.Receivers.ContainsKey("removed")); Assert.True(SettingsMerge.Equal(source, target));
         source.Options("a").Volume = 99; source.Extra.Clear();
         Assert.Equal(52, target.Options("a").Volume); Assert.Equal(63, target.Options("a").LastVolume); Assert.True(target.Extra!.ContainsKey("future_option"));
@@ -82,7 +83,7 @@ public sealed class SettingsTests
         var settings = JsonSerializer.Deserialize<AppSettings>("""{"show_wider_volume":true,"show_streaming_modes":false,"show_master_control":false,"ui_language":"zh"}""", AppSettings.JsonOptions)!;
         Assert.False(settings.ShowWiderVolume);
         Assert.True(settings.ShowStreamingModes);
-        Assert.True(settings.ShowMasterControl);
+        Assert.False(settings.ShowMasterControl);
         Assert.Equal("zh", settings.Clone().UiLanguage);
         Assert.Null(settings.Validate());
         settings.UiLanguage = "invalid";
@@ -113,8 +114,57 @@ public sealed class SettingsTests
         Assert.False(settings.AutoConnectOnDiscover);
         Assert.False(settings.ForceReconnect);
         Assert.Equal(5, settings.MaxReconnectAttempts);
+        Assert.False(settings.UseSoftwareRendering);
+        Assert.Equal(5, AppSettings.CurrentSchemaVersion);
         Assert.Equal("system", settings.UiLanguage);
         Assert.Equal("system", settings.Theme);
+        Assert.Null(settings.Validate());
+    }
+    [Fact]
+    public void ShowMasterControlRoundTripsAndDefaultsTrue()
+    {
+        var legacy = JsonSerializer.Deserialize<AppSettings>("""{"schema_version":5}""", AppSettings.JsonOptions)!;
+        Assert.True(legacy.ShowMasterControl);
+        Assert.Null(legacy.Validate());
+        var legacyFalse = JsonSerializer.Deserialize<AppSettings>("""{"schema_version":5,"show_master_control":false}""", AppSettings.JsonOptions)!;
+        Assert.False(legacyFalse.ShowMasterControl);
+        Assert.False(legacyFalse.Clone().ShowMasterControl);
+        var settings = new AppSettings { MasterVolume = 40, ShowMasterControl = false };
+        Assert.Null(settings.Validate());
+        Assert.Equal(40, settings.MasterVolume);
+        Assert.Equal(0.4, settings.Gain("a"));
+        var json = JsonSerializer.Serialize(settings, AppSettings.JsonOptions);
+        Assert.Contains("\"show_master_control\": false", json);
+        Assert.False(JsonSerializer.Deserialize<AppSettings>(json, AppSettings.JsonOptions)!.ShowMasterControl);
+        var copy = new AppSettings();
+        copy.CopyFrom(settings);
+        Assert.False(copy.ShowMasterControl);
+        var baseline = new AppSettings();
+        var draft = baseline.Clone(); draft.ShowMasterControl = false;
+        var current = baseline.Clone(); current.MasterVolume = 30;
+        var merged = SettingsMerge.Merge(baseline, draft, current);
+        Assert.False(merged.ShowMasterControl);
+        Assert.Equal(30, merged.MasterVolume);
+        Assert.Equal(0.3, merged.Gain("a"));
+        settings.ShowMasterControl = true;
+        Assert.Contains("\"show_master_control\": true", JsonSerializer.Serialize(settings, AppSettings.JsonOptions));
+        Assert.True(settings.Clone().ShowMasterControl);
+        Assert.Null(settings.Validate());
+    }
+    [Fact]
+    public void UseSoftwareRenderingDefaultsOffAndRoundTrips()
+    {
+        var settings = new AppSettings();
+        Assert.False(settings.UseSoftwareRendering);
+        Assert.Null(settings.Validate());
+        var existing = JsonSerializer.Deserialize<AppSettings>("""{"schema_version":5}""", AppSettings.JsonOptions)!;
+        Assert.False(existing.UseSoftwareRendering);
+        settings.UseSoftwareRendering = true;
+        Assert.True(settings.Clone().UseSoftwareRendering);
+        var copy = new AppSettings();
+        copy.CopyFrom(settings);
+        Assert.True(copy.UseSoftwareRendering);
+        Assert.Contains("\"use_software_rendering\": true", JsonSerializer.Serialize(settings, AppSettings.JsonOptions));
         Assert.Null(settings.Validate());
     }
     [Fact]

@@ -75,5 +75,29 @@ public static class SoftwareStereo
         return true;
     }
 
+    /// <summary>
+    /// Repairs saved software groups after a receiver is deleted: stereo groups
+    /// lose the pair, and multi-room groups drop the member and split when fewer
+    /// than two remain. Per-device options stay untouched.
+    /// </summary>
+    public static void RemoveReceiver(AppSettings settings, string receiverId)
+    {
+        foreach (var group in settings.SoftwareGroups.ToArray())
+        {
+            if (group.IsMultiRoom)
+            {
+                if (!group.Members.Any(member => member is not null && string.Equals(member.ReceiverId, receiverId, StringComparison.Ordinal))) continue;
+                foreach (var member in group.Members.Where(member => member is not null && string.Equals(member.ReceiverId, receiverId, StringComparison.Ordinal)).ToArray())
+                    group.Members.Remove(member);
+                if (group.Members.Count < 2) Split(settings, group.Id);
+            }
+            else if (string.Equals(group.LeftId, receiverId, StringComparison.Ordinal)
+                || string.Equals(group.RightId, receiverId, StringComparison.Ordinal))
+            {
+                Split(settings, group.Id);
+            }
+        }
+    }
+
     public static IReadOnlyList<Receiver> Candidates(IEnumerable<Receiver> catalog, bool multiRoom = false) => catalog.Where(r => r.IsGroup ? multiRoom && !r.IsSoftwareGroup && r.Online && r.Complete : r.StereoId.Length == 0).ToArray();
 }

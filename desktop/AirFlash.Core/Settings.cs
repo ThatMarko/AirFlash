@@ -115,7 +115,8 @@ public sealed class AppSettings : ObservableObject
     // Retired layout preferences always use the compact panel defaults.
     public bool ShowWiderVolume { get => false; set { } }
     public bool ShowStreamingModes { get => true; set { } }
-    public bool ShowMasterControl { get => true; set { } }
+    private bool _ShowMasterControl = true;
+    public bool ShowMasterControl { get => _ShowMasterControl; set => Set(ref _ShowMasterControl, value); }
     private string _UiLanguage = "system";
     public string UiLanguage { get => _UiLanguage; set => Set(ref _UiLanguage, value); }
     private string _Theme = "system";
@@ -153,6 +154,9 @@ public sealed class AppSettings : ObservableObject
     /// filtering it only costs high-frequency detail.
     /// </summary>
     public bool BitExactPassthrough { get => _BitExactPassthrough; set => Set(ref _BitExactPassthrough, value); }
+    private bool _UseSoftwareRendering = false;
+    /// <summary>Opt-in WPF software rendering, applied at the next startup.</summary>
+    public bool UseSoftwareRendering { get => _UseSoftwareRendering; set => Set(ref _UseSoftwareRendering, value); }
     public string? LastReceiverId { get; set; }
     public Dictionary<string, ReceiverOptions> Receivers { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, string> ReceiverAliases { get; set; } = new(StringComparer.Ordinal);
@@ -250,6 +254,7 @@ public sealed class AppSettings : ObservableObject
         StartAtLogin = source.StartAtLogin; CheckUpdatesOnStartup = source.CheckUpdatesOnStartup; MuteWhileStreaming = source.MuteWhileStreaming;
         AutoConnectOnDiscover = source.AutoConnectOnDiscover; ForceReconnect = source.ForceReconnect;
         MaxReconnectAttempts = source.MaxReconnectAttempts; UiLanguage = source.UiLanguage; Theme = source.Theme;
+        ShowMasterControl = source.ShowMasterControl;
         DiscoveryInterfaceId = source.DiscoveryInterfaceId;
         Equalizer.CopyFrom(source.Equalizer);
         LatencyMode = source.LatencyMode; CustomBufferMs = source.CustomBufferMs; ForceLatency = source.ForceLatency;
@@ -257,7 +262,7 @@ public sealed class AppSettings : ObservableObject
         CaptureMode = source.CaptureMode; CaptureEndpoint = source.CaptureEndpoint;
         CaptureApplicationPath = source.CaptureApplicationPath; CaptureApplicationInstance = source.CaptureApplicationInstance;
         MasterVolume = source.MasterVolume; LastReceiverId = source.LastReceiverId;
-        BitExactPassthrough = source.BitExactPassthrough;
+        BitExactPassthrough = source.BitExactPassthrough; UseSoftwareRendering = source.UseSoftwareRendering;
         Extra = source.Extra?.ToDictionary(p => p.Key, p => p.Value.Clone());
         ReceiverAliases = new(source.ReceiverAliases, StringComparer.Ordinal);
         foreach (var group in SoftwareGroups.Where(g => source.SoftwareGroups.All(s => s.Id != g.Id)).ToArray()) SoftwareGroups.Remove(group);
