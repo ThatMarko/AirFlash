@@ -1207,6 +1207,8 @@ struct Pipeline {
     slips: u64,
     started: Instant,
     slow_chunks: u32,
+    /// Clamped correction (ppm) applied by the previous pump chunk.
+    applied_correction_ppm: f64,
 }
 impl Pipeline {
     fn new(stream_rate: u32, format: Format, bit_exact: bool) -> Result<Self> {
@@ -1228,6 +1230,7 @@ impl Pipeline {
             slips: 0,
             started: Instant::now(),
             slow_chunks: 0,
+            applied_correction_ppm: 0.0,
         })
     }
     /// Rubato's own safe cutoff for a 256-tap sinc is 0.947, which keeps the
@@ -1257,6 +1260,7 @@ impl Pipeline {
         self.debt = 0.0;
         self.slow_chunks = 0;
         self.started = Instant::now();
+        self.applied_correction_ppm = 0.0;
     }
     /// Copy the chunk and return the output range that still needs dither.
     fn direct_chunk(
@@ -1351,7 +1355,11 @@ impl Pipeline {
             // Positive ratio change produces more frames, which drains the
             // deficit; both controllers already speak that sign.
             let correction = ((queue_ppm + servo_ppm) / 1e6).clamp(-0.0005, 0.0005);
-            drift.lock().unwrap().observe(now, have as f64);
+            drift
+                .lock()
+                .unwrap()
+                .observe_with_correction(now, have as f64, self.applied_correction_ppm);
+            self.applied_correction_ppm = correction * 1_000_000.0;
             if let Some(resampler) = &mut self.resampler {
                 resampler.set_resample_ratio_relative(1.0 + correction, true)?;
                 let output = resampler.process(&input, None)?;
@@ -1481,10 +1489,17 @@ fn hermite(input: &[Vec<f32>], index: usize, frac: f32) -> [f32; 2] {
     sample.map(|value| value.clamp(-1.0, 1.0))
 }
 
-fn clear_pipeline(pipeline: &mut Pipeline, mixer: Option<&mut Mixer>) {
+fn clear_pipeline(
+    pipeline: &mut Pipeline,
+    mixer: Option<&mut Mixer>,
+    drift: Option<&Arc<Mutex<crate::servo::DriftEstimator>>>,
+) {
     pipeline.reset();
     if let Some(mixer) = mixer {
         mixer.reset();
+    }
+    if let Some(drift) = drift {
+        drift.lock().unwrap().reset();
     }
 }
 
@@ -1556,7 +1571,7 @@ fn drain_single(
             if continues_previous(binding.last_end, position) {
                 state.lock().unwrap().metrics.discontinuities_ignored += 1;
             } else {
-                clear_pipeline(pipeline, None);
+                clear_pipeline(pipeline, None, Some(drift));
                 mark_discontinuity(state);
             }
         }
@@ -1640,7 +1655,7 @@ fn drain_multi(
                 if continues_previous(binding.last_end, position) {
                     state.lock().unwrap().metrics.discontinuities_ignored += 1;
                 } else {
-                    clear_pipeline(pipeline, Some(&mut *mixer));
+                    clear_pipeline(pipeline, Some(&mut *mixer), Some(drift));
                     mark_discontinuity(state);
                 }
             }
@@ -1816,7 +1831,7 @@ fn capture(
         let silent_ms = now.saturating_duration_since(last_packet).as_millis();
         // Rebind, not a queue flush: drop the old streams, keep the samples that
         // were already encoded and only reset the resampler input.
-        clear_pipeline(&mut pipeline, Some(&mut mixer));
+        clear_pipeline(&mut pipeline, Some(&mut mixer), Some(drift));
         {
             let mut s = state.lock().unwrap();
             s.note_rebind(reason);
@@ -3411,7 +3426,7 @@ pub(crate) mod tests {
             let mut mixer = Mixer::new(rate);
             let input = direct((rate / 100) as usize);
             assert_eq!(pipeline.direct_chunk(&input, 0.0).1.is_empty(), old_pcm16);
-            clear_pipeline(&mut pipeline, Some(&mut mixer));
+            clear_pipeline(&mut pipeline, Some(&mut mixer), None);
             rebind_pipeline(&mut pipeline, &mut mixer, format(!old_pcm16), true).unwrap();
             let (frames, dither) = pipeline.direct_chunk(&input, 0.0);
             let source = source_with(rate, crate::equalizer::Settings::default());
@@ -3493,5 +3508,97 @@ pub(crate) mod tests {
             float.resampler.is_none() && !float.source_is_pcm16,
             "a float capture is copied but cannot be bit-exact"
         );
+    }
+
+    #[test]
+    fn clearing_the_pipeline_resets_drift_and_applied_correction() {
+        for rate in [44_100, 48_000] {
+            let format = Format {
+                tag: 1,
+                channels: 2,
+                bits: 16,
+                rate,
+            };
+            let mut pipeline = Pipeline::new(rate, format, true).unwrap();
+            pipeline.applied_correction_ppm = 250.0;
+            let drift = Arc::new(Mutex::new(crate::servo::DriftEstimator::new(
+                Duration::from_secs(2),
+                f64::from(rate),
+            )));
+            let start = Instant::now();
+            let frames_per_second = f64::from(rate) * 100.0 / 1e6;
+            for step in 0..=400 {
+                let seconds = step as f64 * 0.005;
+                drift.lock().unwrap().observe_with_correction(
+                    start + Duration::from_millis(step * 5),
+                    frames_per_second * seconds,
+                    if step == 0 { 0.0 } else { -100.0 },
+                );
+            }
+            assert!(drift.lock().unwrap().ppm().abs() > 10.0);
+            let mut mixer = Mixer::new(rate);
+            clear_pipeline(&mut pipeline, Some(&mut mixer), Some(&drift));
+            assert_eq!(pipeline.applied_correction_ppm, 0.0);
+            assert_eq!(drift.lock().unwrap().ppm(), 0.0);
+            assert_eq!(drift.lock().unwrap().ppb(), 0.0);
+            rebind_pipeline(
+                &mut pipeline,
+                &mut mixer,
+                Format {
+                    tag: 3,
+                    channels: 2,
+                    bits: 32,
+                    rate,
+                },
+                true,
+            )
+            .unwrap();
+            assert_eq!(pipeline.applied_correction_ppm, 0.0);
+        }
+    }
+
+    #[test]
+    fn pump_records_the_applied_clamped_correction_for_drift_observation() {
+        let rate = 44_100;
+        let source = source_with(rate, crate::equalizer::Settings::default());
+        let (target, capacity) = {
+            let state = source.state.lock().unwrap();
+            (state.target, state.capacity)
+        };
+        assert!(capacity > target);
+        enqueue(&source, capacity, 0.0);
+        let mut pipeline = Pipeline::new(
+            rate,
+            Format {
+                tag: 1,
+                channels: 2,
+                bits: 16,
+                rate,
+            },
+            true,
+        )
+        .unwrap();
+        let input = direct(pipeline.chunk);
+        for (i, &sample) in input[0].iter().enumerate() {
+            pipeline.push(
+                i as u64 * 1_000_000_000 / u64::from(rate),
+                sample,
+                input[1][i],
+            );
+        }
+        pipeline.applied_correction_ppm = 123.0;
+        let mut regulator = crate::servo::QueueRegulator::default();
+        let mut last_tick = Instant::now();
+        pipeline
+            .pump(
+                &source.state,
+                &source.servo,
+                &source.drift,
+                &mut regulator,
+                &mut last_tick,
+            )
+            .unwrap();
+        // Queue above target: proportional term saturates at -400 ppm.
+        assert!((pipeline.applied_correction_ppm + 400.0).abs() < 1e-6);
     }
 }

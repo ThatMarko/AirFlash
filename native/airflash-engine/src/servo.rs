@@ -12,7 +12,9 @@
 //!   the capture resampler.
 //! * [`DriftEstimator`] turns the queue-depth slope over a long window into a
 //!   part-per-billion estimate of the capture clock versus the RTP rate, with a
-//!   plausibility ceiling so a single glitch cannot be mistaken for drift.
+//!   plausibility ceiling so a single glitch cannot be mistaken for drift. It
+//!   reports residual drift (`residual_ppm = raw_slope_ppm - applied_correction_ppm`),
+//!   so the closed loop's resampler correction is removed before fitting.
 //!
 //! Both are deliberately slow: the fast queue-depth loop stays in charge of
 //! avoiding underruns, and these only remove the steady-state error it cannot.
@@ -245,6 +247,8 @@ pub struct DriftEstimator {
     /// Plausibility ceiling: anything beyond this is a glitch, not a clock.
     max_ppm: f64,
     rate: f64,
+    last_at: Option<Instant>,
+    compensation_frames: f64,
 }
 impl DriftEstimator {
     pub fn new(window: Duration, rate: f64) -> Self {
@@ -255,13 +259,32 @@ impl DriftEstimator {
             rejected: 0,
             max_ppm: 1000.0,
             rate,
+            last_at: None,
+            compensation_frames: 0.0,
         }
     }
     /// Record the current queue depth in frames and return the drift estimate.
     pub fn observe(&mut self, now: Instant, depth_frames: f64) -> f64 {
-        if !depth_frames.is_finite() {
+        self.observe_with_correction(now, depth_frames, 0.0)
+    }
+    /// Record queue depth while subtracting the correction ratio (ppm, positive
+    /// = more output frames) that was active over the interval ending at `now`.
+    pub fn observe_with_correction(
+        &mut self,
+        now: Instant,
+        depth_frames: f64,
+        correction_ppm: f64,
+    ) -> f64 {
+        if !depth_frames.is_finite() || !correction_ppm.is_finite() {
             return self.ppm;
         }
+        if let Some(last) = self.last_at {
+            let dt = now.saturating_duration_since(last).as_secs_f64();
+            self.compensation_frames +=
+                correction_ppm * self.rate / 1_000_000.0 * dt;
+        }
+        self.last_at = Some(now);
+        let depth_frames = depth_frames - self.compensation_frames;
         self.samples.push_back((now, depth_frames));
         while self
             .samples
@@ -320,6 +343,8 @@ impl DriftEstimator {
     pub fn reset(&mut self) {
         self.samples.clear();
         self.ppm = 0.0;
+        self.last_at = None;
+        self.compensation_frames = 0.0;
     }
 }
 
@@ -535,5 +560,83 @@ mod tests {
             drift.observe(at(start, step * 5), step as f64);
         }
         assert_eq!(drift.ppm(), 0.0);
+    }
+
+    #[test]
+    fn drift_estimate_subtracts_applied_correction_in_closed_loop() {
+        let start = Instant::now();
+        for (true_ppm, applied_ppm) in [(100.0, -100.0), (-100.0, 100.0)] {
+            let mut drift = DriftEstimator::new(Duration::from_secs(2), 44_100.0);
+            for step in 0..=400 {
+                drift.observe_with_correction(
+                    at(start, step * 5),
+                    100.0,
+                    if step == 0 { 0.0 } else { applied_ppm },
+                );
+            }
+            assert!(
+                (drift.ppm() - true_ppm).abs() < 2.0,
+                "true {true_ppm} ppm, got {}",
+                drift.ppm()
+            );
+            assert!(drift.ppb().is_finite());
+        }
+    }
+
+    #[test]
+    fn reset_clears_drift_compensation_and_window() {
+        let start = Instant::now();
+        let mut drift = DriftEstimator::new(Duration::from_secs(2), 44_100.0);
+        for step in 0..=400 {
+            drift.observe_with_correction(
+                at(start, step * 5),
+                100.0,
+                if step == 0 { 0.0 } else { -100.0 },
+            );
+        }
+        assert!((drift.ppm() - 100.0).abs() < 2.0);
+        assert!(drift.last_at.is_some());
+        assert!(drift.compensation_frames.abs() > 0.0);
+        drift.reset();
+        assert_eq!(drift.ppm(), 0.0);
+        assert!(drift.last_at.is_none());
+        assert_eq!(drift.compensation_frames, 0.0);
+        let after = start + Duration::from_secs(5);
+        for step in 0..=400 {
+            drift.observe(at(after, step * 5), 100.0);
+        }
+        assert!(drift.ppm().abs() < 1e-9, "ppm {}", drift.ppm());
+
+        let mut glitch = DriftEstimator::new(Duration::from_secs(2), 44_100.0);
+        for step in 0..=400 {
+            glitch.observe(at(start, step * 5), 220.5 * step as f64 * 0.005);
+        }
+        let rejected = glitch.rejected();
+        assert!(rejected > 0);
+        glitch.reset();
+        assert_eq!(glitch.rejected(), rejected);
+    }
+
+    #[test]
+    fn unclamped_correction_is_not_assumed_by_drift_estimate() {
+        let start = Instant::now();
+        let rate = 44_100.0;
+        for (true_ppm, applied_ppm) in [(100.0, -500.0), (-100.0, 500.0)] {
+            let mut drift = DriftEstimator::new(Duration::from_secs(2), rate);
+            let depth_rate = (true_ppm + applied_ppm) / 1e6 * rate;
+            for step in 0..=400 {
+                let seconds = step as f64 * 0.005;
+                drift.observe_with_correction(
+                    at(start, step * 5),
+                    100.0 + depth_rate * seconds,
+                    if step == 0 { 0.0 } else { applied_ppm },
+                );
+            }
+            assert!(
+                (drift.ppm() - true_ppm).abs() < 2.0,
+                "true {true_ppm} ppm, applied {applied_ppm} ppm, got {}",
+                drift.ppm()
+            );
+        }
     }
 }
