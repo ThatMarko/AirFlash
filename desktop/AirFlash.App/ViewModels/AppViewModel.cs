@@ -56,6 +56,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public SessionSnapshot Snapshot => _snapshot;
     private Task? _stopTask;
     private long _automaticEligibilityRevision;
+    private readonly object _eligibilityGate = new();
     private int _pendingEligibilityChanges;
     private TaskCompletionSource? _eligibilitySettled;
     private bool _disposing;
@@ -306,15 +307,9 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         _volumeTimer.Stop();
         _autoTimer = new(TimeSpan.FromMilliseconds(900), DispatcherPriority.Background, async (_, _) => { _autoTimer!.Stop(); try { await TryAutoConnectAsync(); } catch (Exception error) { ShowError(error); } }, dispatcher);
         _autoTimer.Stop();
-        _startupDiscoveryTimer = new(TimeSpan.FromSeconds(10), DispatcherPriority.Background, (_, _) =>
-        {
-            _startupDiscoveryTimer!.Stop(); _startupDiscovery = false; UpdateDiscoveryDemand();
-        }, dispatcher);
+        _startupDiscoveryTimer = new(TimeSpan.FromSeconds(10), DispatcherPriority.Background, (_, _) => StartupDiscoveryDeadline(), dispatcher);
         _startupDiscoveryTimer.Stop();
-        _discoverySearchTimer = new(TimeSpan.FromSeconds(10), DispatcherPriority.Background, (_, _) =>
-        {
-            _discoverySearchTimer!.Stop(); _searchSettled = true; Notify(nameof(DiscoveryEmptyTitle));
-        }, dispatcher);
+        _discoverySearchTimer = new(TimeSpan.FromSeconds(10), DispatcherPriority.Background, (_, _) => DiscoverySearchDeadline(), dispatcher);
         _discoverySearchTimer.Stop();
         StopCommand = new(() => StopAsync(), ShowError, () => !_disposing && !IsStopping && (_snapshot.IsActive || Session.NeedsCleanup));
         ReconnectCommand = new(() => _snapshot.Receiver is { } receiver ? ToggleAsync(receiver) : Task.CompletedTask, ShowError, () => CanReconnect);
@@ -531,10 +526,22 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private void EndEligibilityChange()
     {
         if (Interlocked.Decrement(ref _pendingEligibilityChanges) != 0) return;
-        var settled = _eligibilitySettled;
-        _eligibilitySettled = null;
+        TaskCompletionSource? settled;
+        lock (_eligibilityGate)
+        {
+            settled = _eligibilitySettled;
+            _eligibilitySettled = null;
+        }
         settled?.TrySetResult();
         ScheduleAutoConnect();
+    }
+    private Task EligibilitySettlementTask()
+    {
+        lock (_eligibilityGate)
+        {
+            if (Volatile.Read(ref _pendingEligibilityChanges) == 0) return Task.CompletedTask;
+            return (_eligibilitySettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
     }
 
     internal async Task ApplyDiscoveryAsync(IReadOnlyList<Receiver> list)
@@ -796,7 +803,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         var revision = Volatile.Read(ref _automaticEligibilityRevision);
         // Finish already queued settings changes, but reject this click if a later change arrives.
         if (Volatile.Read(ref _pendingEligibilityChanges) != 0)
-            await (_eligibilitySettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            await EligibilitySettlementTask();
         if (!Current()) return;
         await FlushVolumeAsync();
         await _settingsGate.WaitAsync();
@@ -878,6 +885,35 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         _autoTimer.Stop();
     }
     private void ScheduleAutoConnect() { _autoTimer.Stop(); if (!_closing && !_resetting && !_controlledScheduling) _autoTimer.Start(); }
+    private void StartupDiscoveryDeadline()
+    {
+        _startupDiscoveryTimer.Stop(); _startupDiscovery = false; UpdateDiscoveryDemand();
+    }
+    private void DiscoverySearchDeadline()
+    {
+        _discoverySearchTimer.Stop(); _searchSettled = true; Notify(nameof(DiscoveryEmptyTitle));
+    }
+    internal (bool Startup, bool Search) AdvanceDiscoveryTimersForVerification()
+    {
+        var startup = _startupDiscoveryTimer.IsEnabled;
+        if (startup) StartupDiscoveryDeadline();
+        var search = _discoverySearchTimer.IsEnabled;
+        if (search) DiscoverySearchDeadline();
+        return (startup, search);
+    }
+    internal async Task WaitForDiscoverySettledForVerificationAsync()
+    {
+        while (true)
+        {
+            Task wait;
+            lock (_eligibilityGate)
+            {
+                if (_closing || Volatile.Read(ref _pendingEligibilityChanges) == 0) return;
+                wait = (_eligibilitySettled ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            }
+            await wait;
+        }
+    }
     private async Task SaveSettingsAsync(AppSettings settings, bool? identityBackup = null)
     {
         var warning = (_store as SettingsStore)?.LoadWarning;
@@ -1150,7 +1186,13 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (_closing) return;
         _closing = true;
         Session.BeginShutdown();
-        _eligibilitySettled?.TrySetResult();
+        TaskCompletionSource? settled;
+        lock (_eligibilityGate)
+        {
+            settled = _eligibilitySettled;
+            _eligibilitySettled = null;
+        }
+        settled?.TrySetResult();
         Interlocked.Increment(ref _automaticEligibilityRevision);
         _volumeTimer.Stop(); _autoTimer.Stop(); _startupDiscoveryTimer.Stop(); _discoverySearchTimer.Stop();
         RefreshReconnect();

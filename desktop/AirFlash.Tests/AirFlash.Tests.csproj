@@ -13,6 +13,7 @@
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
     <ProjectReference Include="../AirFlash.Core/AirFlash.Core.csproj"/>
+    <ProjectReference Include="../AirFlash.FakeEngine/AirFlash.FakeEngine.csproj" ReferenceOutputAssembly="false"/>
     <Compile Include="../AirFlash.App/Ui/VolumeSliderMath.cs" Link="VolumeSliderMath.cs"/>
     <Compile Include="../AirFlash.App/Input/MediaKeys.cs" Link="MediaKeys.cs"/>
     <Compile Include="../AirFlash.App/Services/TrayRegistration.cs" Link="TrayRegistration.cs"/>
@@ -27,4 +28,12 @@
     <Compile Include="../AirFlash.App/ViewModels/ErrorDetailsText.cs" Link="ErrorDetailsText.cs"/>
     <Compile Include="../AirFlash.App/Services/ShellShutdown.cs" Link="ShellShutdown.cs"/>
   </ItemGroup>
+  <Target Name="CopyFakeEngineOutput" AfterTargets="Build">
+    <ItemGroup>
+      <FakeEngineOutput Include="$(MSBuildProjectDirectory)/../AirFlash.FakeEngine/bin/$(Configuration)/$(TargetFramework)/AirFlash.FakeEngine.dll"/>
+      <FakeEngineOutput Include="$(MSBuildProjectDirectory)/../AirFlash.FakeEngine/bin/$(Configuration)/$(TargetFramework)/AirFlash.FakeEngine.deps.json"/>
+      <FakeEngineOutput Include="$(MSBuildProjectDirectory)/../AirFlash.FakeEngine/bin/$(Configuration)/$(TargetFramework)/AirFlash.FakeEngine.runtimeconfig.json"/>
+    </ItemGroup>
+    <Copy SourceFiles="@(FakeEngineOutput)" DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"/>
+  </Target>
 </Project>

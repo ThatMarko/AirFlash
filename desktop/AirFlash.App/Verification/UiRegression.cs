@@ -97,7 +97,7 @@ internal static class UiRegression
             for (var i = 0; i < 20; i++) audio.NotifyEndpoints();
             await Until(() => engine.CreatedCount > starts && app.Snapshot.State == PlaybackState.Streaming);
             Check(engine.CreatedCount == starts + 1, "default output change restarts loopback once", checks);
-            audio.NotifyEndpoints(); await Task.Delay(250);
+            audio.NotifyEndpoints(); await Pump(); await app.Endpoints.FlushPendingForVerificationAsync();
             Check(engine.CreatedCount == starts + 1, "unchanged default output does not restart loopback", checks);
             starts = engine.CreatedCount;
             app.LatencyMode = "buffered";
@@ -423,25 +423,34 @@ internal static class UiRegression
         await using var app = new AppViewModel(store, discovery, new UiSmoke.MockAutostart(), new UiSmoke.MockAudio(), engine, Application.Current.Dispatcher, isolatedVerification: true);
         app.Start(); await app.Startup; await Until(() => app.Snapshot.State == PlaybackState.Error);
         Check(engine.CreatedCount == 1, "automatic connection failure makes one attempt", checks);
+        app.UseControlledScheduling();
         discovery.Items = ReceiverAggregator.Build([new ServiceRecord("Office._airplay._tcp.local", "_airplay._tcp.local", "127.0.0.1", 7000,
             new Dictionary<string, string> { ["deviceid"] = "AA:BB:CC:DD:EE:01" })]);
-        discovery.Publish(); await Until(() => app.Snapshot.Receiver?.Id == "aabbccddee01");
-        await Task.Delay(1200); await Pump();
+        discovery.Publish(); await app.WaitForDiscoverySettledForVerificationAsync();
+        await Until(() => app.Snapshot.Receiver?.Id == "aabbccddee01");
+        await app.TryAutoConnectAsync(); await Pump();
         Check(engine.CreatedCount == 1 && app.Snapshot.State == PlaybackState.Error && app.Settings.LastReceiverId == "aabbccddee01", "identity promotion preserves failed automatic attempts and updates the error session", checks);
         // The worker can fail before the dispatcher replaces the previous Error.
         // Wait for the current attempt's terminal snapshot, even for the same receiver.
         bool CurrentError(int attempts) => Volatile.Read(ref engine.CreatedCount) >= attempts
             && app.Snapshot.State == PlaybackState.Error && ReferenceEquals(app.Snapshot, app.Session.Snapshot);
-        discovery.Items = []; discovery.Publish(); await Until(() => app.AllReceivers.All(r => !r.Online));
+        discovery.Items = []; discovery.Publish();
+        await app.WaitForDiscoverySettledForVerificationAsync();
+        await Until(() => app.AllReceivers.All(r => !r.Online));
         discovery.Items = ReceiverAggregator.Build([new ServiceRecord("Office._airplay._tcp.local", "_airplay._tcp.local", "127.0.0.1", 7000,
             new Dictionary<string, string> { ["deviceid"] = "AA:BB:CC:DD:EE:01" })]);
-        discovery.Publish(); await Until(() => CurrentError(2));
+        discovery.Publish();
+        await app.WaitForDiscoverySettledForVerificationAsync();
+        await app.TryAutoConnectAsync();
+        await Until(() => CurrentError(2));
         Check(engine.CreatedCount == 2 && app.Snapshot.Receiver?.Id == "aabbccddee01" && app.AllReceivers.Single().Id == "aabbccddee01",
             "a real offline-to-online transition permits another automatic attempt", checks);
 
         var alternative = new Receiver("127.0.0.2:7000", "Alternative", "127.0.0.2");
         discovery.Items = [.. discovery.Items, alternative];
-        discovery.Publish(); await Until(() => app.AllReceivers.Any(r => r.Id == alternative.Id));
+        discovery.Publish();
+        await app.WaitForDiscoverySettledForVerificationAsync();
+        await Until(() => app.AllReceivers.Any(r => r.Id == alternative.Id));
         await app.TryAutoConnectAsync();
         await Until(() => CurrentError(3));
         Check(engine.CreatedCount == 3 && app.Snapshot.Receiver?.Id == alternative.Id && app.Settings.LastReceiverId == alternative.Id,
@@ -518,7 +527,12 @@ internal static class UiRegression
         var visibleDiscovery = new UiSmoke.MockDiscovery { Items = [] };
         await using var visibleApp = new AppViewModel(visibleStore, visibleDiscovery, new UiSmoke.MockAutostart(), new UiSmoke.MockAudio(), new UiSmoke.MockFactory(), Application.Current.Dispatcher, isolatedVerification: true);
         visibleApp.SetPanelVisible(true); visibleApp.Start(); await visibleApp.Startup; await Pump();
-        await Task.Delay(TimeSpan.FromMilliseconds(10500)); await Pump();
+        await startupApp.WaitForDiscoverySettledForVerificationAsync();
+        await visibleApp.WaitForDiscoverySettledForVerificationAsync();
+        var startupTimers = startupApp.AdvanceDiscoveryTimersForVerification();
+        var visibleTimers = visibleApp.AdvanceDiscoveryTimersForVerification();
+        await Pump();
+        Check(startupTimers.Startup && visibleTimers.Startup && visibleTimers.Search, "discovery deadline timers are armed for ten-second verification", checks);
         Check(!startupDiscovery.Running && startupDiscovery.Stops == 1, "startup discovery stops after ten seconds without visible receiver lists", checks);
         Check(visibleDiscovery.Running && visibleDiscovery.Starts == 1 && visibleApp.DiscoveryEmptyTitle == L.Get("No receivers found"), "visible list outlives startup scan and empty search settles after ten seconds", checks);
         visibleApp.SetPanelVisible(false); await Pump();

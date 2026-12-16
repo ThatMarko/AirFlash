@@ -1,20 +1,13 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Text;
 using AirFlash.Core;
 using Xunit;
 namespace AirFlash.Tests;
 
 public sealed class EngineShutdownTests
 {
-    private static ProcessEngineConnection Open(string finish, ConcurrentQueue<string> log)
-    {
-        var script = "$ErrorActionPreference = 'Stop'\n$null = [Console]::ReadLine()\n[Console]::Out.WriteLine('{\"event\":\"hello\"}')\n$null = [Console]::ReadLine()\n" + finish;
-        var start = new ProcessStartInfo("pwsh");
-        foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) })
-            start.ArgumentList.Add(argument);
-        return new(start, log.Enqueue);
-    }
+    private static ProcessEngineConnection Open(string mode, ConcurrentQueue<string> log)
+        => new(FakeEngineProcess.StartInfo(mode), log.Enqueue);
     private static async Task Hello(ProcessEngineConnection connection)
     {
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
@@ -25,7 +18,7 @@ public sealed class EngineShutdownTests
     public async Task ShutdownDrainsLargeFinalOutputAndRepeatedDisposeSharesOneCleanup()
     {
         var log = new ConcurrentQueue<string>();
-        await using var connection = Open("[Console]::Out.Write(('x' * 131072)); [Console]::Out.Flush()", log);
+        await using var connection = Open("drain", log);
         await Hello(connection);
         await connection.SendAsync("shutdown", "stop", null, CancellationToken.None);
         var watch = Stopwatch.StartNew();
@@ -43,7 +36,7 @@ public sealed class EngineShutdownTests
     public async Task AnUnresponsiveEngineSharesTheStopDeadlineWithDispose(int beforeDisposeMs)
     {
         var log = new ConcurrentQueue<string>();
-        await using var connection = Open("[Threading.Thread]::Sleep(60000)", log);
+        await using var connection = Open("unresponsive", log);
         await Hello(connection);
         var watch = Stopwatch.StartNew();
         await connection.SendAsync("shutdown", "stop", null, CancellationToken.None);
@@ -56,7 +49,7 @@ public sealed class EngineShutdownTests
     public async Task ShutdownCancelsAnOutstandingProtocolReadBeforeDraining()
     {
         var log = new ConcurrentQueue<string>();
-        await using var connection = Open("[Console]::Out.Write(('x' * 131072)); [Console]::Out.Flush()", log);
+        await using var connection = Open("drain", log);
         await Hello(connection);
         var pending = connection.ReadAsync(CancellationToken.None).AsTask();
         await connection.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4));
@@ -68,7 +61,7 @@ public sealed class EngineShutdownTests
     public async Task ShutdownInterruptsAWritingCommandWithoutWaitingForStdinToDrain()
     {
         var log = new ConcurrentQueue<string>();
-        await using var connection = Open("[Threading.Thread]::Sleep(60000)", log);
+        await using var connection = Open("unresponsive", log);
         await Hello(connection);
         await connection.SendAsync("shutdown", "start", null, CancellationToken.None);
         var pending = connection.SendAsync("shutdown", "set_now_playing", new { text = new string('x', 131072) }, CancellationToken.None);
@@ -81,7 +74,7 @@ public sealed class EngineShutdownTests
     public async Task AFailedEngineExitStillReleasesItsPipes()
     {
         var log = new ConcurrentQueue<string>();
-        await using var connection = Open("[Environment]::Exit(7)", log);
+        await using var connection = Open("exit:7", log);
         await Hello(connection);
         await connection.SendAsync("shutdown", "stop", null, CancellationToken.None);
         await connection.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4));
@@ -92,7 +85,7 @@ public sealed class EngineShutdownTests
     public async Task FailedProcessExposesExitCodeAtEof()
     {
         var log = new ConcurrentQueue<string>();
-        await using var connection = Open("[Environment]::Exit(7)", log);
+        await using var connection = Open("exit:7", log);
         await Hello(connection);
         await connection.SendAsync("shutdown", "stop", null, CancellationToken.None);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));

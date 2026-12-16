@@ -80,5 +80,16 @@ public sealed class EndpointCatalog : IDisposable
         finally { _refresh = null; }
     }
     public Task DrainAsync() => Task.WhenAll(_refresh ?? Task.CompletedTask, _notifications);
+    internal async Task FlushPendingForVerificationAsync()
+    {
+        if (_disposed) return;
+        if (_timer.IsEnabled)
+        {
+            _timer.Stop();
+            _notificationPending = true;
+        }
+        if (_notificationPending && _notifications.IsCompleted) _notifications = ProcessNotificationsAsync();
+        await DrainAsync();
+    }
     public void Dispose() { _disposed = true; _timer.Stop(); _audio.EndpointsChanged -= OnChanged; }
 }

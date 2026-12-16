@@ -51,12 +51,15 @@ internal static class StabilityCheck
         await using var app = new AppViewModel(store, discovery, new UiSmoke.MockAutostart(), new UiSmoke.MockAudio(), engine, Application.Current.Dispatcher, isolatedVerification: true);
         app.Start(); await app.Startup;
         await Until(() => app.Snapshot.State == PlaybackState.Streaming);
+        app.UseControlledScheduling();
         var starts = engine.CreatedCount;
 
         if (stereo)
         {
             discovery.Items = [receiver with { Members = [left] }]; discovery.Publish();
+            await app.WaitForDiscoverySettledForVerificationAsync();
             await Until(() => app.AllReceivers.Any(r => r.Id == receiver.Id && r.Members.Length == 1));
+            await app.TryAutoConnectAsync();
             await Pump();
             Check(app.Snapshot.State == PlaybackState.Streaming && engine.CreatedCount == starts && engine.DisposedCount == 0,
                 label + ": partial discovery retains the working transport", checks);
@@ -65,7 +68,9 @@ internal static class StabilityCheck
         }
 
         discovery.Items = []; discovery.Publish();
+        await app.WaitForDiscoverySettledForVerificationAsync();
         await Until(() => app.AllReceivers.All(r => !r.Online));
+        await app.TryAutoConnectAsync();
         await Pump();
         Check(app.Snapshot.State == PlaybackState.Streaming && engine.CreatedCount == starts && engine.DisposedCount == 0,
             label + ": empty discovery retains the working transport", checks);
@@ -73,19 +78,27 @@ internal static class StabilityCheck
             label + ": missing receiver retains Stop control", checks);
 
         discovery.Items = [receiver]; discovery.Publish();
+        await app.WaitForDiscoverySettledForVerificationAsync();
         await Until(() => app.AllReceivers.Any(r => r.Id == receiver.Id && r.Online && r.Complete));
-        await Task.Delay(1100);
+        await app.TryAutoConnectAsync();
+        await Pump();
         Check(app.Snapshot.State == PlaybackState.Streaming && engine.CreatedCount == starts,
             label + ": rediscovery does not create another audio session", checks);
 
-        discovery.Items = []; discovery.Publish(); await Until(() => app.AllReceivers.All(r => !r.Online));
+        discovery.Items = []; discovery.Publish();
+        await app.WaitForDiscoverySettledForVerificationAsync();
+        await Until(() => app.AllReceivers.All(r => !r.Online));
+        await app.TryAutoConnectAsync();
         await Pump();
         app.Receivers.Single(r => r.Receiver.Id == receiver.Id).ToggleCommand.Execute(null);
         await Until(() => app.Snapshot.State == PlaybackState.Idle);
         await Pump();
         Check(engine.DisposedCount == engine.CreatedCount && app.Receivers.All(r => r.Receiver.Id != receiver.Id),
             label + ": manual Stop releases the engine and removes the unavailable row", checks);
-        discovery.Items = [receiver]; discovery.Publish(); await Task.Delay(1100); await Pump();
+        discovery.Items = [receiver]; discovery.Publish();
+        await app.WaitForDiscoverySettledForVerificationAsync();
+        await app.TryAutoConnectAsync();
+        await Pump();
         Check(app.Snapshot.State == PlaybackState.Idle && engine.CreatedCount == starts,
             label + ": rediscovery respects manual Stop", checks);
     }

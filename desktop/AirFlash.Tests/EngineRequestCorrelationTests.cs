@@ -1,5 +1,3 @@
-using System.Diagnostics;
-using System.Text;
 using AirFlash.Core;
 using Xunit;
 
@@ -10,17 +8,7 @@ public sealed class EngineRequestCorrelationTests
     [Fact]
     public async Task CorrelatedAndOrdinaryRequestsUseTheSameProtocolEnvelope()
     {
-        const string script = """
-            while ($line = [Console]::ReadLine()) {
-                [Console]::Out.WriteLine($line)
-                [Console]::Out.Flush()
-                if (($line | ConvertFrom-Json).command -eq 'stop') { break }
-            }
-            """;
-        var start = new ProcessStartInfo("pwsh");
-        foreach (var argument in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
-            Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) })
-            start.ArgumentList.Add(argument);
+        var start = FakeEngineProcess.StartInfo("echo");
         await using var connection = new ProcessEngineConnection(start);
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(8));
 
