@@ -89,7 +89,12 @@ public static class SoftwareStereo
                 if (!group.Members.Any(member => member is not null && string.Equals(member.ReceiverId, receiverId, StringComparison.Ordinal))) continue;
                 foreach (var member in group.Members.Where(member => member is not null && string.Equals(member.ReceiverId, receiverId, StringComparison.Ordinal)).ToArray())
                     group.Members.Remove(member);
-                if (group.Members.Count < 2) Split(settings, group.Id);
+                if (group.Members.Count < 2) { Split(settings, group.Id); continue; }
+                var survivors = group.Members.Where(member => member is not null).Select(member => member.ReceiverId).ToArray();
+                if (string.Equals(group.LeftId, receiverId, StringComparison.Ordinal))
+                    group.LeftId = survivors.FirstOrDefault(id => !string.Equals(id, group.RightId, StringComparison.Ordinal)) ?? survivors.FirstOrDefault() ?? "";
+                if (string.Equals(group.RightId, receiverId, StringComparison.Ordinal))
+                    group.RightId = survivors.FirstOrDefault(id => !string.Equals(id, group.LeftId, StringComparison.Ordinal)) ?? survivors.FirstOrDefault() ?? "";
             }
             else if (string.Equals(group.LeftId, receiverId, StringComparison.Ordinal)
                 || string.Equals(group.RightId, receiverId, StringComparison.Ordinal))

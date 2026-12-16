@@ -279,7 +279,7 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         if (clearError) Error = _validationErrors > 0 ? L.Get("Correct the highlighted fields before applying.") : _validation ?? "";
         Notify(nameof(HasChanges)); ApplyCommand.Refresh(); OkCommand.Refresh();
     }
-    public void SetValidationErrors(int count) { _validationErrors = Math.Max(0, count); RefreshValidation(); }
+    public void SetValidationErrors(int count) { var previous = _validationErrors; _validationErrors = Math.Max(0, count); RefreshValidation(previous != _validationErrors); }
     private bool CanApply() => CanEdit && _validationErrors == 0 && _validation is null && HasChanges;
     private bool ProfileEdited(string id)
     {

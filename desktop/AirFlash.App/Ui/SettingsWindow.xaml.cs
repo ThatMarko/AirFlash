@@ -99,7 +99,7 @@ public partial class SettingsWindow : Window
     }
     private bool IsAttachedValidationTarget(DependencyObject target)
     {
-        if (target is not FrameworkElement element || !element.IsLoaded) return false;
+        if (target is not FrameworkElement element) return false;
         for (DependencyObject? current = element; current is not null; current = VisualTreeHelper.GetParent(current))
             if (ReferenceEquals(current, PageContainer)) return true;
         return false;

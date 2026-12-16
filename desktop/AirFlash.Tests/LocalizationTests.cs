@@ -85,8 +85,7 @@ public sealed class LocalizationTests
         foreach (var (english, chinese) in translations)
         {
             Assert.False(string.IsNullOrWhiteSpace(chinese));
-            Assert.Equal(System.Text.CompositeFormat.Parse(english).MinimumArgumentCount,
-                System.Text.CompositeFormat.Parse(chinese).MinimumArgumentCount);
+            AssertFormatPlaceholders(english, chinese);
         }
     }
 
@@ -99,8 +98,7 @@ public sealed class LocalizationTests
         foreach (var (english, traditional) in translations)
         {
             Assert.False(string.IsNullOrWhiteSpace(traditional));
-            Assert.Equal(System.Text.CompositeFormat.Parse(english).MinimumArgumentCount,
-                System.Text.CompositeFormat.Parse(traditional).MinimumArgumentCount);
+            AssertFormatPlaceholders(english, traditional);
         }
     }
 
@@ -116,8 +114,7 @@ public sealed class LocalizationTests
         foreach (var (key, translated) in german)
         {
             Assert.False(string.IsNullOrWhiteSpace(translated));
-            Assert.Equal(System.Text.CompositeFormat.Parse(key).MinimumArgumentCount,
-                System.Text.CompositeFormat.Parse(translated).MinimumArgumentCount);
+            AssertFormatPlaceholders(key, translated);
         }
     }
 
@@ -145,8 +142,7 @@ public sealed class LocalizationTests
         foreach (var (key, translated) in spanish)
         {
             Assert.False(string.IsNullOrWhiteSpace(translated));
-            Assert.Equal(System.Text.CompositeFormat.Parse(key).MinimumArgumentCount,
-                System.Text.CompositeFormat.Parse(translated).MinimumArgumentCount);
+            AssertFormatPlaceholders(key, translated);
         }
     }
 
@@ -163,8 +159,20 @@ public sealed class LocalizationTests
     }
 
     private static readonly string[] CatalogLanguages = ["zh", "zh-TW", "de", "es", "fr", "it", "ja", "ko", "pt", "ru"];
+    private static readonly string[] DynamicLocalizationKeys = [
+        "WeChat and Alipay payment QR codes", "PayPal payment QR code",
+        "Restore saved mute setting", "Keep current mute setting",
+        "Flat", "Bass boost", "Vocals", "Pop", "Rock"
+    ];
+    private static readonly (string File, string Argument)[] DynamicLocalizationSites = [
+        ("desktop/AirFlash.App/Ui/CoffeeWindow.cs", "descriptionKey"),
+        ("desktop/AirFlash.App/Ui/MuteRecoveryWindow.cs", "label"),
+        ("desktop/AirFlash.App/Ui/TextExtension.cs", "english"),
+        ("desktop/AirFlash.App/ViewModels/EqualizerEditor.cs", "name")
+    ];
     private static readonly Regex LocalizedCall = new(@"\bL\.(?:Get|Format)\s*\(");
-    private static readonly Regex ConstantIdentifier = new(@"^(?:\w+\.)?(\w+)$");
+    private static readonly Regex ConstantIdentifier = new(@"^(?:(?<qualifier>\w+)\.)?(?<name>\w+)$");
+    private static readonly Regex TypeDeclaration = new(@"\b(?:class|struct|interface|record(?:\s+(?:class|struct))?)\s+([A-Za-z_]\w*)");
 
     public static TheoryData<string> AllCatalogLanguages => new()
     {
@@ -181,17 +189,19 @@ public sealed class LocalizationTests
         foreach (var (key, translated) in catalog)
         {
             Assert.False(string.IsNullOrWhiteSpace(translated));
-            Assert.Equal(System.Text.CompositeFormat.Parse(key).MinimumArgumentCount,
-                System.Text.CompositeFormat.Parse(translated).MinimumArgumentCount);
+            AssertFormatPlaceholders(key, translated);
         }
     }
 
-    // Known limitation: indirect local-variable/array key helpers (CoffeeWindow.descriptionKey,
-    // MuteRecoveryWindow.AddChoice labels, EqualizerEditor.Names) and XAML-driven
-    // TextExtension are not statically resolved; XAML keys are scanned through the
-    // {loc:Text} markup extension, and switch-expression result literals such as
-    // SoundGlowPanel.PaletteLabel are literal keys and are scanned. A Roslyn analyzer
-    // for the remaining indirect call sites is deferred.
+    [Fact]
+    public void FormatArgumentIndexesCaptureExactPlaceholderCounts()
+    {
+        Assert.Equal(new[] { 0, 1, 1 }, FormatArgumentIndexes("{0} {1} {1}"));
+        Assert.Equal(new[] { 0 }, FormatArgumentIndexes("literal {{0}} {0}"));
+        Assert.Equal(new[] { 1, 2 }, FormatArgumentIndexes("{2} format {1:N2}"));
+        Assert.NotEqual(FormatArgumentIndexes("{0} {0}"), FormatArgumentIndexes("{0}"));
+    }
+
     [Fact]
     public void ProductionSourceKeysExistInEveryEmbeddedCatalog()
     {
@@ -201,10 +211,15 @@ public sealed class LocalizationTests
         Assert.NotEmpty(codeFiles);
         Assert.NotEmpty(xamlFiles);
         var constants = CollectStringConstants(codeFiles);
-        var keys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var file in codeFiles) keys.UnionWith(ExtractCSharpKeys(File.ReadAllText(file), constants));
+        var unresolved = new List<UnresolvedLocalizationCall>();
+        var keys = new HashSet<string>(DynamicLocalizationKeys, StringComparer.Ordinal);
+        foreach (var file in codeFiles)
+            keys.UnionWith(ExtractCSharpKeys(File.ReadAllText(file), constants, Path.GetRelativePath(root, file).Replace('\\', '/'), unresolved));
         foreach (var file in xamlFiles) keys.UnionWith(ExtractXamlKeys(File.ReadAllText(file)));
         Assert.Contains("Name", keys);
+        var unexpected = unresolved.Where(call => !DynamicLocalizationSites.Contains((call.File, call.Argument))).ToArray();
+        Assert.True(unexpected.Length == 0, "Unresolved production localization calls:\n"
+            + string.Join("\n", unexpected.Select(call => $"{call.File}:{call.Line}: {call.Argument}")));
         var catalogs = CatalogLanguages.Select(language => (Language: language, Catalog: LoadCatalog(language))).ToArray();
         var missing = new List<string>();
         foreach (var (language, catalog) in catalogs)
@@ -246,6 +261,53 @@ public sealed class LocalizationTests
         Assert.Contains("Constant action", keys);
         Assert.Contains("Constant reason {0}", keys);
         Assert.Contains("Escaped \"quote\"\n", keys);
+    }
+
+    [Fact]
+    public void CSharpKeyExtractorIgnoresCommentsAndQuotedCallText()
+    {
+        const string code = """
+            // L.Get("Commented key")
+            /* L.Get("Block key") */
+            var text = "L.Get(\"Quoted key\")";
+            var actual = L.Get("Real key");
+            var interpolated = $"{L.Get("Interpolated key")}";
+            """;
+        var keys = ExtractCSharpKeys(code, new Dictionary<string, string>(StringComparer.Ordinal));
+        Assert.Equal(new[] { "Interpolated key", "Real key" }, keys.OrderBy(key => key, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void CSharpKeyExtractorReportsUnresolvedIdentifierArguments()
+    {
+        var keys = ExtractCSharpKeys("""var key = L.Get(missingKey);""", new Dictionary<string, string>(StringComparer.Ordinal), out var unresolved);
+        Assert.Empty(keys);
+        var call = Assert.Single(unresolved);
+        Assert.Equal("missingKey", call.Argument);
+        Assert.Equal(1, call.Line);
+    }
+
+    [Fact]
+    public void CSharpKeyExtractorScopesConstantsByType()
+    {
+        var scope = new ConstantScope();
+        scope.Qualified["First.Key"] = "First key";
+        scope.Qualified["Second.Key"] = "Second key";
+        const string code = """
+            class First { string Get() => L.Get(Key); }
+            class Second { string Get() => L.Get(Key); string Other() => L.Get(First.Key); }
+            """;
+        var keys = ExtractCSharpKeys(code, scope, "fixture", []);
+        Assert.Equal(new[] { "First key", "Second key" }, keys.OrderBy(key => key, StringComparer.Ordinal));
+    }
+
+    [Fact]
+    public void ConstantEvaluatorSupportsVerbatimAndConcatenatedStrings()
+    {
+        Assert.True(TryEvaluateStringConstant("\"Part\" + \" two\"", out var concatenated));
+        Assert.Equal("Part two", concatenated);
+        Assert.True(TryEvaluateStringConstant("@\"Verbatim \"\"key\"\"\"", out var verbatim));
+        Assert.Equal("Verbatim \"key\"", verbatim);
     }
 
     [Theory]
@@ -293,24 +355,79 @@ public sealed class LocalizationTests
         }
     }
 
-    private static Dictionary<string, string> CollectStringConstants(IEnumerable<string> codeFiles)
+    private sealed record UnresolvedLocalizationCall(string File, int Line, string Argument);
+    private sealed record TypeRange(string Name, int Start, int End);
+
+    private sealed class ConstantScope
     {
-        var constants = new Dictionary<string, string>(StringComparer.Ordinal);
-        var declaration = new Regex(@"const\s+string\s+(\w+)\s*=\s*""((?:[^""\\]|\\.)*)""");
+        public Dictionary<string, string> Qualified { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Simple { get; } = new(StringComparer.Ordinal);
+        public bool LegacySimple { get; init; }
+        public bool TryResolve(string argument, string? currentType, out string value)
+        {
+            value = "";
+            var trimmed = argument.Trim();
+            if (trimmed.Length >= 2 && trimmed[0] == '(' && trimmed[^1] == ')') trimmed = trimmed[1..^1].Trim();
+            var match = ConstantIdentifier.Match(trimmed);
+            if (!match.Success) return false;
+            var name = match.Groups["name"].Value;
+            var qualifier = match.Groups["qualifier"].Value;
+            if (LegacySimple)
+            {
+                if (!Simple.TryGetValue(name, out var simple)) return false;
+                value = simple;
+                return true;
+            }
+            var key = qualifier.Length > 0 ? qualifier + "." + name : currentType is null ? "" : currentType + "." + name;
+            if (key.Length == 0 || !Qualified.TryGetValue(key, out var resolved)) return false;
+            value = resolved;
+            return true;
+        }
+    }
+
+    private static ConstantScope CollectStringConstants(IEnumerable<string> codeFiles)
+    {
+        var constants = new ConstantScope();
+        var declaration = new Regex(@"\bconst\s+string\s+(\w+)\s*=([^;]*);");
         foreach (var file in codeFiles)
-            foreach (Match match in declaration.Matches(File.ReadAllText(file)))
-                constants[match.Groups[1].Value] = DecodeCSharpString(match.Groups[2].Value);
+        {
+            var source = File.ReadAllText(file);
+            var masked = MaskCommentsAndStrings(source);
+            var types = TypeRanges(masked);
+            foreach (Match match in declaration.Matches(masked))
+            {
+                var expression = source.Substring(match.Groups[2].Index, match.Groups[2].Length);
+                if (!TryEvaluateStringConstant(expression, out var value)) continue;
+                if (TypeAt(types, match.Index) is not { } owner) continue;
+                constants.Qualified[owner + "." + match.Groups[1].Value] = value;
+            }
+        }
         return constants;
     }
 
     private static HashSet<string> ExtractCSharpKeys(string source, IReadOnlyDictionary<string, string> constants)
+        => ExtractCSharpKeys(source, constants, out _);
+
+    private static HashSet<string> ExtractCSharpKeys(string source, IReadOnlyDictionary<string, string> constants, out List<UnresolvedLocalizationCall> unresolved)
+    {
+        var scope = new ConstantScope { LegacySimple = true };
+        foreach (var (name, value) in constants) scope.Simple[name] = value;
+        unresolved = [];
+        return ExtractCSharpKeys(source, scope, "<source>", unresolved);
+    }
+
+    private static HashSet<string> ExtractCSharpKeys(string source, ConstantScope constants, string file, List<UnresolvedLocalizationCall> unresolved)
     {
         var keys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (Match match in LocalizedCall.Matches(source))
+        var masked = MaskCommentsAndStrings(source);
+        var types = TypeRanges(masked);
+        foreach (Match match in LocalizedCall.Matches(masked))
         {
             if (FirstArgument(source, match.Index + match.Length) is not { } argument) continue;
-            if (TryResolveConstant(argument, constants, out var resolved)) { keys.Add(resolved); continue; }
-            keys.UnionWith(ExtractStringLiterals(argument));
+            if (constants.TryResolve(argument, TypeAt(types, match.Index), out var resolved)) { keys.Add(resolved); continue; }
+            var literals = ExtractStringLiterals(argument);
+            if (literals.Count > 0) { keys.UnionWith(literals); continue; }
+            unresolved.Add(new UnresolvedLocalizationCall(file, LineNumber(source, match.Index), argument.Trim()));
         }
         return keys;
     }
@@ -391,15 +508,231 @@ public sealed class LocalizationTests
         return null;
     }
 
-    private static bool TryResolveConstant(string argument, IReadOnlyDictionary<string, string> constants, out string value)
+    private static int LineNumber(string source, int index)
+    {
+        var line = 1;
+        for (var cursor = 0; cursor < index && cursor < source.Length; cursor++) if (source[cursor] == '\n') line++;
+        return line;
+    }
+
+    private static string? TypeAt(List<TypeRange> types, int index)
+        => types.Where(range => index > range.Start && index < range.End).OrderByDescending(range => range.Start).FirstOrDefault()?.Name;
+
+    private static List<TypeRange> TypeRanges(string masked)
+    {
+        var types = new List<TypeRange>();
+        foreach (Match match in TypeDeclaration.Matches(masked))
+        {
+            var name = match.Groups[1].Value;
+            if (name is "where" or "new" or "class" or "struct" or "interface" or "record") continue;
+            var open = masked.IndexOf('{', match.Index + match.Length);
+            if (open < 0) continue;
+            var depth = 1;
+            var close = open + 1;
+            while (close < masked.Length && depth > 0)
+            {
+                if (masked[close] == '{') depth++;
+                else if (masked[close] == '}') depth--;
+                close++;
+            }
+            if (depth != 0) continue;
+            types.Add(new TypeRange(name, open, close - 1));
+        }
+        return types;
+    }
+
+    private static bool TryEvaluateStringConstant(string expression, out string value)
     {
         value = "";
-        var trimmed = argument.Trim();
-        if (trimmed.StartsWith('(') && trimmed.EndsWith(')')) trimmed = trimmed[1..^1].Trim();
-        var match = ConstantIdentifier.Match(trimmed);
-        if (!match.Success || !constants.TryGetValue(match.Groups[1].Value, out var resolved)) return false;
-        value = resolved;
+        var builder = new StringBuilder();
+        var index = 0;
+        var any = false;
+        while (index < expression.Length)
+        {
+            var current = expression[index];
+            if (char.IsWhiteSpace(current) || current is '+' or '(' or ')') { index++; continue; }
+            if (current == '"')
+            {
+                var start = ++index;
+                var escaped = false;
+                while (index < expression.Length)
+                {
+                    if (escaped) { escaped = false; index++; continue; }
+                    if (expression[index] == '\\') { escaped = true; index++; continue; }
+                    if (expression[index] == '"') break;
+                    index++;
+                }
+                if (index >= expression.Length) return false;
+                builder.Append(DecodeCSharpString(expression[start..index]));
+                any = true;
+                index++;
+                continue;
+            }
+            if (current == '@' && index + 1 < expression.Length && expression[index + 1] == '"')
+            {
+                var start = index + 2;
+                index = start;
+                while (index < expression.Length)
+                {
+                    if (expression[index] == '"')
+                    {
+                        if (index + 1 < expression.Length && expression[index + 1] == '"') { index += 2; continue; }
+                        break;
+                    }
+                    index++;
+                }
+                if (index >= expression.Length) return false;
+                builder.Append(expression[start..index].Replace("\"\"", "\""));
+                any = true;
+                index++;
+                continue;
+            }
+            return false;
+        }
+        if (!any) return false;
+        value = builder.ToString();
         return true;
+    }
+
+    private static string MaskCommentsAndStrings(string source)
+    {
+        var output = new char[source.Length];
+        Array.Fill(output, ' ');
+        MaskCode(source, 0, source.Length, output, false);
+        return new string(output);
+    }
+
+    private static int MaskCode(string source, int index, int end, char[] output, bool stopAtUnmatchedBrace)
+    {
+        var depth = 0;
+        while (index < end)
+        {
+            var current = source[index];
+            if (current == '/' && index + 1 < end && source[index + 1] == '/')
+            {
+                index += 2;
+                while (index < end && source[index] != '\n') index++;
+                continue;
+            }
+            if (current == '/' && index + 1 < end && source[index + 1] == '*')
+            {
+                index += 2;
+                while (index + 1 < end && !(source[index] == '*' && source[index + 1] == '/')) index++;
+                index = Math.Min(end, index + 2);
+                continue;
+            }
+            if (current == '\'')
+            {
+                index++;
+                while (index < end)
+                {
+                    if (source[index] == '\\') { index += 2; continue; }
+                    if (source[index] == '\'') { index++; break; }
+                    index++;
+                }
+                continue;
+            }
+            if (TryStringStart(source, index, end, out var quoteIndex, out var interpolated, out var verbatim))
+            {
+                index = MaskString(source, quoteIndex, end, output, interpolated, verbatim);
+                continue;
+            }
+            if (stopAtUnmatchedBrace)
+            {
+                if (current == '{') { output[index] = current; depth++; index++; continue; }
+                if (current == '}')
+                {
+                    if (depth == 0) return index + 1;
+                    output[index] = current; depth--; index++; continue;
+                }
+            }
+            output[index] = current;
+            index++;
+        }
+        return index;
+    }
+
+    private static bool TryStringStart(string source, int index, int end, out int quoteIndex, out bool interpolated, out bool verbatim)
+    {
+        quoteIndex = index; interpolated = false; verbatim = false;
+        if (source[index] == '"') return true;
+        if (source[index] is not ('$' or '@')) return false;
+        var cursor = index;
+        var dollars = 0;
+        while (cursor < end && source[cursor] is '$' or '@')
+        {
+            if (source[cursor] == '$') dollars++;
+            else verbatim = true;
+            cursor++;
+        }
+        if (cursor >= end || source[cursor] != '"') return false;
+        quoteIndex = cursor;
+        interpolated = dollars > 0;
+        return true;
+    }
+
+    private static int MaskString(string source, int quoteIndex, int end, char[] output, bool interpolated, bool verbatim)
+    {
+        var quoteRun = 0;
+        while (quoteIndex + quoteRun < end && source[quoteIndex + quoteRun] == '"') quoteRun++;
+        if (quoteRun >= 3)
+        {
+            var cursor = quoteIndex + quoteRun;
+            while (cursor < end)
+            {
+                if (source[cursor] != '"') { cursor++; continue; }
+                var run = 0;
+                while (cursor + run < end && source[cursor + run] == '"') run++;
+                cursor += run;
+                if (run >= quoteRun) return cursor;
+            }
+            return end;
+        }
+        var index = quoteIndex + 1;
+        while (index < end)
+        {
+            var current = source[index];
+            if (!verbatim && current == '\\') { index = Math.Min(end, index + 2); continue; }
+            if (verbatim && current == '"' && index + 1 < end && source[index + 1] == '"') { index += 2; continue; }
+            if (current == '"') return index + 1;
+            if (interpolated && current == '{')
+            {
+                if (index + 1 < end && source[index + 1] == '{') { index += 2; continue; }
+                index = MaskCode(source, index + 1, end, output, true);
+                continue;
+            }
+            if (interpolated && current == '}' && index + 1 < end && source[index + 1] == '}') { index += 2; continue; }
+            index++;
+        }
+        return end;
+    }
+
+    private static void AssertFormatPlaceholders(string key, string translated)
+    {
+        _ = CompositeFormat.Parse(key);
+        _ = CompositeFormat.Parse(translated);
+        Assert.Equal(FormatArgumentIndexes(key), FormatArgumentIndexes(translated));
+    }
+
+    private static int[] FormatArgumentIndexes(string format)
+    {
+        var indexes = new List<int>();
+        for (var index = 0; index < format.Length; index++)
+        {
+            if (format[index] == '{')
+            {
+                if (index + 1 < format.Length && format[index + 1] == '{') { index++; continue; }
+                var start = index + 1;
+                var end = start;
+                while (end < format.Length && char.IsAsciiDigit(format[end])) end++;
+                indexes.Add(int.Parse(format.AsSpan(start, end - start), CultureInfo.InvariantCulture));
+                while (end < format.Length && format[end] != '}') end++;
+                index = end;
+            }
+            else if (format[index] == '}' && index + 1 < format.Length && format[index + 1] == '}') index++;
+        }
+        indexes.Sort();
+        return indexes.ToArray();
     }
 
     private static HashSet<string> ExtractStringLiterals(string argument)

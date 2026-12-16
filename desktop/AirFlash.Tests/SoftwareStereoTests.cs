@@ -144,7 +144,7 @@ public sealed class SoftwareStereoTests
         };
         var three = new SoftwareStereoGroup
         {
-            Id = "software:three", Name = "Three", GroupMode = "multi_room",
+            Id = "software:three", Name = "Three", GroupMode = "multi_room", LeftId = "manual", RightId = "e",
             Members = [new() { ReceiverId = "manual", OffsetMs = 0 }, new() { ReceiverId = "d", OffsetMs = -25 }, new() { ReceiverId = "e", OffsetMs = 50 }]
         };
         var unrelated = new SoftwareStereoGroup { Id = "software:unrelated", Name = "Other", LeftId = "f", RightId = "g" };
@@ -164,6 +164,8 @@ public sealed class SoftwareStereoTests
         var trimmed = settings.SoftwareGroups.Single(group => group.Id == three.Id);
         Assert.Equal(new[] { "d", "e" }, trimmed.Members.Select(member => member.ReceiverId));
         Assert.Equal(new[] { -25, 50 }, trimmed.Members.Select(member => member.OffsetMs));
+        Assert.Equal("d", trimmed.LeftId);
+        Assert.Equal("e", trimmed.RightId);
         Assert.Equal("48000", settings.ReadOptions(three.Id).SampleRate);
         Assert.Contains(settings.SoftwareGroups, group => group.Id == unrelated.Id);
         Assert.Equal("g", unrelated.RightId);
@@ -172,6 +174,34 @@ public sealed class SoftwareStereoTests
         var before = settings.SoftwareGroups.Select(group => group.Id).ToArray();
         SoftwareStereo.RemoveReceiver(settings, "missing-id");
         Assert.Equal(before, settings.SoftwareGroups.Select(group => group.Id));
+        Assert.Null(settings.Validate());
+    }
+    [Fact]
+    public void RemoveReceiverRepairsSurvivingMultiRoomLegacyReferences()
+    {
+        var settings = new AppSettings();
+        var left = new SoftwareStereoGroup
+        {
+            Id = "software:left", Name = "Left", GroupMode = "multi_room", LeftId = "removed", RightId = "a",
+            Members = [new() { ReceiverId = "removed", OffsetMs = 0 }, new() { ReceiverId = "a", OffsetMs = 10 }, new() { ReceiverId = "b", OffsetMs = -5 }]
+        };
+        var right = new SoftwareStereoGroup
+        {
+            Id = "software:right", Name = "Right", GroupMode = "multi_room", LeftId = "c", RightId = "removed",
+            Members = [new() { ReceiverId = "c", OffsetMs = 0 }, new() { ReceiverId = "removed", OffsetMs = 0 }, new() { ReceiverId = "d", OffsetMs = 0 }]
+        };
+        settings.SoftwareGroups.Add(left); settings.SoftwareGroups.Add(right);
+
+        SoftwareStereo.RemoveReceiver(settings, "removed");
+
+        Assert.Equal(new[] { "a", "b" }, left.Members.Select(member => member.ReceiverId));
+        Assert.Equal(new[] { 10, -5 }, left.Members.Select(member => member.OffsetMs));
+        Assert.Equal("b", left.LeftId);
+        Assert.Equal("a", left.RightId);
+        Assert.Equal(new[] { "c", "d" }, right.Members.Select(member => member.ReceiverId));
+        Assert.Equal("c", right.LeftId);
+        Assert.Equal("d", right.RightId);
+        Assert.DoesNotContain("removed", new[] { left.LeftId, left.RightId, right.LeftId, right.RightId });
         Assert.Null(settings.Validate());
     }
     [Fact]

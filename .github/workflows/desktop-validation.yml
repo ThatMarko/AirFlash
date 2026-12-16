@@ -122,10 +122,10 @@ jobs:
           $binaryRecord = Get-Content -LiteralPath (Join-Path $env:DESKTOP_OUTPUT 'binary.json') -Raw | ConvertFrom-Json
           $binary = $binaryRecord.path
           $results = [Collections.Generic.List[object]]::new()
-          function Invoke-DesktopCell([string]$Name, [string]$Mode, [string]$Culture, [string]$Language, [bool]$Clipboard = $false) {
-            $directory = Join-Path $env:DESKTOP_OUTPUT $Name
+          function Invoke-DesktopCell([string]$Name, [string]$Mode, [string]$Culture, [string]$Language, [bool]$Clipboard = $false, [bool]$SoftwareRender = $false, [string]$DirectoryName = '', [string]$ReportName = 'report.json', [string]$ReceiptName = 'receipt.json') {
+            $directory = Join-Path $env:DESKTOP_OUTPUT $(if ($DirectoryName) { $DirectoryName } else { $Name })
             New-Item -ItemType Directory -Path $directory -Force | Out-Null
-            $reportPath = Join-Path $directory 'report.json'
+            $reportPath = Join-Path $directory $ReportName
             $problems = [Collections.Generic.List[string]]::new()
             $process = [Diagnostics.Process]::new()
             $started = $false; $timedOut = $false; $killed = $false; $processId = $null; $exitCode = $null
@@ -149,6 +149,7 @@ jobs:
               }
               if ($Mode -cne 'full') { $start.ArgumentList.Add($Mode) }
               if ($Clipboard) { $start.ArgumentList.Add('--ui-pairing-clipboard') }
+              if ($SoftwareRender) { $start.ArgumentList.Add('--software-render') }
               $start.Environment['DOTNET_CLI_HOME'] = Join-Path $directory 'dotnet-home'
               $process.StartInfo = $start
               if (-not $process.Start()) { throw 'The apphost did not start.' }
@@ -199,16 +200,99 @@ jobs:
               name = $Name; source_sha = $env:REQUESTED_SOURCE; binary_sha256_before = $binaryBefore; binary_sha256_after = $binaryAfter
               assembly_sha256_before = $assemblyBefore; assembly_sha256_after = $assemblyAfter
               requested_mode = $Mode; observed_mode = $observed.mode; requested_culture = $Culture; observed_culture = $observed.culture
-              requested_language = $Language; observed_ui_culture = $observed.ui_culture; clipboard_explicit = $Clipboard
+              requested_language = $Language; observed_ui_culture = $observed.ui_culture; clipboard_explicit = $Clipboard; software_render = $SoftwareRender
               process_id = $processId; exit_code = $exitCode; process_deadline_seconds = 120; timed_out = $timedOut; killed_owned_process = $killed
               started_utc = $startedAt.ToString('O'); finished_utc = [DateTimeOffset]::UtcNow.ToString('O')
               assertion_count = @($observed.checks).Count; ok = $problems.Count -eq 0; problems = @($problems)
               report_sha256 = if (Test-Path -LiteralPath $reportPath -PathType Leaf) { (Get-FileHash -LiteralPath $reportPath -Algorithm SHA256).Hash.ToLowerInvariant() } else { $null }
               dpi_qualification = 'deferred; no monitor scale or physical multimonitor coverage claimed'
             }
-            $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $directory 'receipt.json') -Encoding utf8
+            $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $directory $ReceiptName) -Encoding utf8
             $results.Add($result)
             if ($problems.Count) { Write-Warning "Desktop cell '$Name' failed; preserving its report and continuing independent cells." }
+          }
+          function Invoke-FreshSoftwareRenderCell([string]$Binary) {
+            $directory = Join-Path $env:DESKTOP_OUTPUT 'fresh-software-render'
+            New-Item -ItemType Directory -Path $directory -Force | Out-Null
+            $problems = [Collections.Generic.List[string]]::new()
+            $profileData = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'AirFlash'
+            $configPath = Join-Path $profileData 'config.json'
+            $logsPath = Join-Path $profileData 'logs'
+            $started = $false; $timedOut = $false; $killed = $false; $processId = $null; $exitCode = $null
+            $createdProfile = $false; $process = $null; $stdoutTask = $null; $stderrTask = $null
+            $startedAt = [DateTimeOffset]::UtcNow
+            $binaryBefore = (Get-FileHash -LiteralPath $Binary -Algorithm SHA256).Hash.ToLowerInvariant()
+            try {
+              if (Test-Path -LiteralPath $profileData) { throw 'Fresh software-render check requires an unused roaming AirFlash profile.' }
+              New-Item -ItemType Directory -Path $profileData -Force | Out-Null
+              $createdProfile = $true
+              [IO.File]::WriteAllText($configPath, '{"schema_version":5,"use_software_rendering":true}', [Text.UTF8Encoding]::new($false))
+              $start = [Diagnostics.ProcessStartInfo]::new($Binary)
+              $start.WorkingDirectory = Join-Path $env:GITHUB_WORKSPACE 'desktop'
+              $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+              $start.RedirectStandardOutput = $true; $start.RedirectStandardError = $true
+              $start.ArgumentList.Add('--startup')
+              $start.Environment['DOTNET_CLI_HOME'] = Join-Path $directory 'dotnet-home'
+              $process = [Diagnostics.Process]::new(); $process.StartInfo = $start
+              if (-not $process.Start()) { throw 'The normal apphost did not start.' }
+              $started = $true; $processId = $process.Id
+              $stdoutTask = $process.StandardOutput.ReadToEndAsync(); $stderrTask = $process.StandardError.ReadToEndAsync()
+              $deadline = [DateTimeOffset]::UtcNow.AddSeconds(30)
+              $logText = ''
+              while ([DateTimeOffset]::UtcNow -lt $deadline -and -not $process.HasExited) {
+                if (Test-Path -LiteralPath $logsPath) {
+                  $logFiles = @(Get-ChildItem -LiteralPath $logsPath -Filter 'wpf-*.log' -File -ErrorAction SilentlyContinue)
+                  if ($logFiles.Count) {
+                    try { $logText = ($logFiles | ForEach-Object { Get-Content -LiteralPath $_.FullName -Raw -ErrorAction Stop }) -join "`n" } catch { }
+                    if ($logText.Contains('Startup stage=renderer mode=software', [StringComparison]::Ordinal) -and $logText.Contains('Startup stage=shell ready', [StringComparison]::Ordinal)) { break }
+                  }
+                }
+                Start-Sleep -Milliseconds 200
+              }
+              if ($process.HasExited) {
+                $exitCode = $process.ExitCode
+                $problems.Add("The normal apphost exited before the software-render shell was ready: $exitCode")
+              } elseif (-not ($logText.Contains('Startup stage=renderer mode=software', [StringComparison]::Ordinal) -and $logText.Contains('Startup stage=shell ready', [StringComparison]::Ordinal))) {
+                $timedOut = $true
+                $problems.Add('The fresh software-render shell did not become ready within 30 seconds.')
+              }
+              if (-not $logText.Contains('Startup stage=renderer mode=software', [StringComparison]::Ordinal)) { $problems.Add('The persisted software-rendering setting did not log SoftwareOnly startup.') }
+              if (-not $logText.Contains('Startup stage=shell ready', [StringComparison]::Ordinal)) { $problems.Add('The normal apphost did not reach shell readiness.') }
+              $rendererIndex = $logText.IndexOf('Startup stage=renderer mode=software', [StringComparison]::Ordinal)
+              $shellIndex = $logText.IndexOf('Startup stage=shell ready', [StringComparison]::Ordinal)
+              if ($rendererIndex -lt 0 -or $shellIndex -lt 0 -or $rendererIndex -ge $shellIndex) { $problems.Add('The persisted software renderer log did not precede shell readiness.') }
+            } catch { $problems.Add($_.Exception.ToString()) }
+            finally {
+              if ($started -and $null -ne $process) {
+                try {
+                  if (-not $process.HasExited) { $process.Kill(); $killed = $true; if (-not $process.WaitForExit(10000)) { $problems.Add('The owned normal apphost did not exit after the deadline kill.') } }
+                } catch { $problems.Add('Owned process cleanup: ' + $_.Exception.Message) }
+              }
+              foreach ($capture in @(@{ task = $stdoutTask; name = 'stdout.log' }, @{ task = $stderrTask; name = 'stderr.log' })) {
+                $text = ''
+                try {
+                  if ($null -ne $capture.task) {
+                    if (-not $capture.task.Wait(10000)) { throw 'Timed out collecting the owned process output.' }
+                    $text = $capture.task.GetAwaiter().GetResult()
+                  }
+                } catch { $problems.Add($capture.name + ': ' + $_.Exception.Message) }
+                Set-Content -LiteralPath (Join-Path $directory $capture.name) -Value $text -Encoding utf8
+              }
+              if ($null -ne $process) { $process.Dispose() }
+              if ($createdProfile -and (Test-Path -LiteralPath $profileData)) { Remove-Item -LiteralPath $profileData -Recurse -Force -ErrorAction SilentlyContinue }
+            }
+            $binaryAfter = (Get-FileHash -LiteralPath $Binary -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($binaryAfter -cne $binaryBefore) { $problems.Add('The apphost changed during the fresh software-render cell.') }
+            $result = [ordered]@{
+              name = 'fresh-software-render'; source_sha = $env:REQUESTED_SOURCE; binary_sha256_before = $binaryBefore; binary_sha256_after = $binaryAfter
+              requested_mode = '--startup'; observed_mode = 'normal startup'; persisted_setting = 'use_software_rendering=true'
+              software_render = $true; fresh_process = $true; process_id = $processId; exit_code = $exitCode; process_deadline_seconds = 30
+              timed_out = $timedOut; killed_owned_process = $killed; started_utc = $startedAt.ToString('O'); finished_utc = [DateTimeOffset]::UtcNow.ToString('O')
+              ok = $problems.Count -eq 0; problems = @($problems)
+            }
+            $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $directory 'receipt.json') -Encoding utf8
+            $results.Add($result)
+            if ($problems.Count) { Write-Warning 'Fresh software-render cell failed; preserving its receipt and continuing independent cells.' }
           }
           $focused = @(
             @{ name = 'pairing'; mode = '--ui-pairing-smoke' },
@@ -226,6 +310,9 @@ jobs:
           )
           foreach ($cell in $focused) { Invoke-DesktopCell $cell.name $cell.mode 'en-US' 'en' }
           Invoke-DesktopCell 'pairing-clipboard' '--ui-pairing-smoke' 'en-US' 'en' $true
+          Invoke-DesktopCell -Name 'software-render' -Mode '--receiver-settings-regression' -Culture 'en-US' -Language 'en' -SoftwareRender $true
+          Invoke-DesktopCell -Name 'software-render-fresh-normal' -Mode '--receiver-settings-regression' -Culture 'en-US' -Language 'en' -DirectoryName 'software-render' -ReportName 'normal-report.json' -ReceiptName 'receipt-fresh-normal.json'
+          Invoke-FreshSoftwareRenderCell $binary
           foreach ($culture in @('en-US', 'zh-TW')) {
             foreach ($language in @('en', 'zh-CN', 'zh-TW')) { Invoke-DesktopCell "full-$culture-$language" 'full' $culture $language }
           }

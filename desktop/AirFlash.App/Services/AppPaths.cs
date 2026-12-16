@@ -16,11 +16,46 @@ public static class AppPaths
     public static bool IsDevelopment => AppVersion.IsDevelopment(InformationalVersion, AssemblyVersion);
     public static string DataDirectory { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), Name);
     public static string LogDirectory => Path.Combine(DataDirectory, "logs");
+    private static readonly Dictionary<string, long> ProcessLogOffsets = new(StringComparer.OrdinalIgnoreCase);
     public static void Log(string message)
     {
-        try { lock (LogLock) { Directory.CreateDirectory(LogDirectory); File.AppendAllText(Path.Combine(LogDirectory, $"wpf-{DateTime.Today:yyyy-MM-dd}.log"), $"{DateTime.Now:O} {message}{Environment.NewLine}"); } }
+        try
+        {
+            lock (LogLock)
+            {
+                Directory.CreateDirectory(LogDirectory);
+                var path = Path.Combine(LogDirectory, $"wpf-{DateTime.Today:yyyy-MM-dd}.log");
+                if (!ProcessLogOffsets.ContainsKey(path))
+                {
+                    var offset = 0L;
+                    if (File.Exists(path))
+                        using (var existing = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) offset = existing.Length;
+                    ProcessLogOffsets[path] = offset;
+                }
+                File.AppendAllText(path, $"{DateTime.Now:O} {message}{Environment.NewLine}");
+            }
+        }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+    internal static string ReadCurrentProcessLog()
+    {
+        List<KeyValuePair<string, long>> logs;
+        lock (LogLock) logs = ProcessLogOffsets.ToList();
+        var text = new System.Text.StringBuilder();
+        foreach (var (path, offset) in logs)
+        {
+            try
+            {
+                using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                stream.Seek(Math.Min(Math.Max(0, offset), stream.Length), SeekOrigin.Begin);
+                using var reader = new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: false);
+                text.Append(reader.ReadToEnd());
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        return text.ToString();
     }
     private static readonly object LogLock = new();
     internal static byte[] ReadEmbeddedEngine()

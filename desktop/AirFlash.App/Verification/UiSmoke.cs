@@ -38,8 +38,13 @@ internal static class UiSmoke
             "every dispatched diagnostic mode selects isolated startup data without invoking its real service", checks);
         Check(string.Equals(Program.DiagnosticStartupDataDirectory, AppPaths.DataDirectory, StringComparison.OrdinalIgnoreCase),
             "startup diagnostic data uses the smoke output directory before the harness starts", checks);
-        var startupLogs = Directory.GetFiles(Path.Combine(AppPaths.DataDirectory, "logs"), "wpf-*.log");
-        var startupText = string.Join("\n", startupLogs.Select(File.ReadAllText));
+        var logsDirectory = Path.Combine(AppPaths.DataDirectory, "logs");
+        Directory.CreateDirectory(logsDirectory);
+        File.WriteAllText(Path.Combine(logsDirectory, "wpf-2000-01-01.log"),
+            "stale-run-marker Startup stage=platform\nStartup stage=wpf-resources ready\nStartup stage=renderer mode=software\n");
+        var startupText = AppPaths.ReadCurrentProcessLog();
+        Check(!startupText.Contains("stale-run-marker", StringComparison.Ordinal),
+            "startup log checks ignore stale daily logs from earlier runs", checks);
         Check(startupText.Contains("Startup stage=platform", StringComparison.Ordinal)
             && startupText.Contains("Startup stage=wpf-resources ready", StringComparison.Ordinal),
             "both startup stages are recorded in isolated smoke logs", checks);
@@ -515,13 +520,47 @@ internal static class UiSmoke
                 && summary.GetProperty("transport").GetProperty("members")[0].Text("host") == "synthetic-b",
                 "Copied history identifies a receiver that has left the current transport", checks);
 
+            const string diagnosticHost = "synthetic-monitor.local";
+            var userPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AirFlashSynthetic", "config.json");
+            factory.EmitEvent!(new { @event = "peer_info", host = diagnosticHost, model = "SyntheticModel2,1", source_version = "354.54.6" });
+            factory.EmitEvent!(new { @event = "negotiated", receiver_id = "synthetic-monitor", host = diagnosticHost, port = 7000, codec = "alac", transport = "realtime", timing = "ptp", clock_role = "sender", sample_rate = 48000, effective_latency_ms = 200, requested_latency_ms = 200 });
+            factory.EmitEvent!(new { @event = "clock_status", phase = "ready", engine_path = "C:/Synthetic/engine/airflash-engine.exe", network = new { last_receive_error = new { kind = "timeout", os_code = 110 } }, members = new[] { new { host = diagnosticHost, local_address = "192.0.2.44", mode = "sender", ready = true, exchanges = 2, offset_ns = 1000 } } });
+            factory.EmitEvent!(new { @event = "warning", code = "automatic_start_probe", channel = "preemption", host = diagnosticHost, status_flags = 131072UL, round = 1, outcome = "Free", recovered = false, message = $"Synthetic probe host {diagnosticHost} at 192.0.2.44 path {userPath}" });
+            await Until(() => app.Snapshot.Diagnostics is { Negotiated: { Count: > 0 }, Warnings: { Count: > 0 }, PeerInfo: { Count: > 0 }, ClockStatus: { ValueKind: JsonValueKind.Object } });
             var savedText = await File.ReadAllTextAsync(await app.ExportDiagnosticsAsync());
             using var saved = JsonDocument.Parse(savedText);
-            Check(saved.RootElement.TryGetProperty("playback_diagnostics", out var desktopDiagnostics)
-                && desktopDiagnostics.TryGetProperty("negotiated", out _)
-                && desktopDiagnostics.TryGetProperty("warnings", out _)
-                && desktopDiagnostics.TryGetProperty("clock_status", out _),
+            Check(saved.RootElement.TryGetProperty("playback_diagnostics", out var desktopDiagnostics),
                 "Export includes the desktop playback diagnostics projection", checks);
+            var negotiatedProjection = desktopDiagnostics.GetProperty("negotiated");
+            var warningsProjection = desktopDiagnostics.GetProperty("warnings");
+            var peerProjection = desktopDiagnostics.GetProperty("peer_info");
+            var clockProjection = desktopDiagnostics.GetProperty("clock_status");
+            Check(negotiatedProjection.ValueKind == JsonValueKind.Array && negotiatedProjection.GetArrayLength() > 0
+                && warningsProjection.ValueKind == JsonValueKind.Array && warningsProjection.GetArrayLength() > 0
+                && peerProjection.ValueKind == JsonValueKind.Array && peerProjection.GetArrayLength() > 0
+                && clockProjection.ValueKind == JsonValueKind.Object,
+                "Export includes non-empty desktop playback diagnostics projection", checks);
+            var negotiated = negotiatedProjection.EnumerateArray().Last();
+            Check(negotiated.Text("codec") == "alac" && negotiated.Text("transport") == "realtime" && negotiated.Text("timing") == "ptp"
+                && negotiated.Integer("sample_rate") == 48000 && negotiated.Integer("effective_latency_ms") == 200
+                && !negotiated.TryGetProperty("host", out _),
+                "Playback diagnostics keep negotiated allowlist without raw host fields", checks);
+            var warning = warningsProjection.EnumerateArray().Single(item => item.Text("code") == "automatic_start_probe");
+            Check(warning.Integer("status_flags") == 131072 && warning.Integer("round") == 1 && warning.Text("outcome") == "Free"
+                && warning.Text("message").Contains("[user-path]", StringComparison.Ordinal)
+                && !warning.Text("message").Contains(diagnosticHost, StringComparison.Ordinal)
+                && !warning.Text("message").Contains("192.0.2.44", StringComparison.Ordinal),
+                "Playback diagnostics redact warning host, address and user path", checks);
+            Check(clockProjection.TryGetProperty("members", out var clockMembers) && clockMembers.GetArrayLength() == 1
+                && !clockProjection.TryGetProperty("engine_path", out _)
+                && !clockMembers[0].TryGetProperty("host", out _) && !clockMembers[0].TryGetProperty("local_address", out _),
+                "Playback diagnostics retain the clock summary without raw paths or addresses", checks);
+            Check(!savedText.Contains(diagnosticHost, StringComparison.Ordinal)
+                && !savedText.Contains("192.0.2.44", StringComparison.Ordinal)
+                && !savedText.Contains("engine_path", StringComparison.Ordinal)
+                && !savedText.Contains("synthetic-monitor", StringComparison.Ordinal)
+                && !savedText.Contains(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), StringComparison.OrdinalIgnoreCase),
+                "Saved diagnostics omit raw host, address, path and receiver identity values", checks);
             if (!saved.RootElement.TryGetProperty("counter_delta_history", out var savedHistory))
                 throw new InvalidOperationException("Saved diagnostics are missing playback counter history.");
             var savedMember = savedHistory.EnumerateArray()

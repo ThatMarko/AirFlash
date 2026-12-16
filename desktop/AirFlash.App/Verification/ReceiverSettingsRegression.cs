@@ -22,6 +22,8 @@ internal static class ReceiverSettingsRegression
         await MultiRoomRejectionClearsOnRemovalAsync(checks);
         await RemoveManualCleansGroupsAsync(checks);
         await DetachedValidationAsync(checks);
+        await ValidationPruningPreservesErrorsAsync(checks);
+        await PreLoadedValidationAsync(checks);
         await DisplayNameUpdatesWithoutFocusLossAsync(checks);
         await GeneralOptionsAsync(checks);
         await ResetAsync(checks);
@@ -132,7 +134,7 @@ internal static class ReceiverSettingsRegression
         var store = new MemoryStore();
         var discovery = new MockDiscovery { Items = [new("a", "A", "127.0.0.1"), new("b", "B", "127.0.0.2"), new("c", "C", "127.0.0.3")] };
         var engine = new MockFactory();
-        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), engine, Application.Current.Dispatcher);
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), engine, Application.Current.Dispatcher, isolatedVerification: true);
         app.SetPanelVisible(true); app.Start(); await app.Startup; await Pump();
         var window = new SettingsWindow(app); window.ViewModel.SelectedPage = SettingsViewModel.ReceiversPage; window.Show(); await Pump();
         var vm = window.ViewModel;
@@ -174,7 +176,7 @@ internal static class ReceiverSettingsRegression
                 new("classic", "Classic", "127.0.0.4") { Features = 0, SourceVersion = "354.54.6" }
             ]
         };
-        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), new MockFactory(), Application.Current.Dispatcher);
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), new MockFactory(), Application.Current.Dispatcher, isolatedVerification: true);
         app.SetPanelVisible(true); app.Start(); await app.Startup; await Pump();
         var window = new SettingsWindow(app); window.ViewModel.SelectedPage = SettingsViewModel.ReceiversPage; window.Show(); await Pump();
         var vm = window.ViewModel;
@@ -296,6 +298,53 @@ internal static class ReceiverSettingsRegression
                 "removing the invalid manual row prunes detached validation without dropping valid pending edits", checks);
             Check(await vm.ApplyAsync() && store.Saved.MasterVolume == 90,
                 "apply succeeds once detached validation errors are pruned", checks);
+        }
+        finally { window.Close(); }
+    }
+    private static async Task ValidationPruningPreservesErrorsAsync(List<string> checks)
+    {
+        var store = new MemoryStore();
+        var discovery = new MockDiscovery { Items = [new("a", "A", "127.0.0.1")] };
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), new MockFactory(), Application.Current.Dispatcher, isolatedVerification: true);
+        app.SetPanelVisible(true); app.Start(); await app.Startup; await Pump();
+        var window = new SettingsWindow(app); window.ViewModel.SelectedPage = 0; window.Show(); await Pump();
+        var vm = window.ViewModel;
+        try
+        {
+            vm.Draft.MasterVolume = 77;
+            store.Fail = true;
+            Check(!await vm.ApplyAsync() && vm.Error.Length > 0,
+                "failed apply exposes a non-validation error", checks);
+            var error = vm.Error;
+            store.Fail = false;
+            vm.SelectedPage = SettingsViewModel.AboutPage; await Drain();
+            Check(vm.Error == error && Descendants(window).OfType<TextBlock>().Any(text => text.Text == error),
+                "switching pages preserves a non-validation apply error during validation pruning", checks);
+        }
+        finally { window.Close(); }
+    }
+    private static async Task PreLoadedValidationAsync(List<string> checks)
+    {
+        var store = new MemoryStore();
+        var discovery = new MockDiscovery { Items = [new("a", "A", "127.0.0.1")] };
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), new MockFactory(), Application.Current.Dispatcher, isolatedVerification: true);
+        app.SetPanelVisible(true); app.Start(); await app.Startup; await Pump();
+        var window = new SettingsWindow(app); window.ViewModel.SelectedPage = 0; window.Show(); await Pump();
+        var vm = window.ViewModel;
+        try
+        {
+            vm.Draft.MasterVolume = 77;
+            vm.SelectedPage = SettingsViewModel.StreamingPage;
+            var latency = Descendants(window.PageContainer).OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == L.Get("Custom latency"));
+            Check(!latency.IsLoaded, "freshly added page control is validated before Loaded", checks);
+            latency.Text = "invalid"; await Drain();
+            Check(!vm.OkCommand.CanExecute(null) && vm.Error == L.Get("Correct the highlighted fields before applying."),
+                "validation errors raised before Loaded remain tracked and block OK", checks);
+            Check(!vm.ApplyCommand.CanExecute(null) && !vm.OkCommand.CanExecute(null) && latency.Text == "invalid",
+                "pre-loaded validation errors still block Apply and OK after layout", checks);
+            latency.Text = "5"; await Drain();
+            Check(vm.OkCommand.CanExecute(null) && vm.ApplyCommand.CanExecute(null) && vm.Error.Length == 0,
+                "correcting a pre-loaded validation error clears its tracking after Loaded", checks);
         }
         finally { window.Close(); }
     }
