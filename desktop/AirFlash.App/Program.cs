@@ -5,6 +5,7 @@ namespace AirFlash.App;
 
 internal static class Program
 {
+    internal const string SoftwareRenderOption = "--software-render";
     internal static string? DiagnosticStartupDataDirectory { get; private set; }
     private static readonly string[] FocusedUiModes =
     [
@@ -21,6 +22,9 @@ internal static class Program
     private static bool IsOtherDiagnosticMode(string option) => IsDnsHelperMode(option) || option is
         "--discovery-perf" or "--update-check" or "--self-check" or "--stability-check" or "--compat-check" or
         "--discovery-check" or "--audio-check";
+    // --software-render is a value-less normal-startup switch: it is intentionally
+    // absent from HasStartupValue, IsUiOption and IsOtherDiagnosticMode so it never
+    // consumes a following switch and does not select diagnostic data isolation.
     private static bool HasStartupValue(string option) => option is
         "--output" or "--self-check-output" or "--ui-language" or "--ui-culture" or "--tray-guid";
     // Advance over option values even when a path or language is spelled like a switch.

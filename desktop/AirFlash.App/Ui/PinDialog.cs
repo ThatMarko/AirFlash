@@ -21,14 +21,13 @@ public sealed class PinDialog : Window
         // a tab to a space, or truncates a single-line password at a line break.
         _password.PreviewTextInput += (_, args) =>
         {
-            if (args.Text.Any(c => char.IsControl(c) || c is '\u2028' or '\u2029')) args.Handled = true;
+            if (args.Text.Any(c => !PasswordInput.IsEditorCharacterAllowed(c))) args.Handled = true;
         };
         DataObject.AddPastingHandler(_password, (_, args) =>
         {
             var format = args.FormatToApply;
             if ((format != DataFormats.UnicodeText && format != DataFormats.Text)
-                || args.DataObject.GetData(format) is not string text || !ReceiverPassword.IsValid(text)
-                || text.IndexOfAny(['\t', '\v', '\f', '\u0085', '\u2028', '\u2029']) >= 0)
+                || args.DataObject.GetData(format) is not string text || !PasswordInput.IsPasteAllowed(text))
                 args.CancelCommand();
         });
         panel.Children.Add(receiver.RequiresPassword ? _password : _code);

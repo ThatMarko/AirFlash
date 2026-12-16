@@ -462,5 +462,15 @@
   "Audio chain": "オーディオ経路",
   "bit-exact": "ビット完全",
   "resampled": "リサンプリング済み",
-  "{0} one-frame corrections": "{0} 回の 1 フレーム補正"
+  "{0} one-frame corrections": "{0} 回の 1 フレーム補正",
+  "Name": "名前",
+  "Show master volume": "マスター音量を表示",
+  "Use software rendering": "ソフトウェア レンダリングを使用",
+  "Uses software rendering to avoid some GPU overlay tools. Takes effect after restarting AirFlash.": "ソフトウェア レンダリングを使用すると、一部の GPU オーバーレイ ツールを回避できます。AirFlash の再起動後に有効になります。",
+  "Diagnostics saved to {0}": "診断情報を {0} に保存しました",
+  "Now Playing source unavailable: {0}": "Now Playing のソースを利用できません: {0}",
+  "Cannot resolve IPv4 address: {0} ({1})": "IPv4 アドレスを解決できません: {0} ({1})",
+  "Now Playing deferred to the next session: {0}": "Now Playing を次のセッションに保留しました: {0}",
+  "Now Playing poll failed: {0}": "Now Playing のポーリングに失敗しました: {0}",
+  "The audio engine exited with code {0} (0x{1}).": "オーディオエンジンが終了しました（コード {0}、0x{1}）。"
 }

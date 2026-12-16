@@ -175,13 +175,17 @@ internal static class UiPairing
                         foreach (var (sample, rejected) in new[]
                         {
                             ("valid password", false), ("before\nafter", true), ("before\tafter", true),
-                            ("before\u2028after", true), (new string('界', 86), true)
+                            ("before\u2028after", true), (new string('界', 86), true),
+                            ("before\u0001after", true), ("before\u007fafter", true),
+                            ("before\u0080after", true), ("before\u0085after", true)
                         })
                         {
                             var data = new DataObject(DataFormats.UnicodeText, sample);
                             var paste = new DataObjectPastingEventArgs(data, false, DataFormats.UnicodeText);
+                            var before = box.Password; var enabled = pair.IsEnabled;
                             box.RaiseEvent(paste);
-                            Check(paste.CommandCancelled == rejected, "password paste validates the complete selected text", checks);
+                            Check(paste.CommandCancelled == rejected && box.Password == before && pair.IsEnabled == enabled,
+                                "password paste validates the complete selected text without changing the editor", checks);
                         }
                         Keyboard.Focus(box);
                         Type(box, "before\tafter");

@@ -201,6 +201,33 @@ internal static class StabilityCheck
         await StopAndStartAsync(app);
         Check(LastStart(engine).GetProperty("peers")[0].Integer("volume") == 28, "reconnect after mute restores the audible volume", checks);
         await Until(() => app.Receivers.Single().Volume == 28 && !app.Receivers.Single().VolumeSyncing);
+
+        // Hold the receiver confirmation open: the pending request must not be
+        // persisted until the engine reports the confirmed volume.
+        engine.VolumeConfirmationGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.VolumeConfirmationEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? request = null;
+        try
+        {
+            request = app.SetReceiverVolumeAsync(receiver.Id, 44);
+            await engine.VolumeConfirmationEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Until(() => app.ReceiverVolume(receiver.Id).Status == "pending" && app.ReceiverVolume(receiver.Id).Target == 44);
+            await app.FlushVolumeAsync();
+            Check(app.Settings.ReadOptions(receiver.Id).LastVolume == 28 && store.Saved.ReadOptions(receiver.Id).LastVolume == 28,
+                "pending volume is not remembered before receiver confirmation", checks);
+            engine.VolumeConfirmationGate.TrySetResult();
+            await request.WaitAsync(TimeSpan.FromSeconds(5));
+            await Until(() => app.ReceiverVolume(receiver.Id).Status == "confirmed" && app.ReceiverVolume(receiver.Id).Actual == 44);
+            await app.FlushVolumeAsync();
+            Check(app.Settings.ReadOptions(receiver.Id).LastVolume == 44 && store.Saved.ReadOptions(receiver.Id).LastVolume == 44,
+                "confirmed receiver volume is remembered in settings", checks);
+        }
+        finally
+        {
+            engine.VolumeConfirmationGate.TrySetResult();
+            if (request is not null)
+                try { await request; } catch (Exception) { }
+        }
     }
 
     private static JsonElement LastStart(UiSmoke.MockFactory engine)

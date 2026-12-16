@@ -36,6 +36,11 @@
                 <ComboBox ItemsSource="{x:Static vm:Choices.Themes}" DisplayMemberPath="Label" SelectedValuePath="Value" SelectedValue="{Binding Draft.Theme, Mode=TwoWay}" AutomationProperties.Name="{loc:Text 'Theme'}"/>
               </StackPanel>
             </Grid>
+            <StackPanel Margin="0,16,0,0">
+              <CheckBox Content="{loc:Text 'Show master volume'}" IsChecked="{Binding Draft.ShowMasterControl}" AutomationProperties.Name="{loc:Text 'Show master volume'}"/>
+              <CheckBox Content="{loc:Text 'Use software rendering'}" IsChecked="{Binding Draft.UseSoftwareRendering}" AutomationProperties.Name="{loc:Text 'Use software rendering'}" Margin="0,10,0,0"/>
+              <TextBlock Text="{loc:Text 'Uses software rendering to avoid some GPU overlay tools. Takes effect after restarting AirFlash.'}" Style="{StaticResource Hint}" Margin="26,4,0,0" TextWrapping="Wrap"/>
+            </StackPanel>
           </StackPanel>
         </Border>
         <Border Style="{StaticResource Card}">
@@ -260,8 +265,8 @@
               <Border Style="{StaticResource Card}">
                 <StackPanel>
                   <TextBlock Text="{Binding Name}" FontSize="15" FontWeight="SemiBold"/>
-                  <TextBlock Text="{loc:Text Name}" Margin="0,6,0,0"/>
-                  <TextBox Text="{Binding Options.DisplayName, Mode=TwoWay}" AutomationProperties.Name="{loc:Text Name}" ToolTip="{loc:Text Name}" Margin="0,4,0,0"/>
+                  <TextBlock Text="{loc:Text 'Name'}" Margin="0,6,0,0"/>
+                  <TextBox Text="{Binding Options.DisplayName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" AutomationProperties.Name="{loc:Text 'Name'}" ToolTip="{loc:Text 'Name'}" Margin="0,4,0,0"/>
                   <TextBlock Text="{Binding Detail}" Style="{StaticResource Hint}" Margin="0,4,0,14"/>
                   <Grid Margin="0,0,0,14">
                     <Grid.ColumnDefinitions>

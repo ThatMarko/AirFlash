@@ -462,5 +462,15 @@
   "Audio chain": "音訊鏈路",
   "bit-exact": "位元精確",
   "resampled": "已重新取樣",
-  "{0} one-frame corrections": "{0} 次單音框校正"
+  "{0} one-frame corrections": "{0} 次單音框校正",
+  "Name": "名稱",
+  "Show master volume": "顯示主音量",
+  "Use software rendering": "使用軟體轉譯",
+  "Uses software rendering to avoid some GPU overlay tools. Takes effect after restarting AirFlash.": "使用軟體轉譯可避免某些 GPU 疊加工具。重新啟動 AirFlash 後生效。",
+  "Diagnostics saved to {0}": "診斷資訊已儲存至 {0}",
+  "Now Playing source unavailable: {0}": "正在播放來源無法使用：{0}",
+  "Cannot resolve IPv4 address: {0} ({1})": "無法解析 IPv4 位址：{0}（{1}）",
+  "Now Playing deferred to the next session: {0}": "正在播放已延至下個工作階段：{0}",
+  "Now Playing poll failed: {0}": "正在播放輪詢失敗：{0}",
+  "The audio engine exited with code {0} (0x{1}).": "音訊引擎已結束，結束代碼為 {0}（0x{1}）。"
 }

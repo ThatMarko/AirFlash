@@ -49,6 +49,7 @@ internal static class UiDiagnostics
             var streaming = Snapshot(app.Session, item => item.State == PlaybackState.Streaming);
             await app.ToggleAsync(receiver); await streaming; await Pump();
             await MetricsAsync(app, factory, 7); await Pump();
+            await VerifyDesktopDiagnosticsExportAsync(app, factory, checks);
             Check(Values(window) == ("—", "—") && app.Snapshot.Metrics is { PaddedFrames: null, FullyPaddedPackets: null },
                 "older capture events retain underruns and leave both new Monitor counters unavailable", checks);
             await CopyAsync(window, app, writer, store, factory, audio, checks, "Streaming with old producer");
@@ -314,6 +315,45 @@ internal static class UiDiagnostics
             var child = VisualTreeHelper.GetChild(root, i); yield return child;
             foreach (var nested in Descendants(child)) yield return nested;
         }
+    }
+    private static async Task VerifyDesktopDiagnosticsExportAsync(AppViewModel app, Factory factory, List<string> checks)
+    {
+        const string host = "synthetic-diagnostics.local";
+        var userPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AirFlashSynthetic", "config.json");
+        var connection = factory.Latest;
+        connection.Emit(new { @event = "peer_info", host, model = "SyntheticModel2,1", source_version = "354.54.6" });
+        connection.Emit(new { @event = "negotiated", receiver_id = "synthetic-receiver-id", host, port = 7000, codec = "alac", transport = "realtime", timing = "ptp", clock_role = "sender", sample_rate = 48000, effective_latency_ms = 200, requested_latency_ms = 200 });
+        connection.Emit(new { @event = "clock_status", phase = "ready", engine_path = "C:/Synthetic/engine/airflash-engine.exe", network = new { last_receive_error = new { kind = "timeout", os_code = 110 } }, members = new[] { new { host, local_address = "192.0.2.44", mode = "sender", ready = true, exchanges = 2, offset_ns = 1000 } } });
+        connection.Emit(new { @event = "warning", code = "automatic_start_probe", channel = "preemption", host, status_flags = 131072UL, round = 1, outcome = "Free", recovered = false, message = $"Synthetic probe host {host} at 192.0.2.44 path {userPath}" });
+        await Snapshot(app.Session, snapshot => snapshot.Diagnostics is
+        {
+            Negotiated: { Count: > 0 }, PeerInfo: { Count: > 0 }, Warnings: { Count: > 0 },
+            ClockStatus: { ValueKind: JsonValueKind.Object }
+        });
+        var path = await app.ExportDiagnosticsAsync();
+        var text = await File.ReadAllTextAsync(path);
+        using var document = JsonDocument.Parse(text);
+        var root = document.RootElement;
+        Check(root.TryGetProperty("playback_diagnostics", out var playback), "saved diagnostics include desktop playback diagnostics", checks);
+        var negotiated = playback.GetProperty("negotiated").EnumerateArray().Single(item => item.Text("codec") == "alac");
+        Check(negotiated.Text("transport") == "realtime" && negotiated.Text("timing") == "ptp"
+            && negotiated.Integer("sample_rate") == 48000 && negotiated.Integer("effective_latency_ms") == 200
+            && !negotiated.TryGetProperty("host", out _),
+            "saved diagnostics keep the negotiated allowlist without raw host fields", checks);
+        var warning = playback.GetProperty("warnings").EnumerateArray().Single(item => item.Text("code") == "automatic_start_probe");
+        Check(warning.Integer("status_flags") == 131072 && warning.Integer("round") == 1 && warning.Text("outcome") == "Free"
+            && warning.Text("message").Contains("[user-path]", StringComparison.Ordinal),
+            "saved diagnostics retain pre-start probe evidence and redact the warning path", checks);
+        var peer = playback.GetProperty("peer_info").EnumerateArray().Single(item => item.Text("model") == "SyntheticModel2,1");
+        Check(peer.Text("source_version") == "354.54.6" && !peer.TryGetProperty("host", out _),
+            "saved diagnostics retain peer model and firmware without raw hosts", checks);
+        Check(playback.TryGetProperty("clock_status", out var clock) && clock.Text("phase") == "ready"
+            && !clock.TryGetProperty("engine_path", out _) && clock.GetProperty("members").GetArrayLength() == 1,
+            "saved diagnostics retain the redacted clock status summary", checks);
+        Check(!text.Contains(host, StringComparison.Ordinal) && !text.Contains("192.0.2.44", StringComparison.Ordinal)
+            && !text.Contains("engine_path", StringComparison.Ordinal) && !text.Contains("synthetic-receiver-id", StringComparison.Ordinal)
+            && !text.Contains(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), StringComparison.OrdinalIgnoreCase),
+            "saved desktop diagnostics omit raw hosts, addresses, paths and receiver identities", checks);
     }
     private static void Check(bool condition, string name, List<string> checks)
     { if (!condition) throw new InvalidOperationException("Diagnostics: " + name); checks.Add(name); }

@@ -1,5 +1,9 @@
 using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Automation.Peers;
+using System.Windows.Automation.Provider;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Threading;
 using AirFlash.App.Services;
 using AirFlash.App.Ui;
@@ -15,6 +19,11 @@ internal static class ReceiverSettingsRegression
         await CapabilitiesAfterEngineStartupAsync(checks);
         await ProfilesAndLatencyAsync(checks, directory);
         await MultiRoomAsync(checks);
+        await MultiRoomRejectionClearsOnRemovalAsync(checks);
+        await RemoveManualCleansGroupsAsync(checks);
+        await DetachedValidationAsync(checks);
+        await DisplayNameUpdatesWithoutFocusLossAsync(checks);
+        await GeneralOptionsAsync(checks);
         await ResetAsync(checks);
         await ResetFailuresAsync(checks);
     }
@@ -23,6 +32,13 @@ internal static class ReceiverSettingsRegression
     private static async Task Pump() { await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); await Task.Delay(30); }
     private static async Task Until(Func<bool> condition)
     { using var stop = new CancellationTokenSource(5000); while (!condition()) await Task.Delay(20, stop.Token); }
+    private static async Task Drain()
+    {
+        await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Loaded);
+        await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ContextIdle);
+    }
+    private static void Invoke(Button button)
+        => ((IInvokeProvider)new ButtonAutomationPeer(button).GetPattern(PatternInterface.Invoke)!).Invoke();
     private static MockDiscovery Discovery() => new() { Items = [new("a", "A", "127.0.0.1") { FollowReceiverClock = true }, new("b", "B", "127.0.0.2")] };
     private static async Task CapabilitiesAfterEngineStartupAsync(List<string> checks)
     {
@@ -143,6 +159,218 @@ internal static class ReceiverSettingsRegression
             await app.StopAsync();
         }
         finally { window.Close(); }
+    }
+    private static async Task MultiRoomRejectionClearsOnRemovalAsync(List<string> checks)
+    {
+        var store = new MemoryStore();
+        const ulong airPlay2 = 1UL << 40;
+        var discovery = new MockDiscovery
+        {
+            Items =
+            [
+                new("a", "A", "127.0.0.1") { Features = airPlay2, SourceVersion = "354.54.6" },
+                new("b", "B", "127.0.0.2") { Features = airPlay2, SourceVersion = "354.54.6" },
+                new("c", "C", "127.0.0.3") { Features = airPlay2, SourceVersion = "354.54.6" },
+                new("classic", "Classic", "127.0.0.4") { Features = 0, SourceVersion = "354.54.6" }
+            ]
+        };
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), new MockFactory(), Application.Current.Dispatcher);
+        app.SetPanelVisible(true); app.Start(); await app.Startup; await Pump();
+        var window = new SettingsWindow(app); window.ViewModel.SelectedPage = SettingsViewModel.ReceiversPage; window.Show(); await Pump();
+        var vm = window.ViewModel;
+        try
+        {
+            vm.Draft.SoftwareGroups.Add(new()
+            {
+                Id = "software:rejection", Name = "Group", GroupMode = "multi_room", LeftId = "a", RightId = "b",
+                Members =
+                [
+                    new GroupMemberConfig { ReceiverId = "a", OffsetMs = 0 },
+                    new GroupMemberConfig { ReceiverId = "b", OffsetMs = 0 },
+                    new GroupMemberConfig { ReceiverId = "c", OffsetMs = 0 }
+                ]
+            });
+            await Pump();
+            var editor = vm.Groups.Single();
+            Check(editor.Members.Count == 3, "multi-room rejection fixture has three members", checks);
+            editor.Members[2].ReceiverId = "classic"; await Pump();
+            Check(editor.MembershipError == MixedGroupMessage.Action && editor.Members[2].ReceiverId == "c"
+                && editor.Group.Members[2].ReceiverId == "c" && !editor.HasMembershipConflict,
+                "mixed classic member selection is rejected with the localized message and unchanged membership", checks);
+            editor.Members[2].RemoveCommand.Execute(null); await Pump();
+            Check(editor.Members.Count == 2 && editor.MembershipError.Length == 0 && !editor.HasMembershipConflict,
+                "removing a member clears the stale rejection message after membership becomes valid", checks);
+            Check(await vm.ApplyAsync() && store.Saved.SoftwareGroups.Single().Members.Count == 2,
+                "valid multi-room group applies after clearing the rejection message", checks);
+        }
+        finally { window.Close(); }
+    }
+    private static async Task RemoveManualCleansGroupsAsync(List<string> checks)
+    {
+        var store = new MemoryStore();
+        var discovery = new MockDiscovery { Items = [new("a", "A", "127.0.0.1"), new("b", "B", "127.0.0.2"), new("c", "C", "127.0.0.3")] };
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), new MockFactory(), Application.Current.Dispatcher, isolatedVerification: true);
+        app.SetPanelVisible(true); app.Start(); await app.Startup; await Pump();
+        var window = new SettingsWindow(app); window.ViewModel.SelectedPage = SettingsViewModel.ReceiversPage; window.Show(); await Pump();
+        var vm = window.ViewModel;
+        try
+        {
+            vm.AddManual("Manual", "127.0.0.9", 7000); await Pump();
+            var manualId = vm.Receivers.Single(r => r.Receiver.IsManual).Receiver.Id;
+            Check(vm.GroupCandidates.Any(r => r.Id == manualId) && vm.MultiRoomCandidates.Any(r => r.Id == manualId),
+                "manual receiver joins both group candidate lists", checks);
+            vm.Draft.SoftwareGroups.Add(new() { Id = "software:remove-stereo", Name = "Stereo", LeftId = manualId, RightId = "a" });
+            vm.Draft.SoftwareGroups.Add(new()
+            {
+                Id = "software:remove-pair", Name = "Pair", GroupMode = "multi_room", LeftId = manualId, RightId = "b",
+                Members = [new GroupMemberConfig { ReceiverId = manualId, OffsetMs = 0 }, new GroupMemberConfig { ReceiverId = "b", OffsetMs = 10 }]
+            });
+            vm.Draft.SoftwareGroups.Add(new()
+            {
+                Id = "software:remove-trim", Name = "Trim", GroupMode = "multi_room", LeftId = manualId, RightId = "a",
+                Members =
+                [
+                    new GroupMemberConfig { ReceiverId = manualId, OffsetMs = 0 },
+                    new GroupMemberConfig { ReceiverId = "a", OffsetMs = 15 },
+                    new GroupMemberConfig { ReceiverId = "c", OffsetMs = -5 }
+                ]
+            });
+            await Pump();
+            Check(vm.Groups.Count == 3, "remove-manual fixture exposes stereo and multi-room groups", checks);
+            vm.Receivers.Single(r => r.Receiver.Id == manualId).RemoveCommand.Execute(null); await Pump();
+            Check(!vm.Draft.ManualReceivers.Any(r => r.Id == manualId) && vm.Receivers.All(r => r.Receiver.Id != manualId),
+                "manual receiver removal deletes the record and receiver row", checks);
+            Check(vm.GroupCandidates.All(r => r.Id != manualId) && vm.MultiRoomCandidates.All(r => r.Id != manualId),
+                "manual receiver removal drops it from group candidates", checks);
+            Check(vm.Draft.SoftwareGroups.All(g => g.Id is not ("software:remove-stereo" or "software:remove-pair"))
+                && vm.Draft.SoftwareGroups.Single().Id == "software:remove-trim"
+                && vm.Draft.SoftwareGroups.Single().Members.Select(m => m.ReceiverId).SequenceEqual(["a", "c"])
+                && vm.Draft.SoftwareGroups.Single().Members.Select(m => m.OffsetMs).SequenceEqual([15, -5]),
+                "removing a manual receiver splits stereo and two-member groups and trims multi-room members", checks);
+            Check(vm.Draft.Validate() is null && vm.HasChanges && vm.ApplyCommand.CanExecute(null),
+                "repaired draft after manual removal is valid and ready to apply", checks);
+            Check(await vm.ApplyAsync() && store.Saved.Validate() is null && store.Saved.ManualReceivers.Count == 0
+                && store.Saved.SoftwareGroups.All(g => g.MemberIds.All(id => id != manualId)),
+                "repaired group membership persists without the removed manual receiver", checks);
+        }
+        finally { window.Close(); }
+    }
+    private static async Task DetachedValidationAsync(List<string> checks)
+    {
+        var store = new MemoryStore();
+        var discovery = new MockDiscovery { Items = [new("a", "A", "127.0.0.1")] };
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), new MockFactory(), Application.Current.Dispatcher, isolatedVerification: true);
+        app.SetPanelVisible(true); app.Start(); await app.Startup; await Pump();
+        var window = new SettingsWindow(app); window.ViewModel.SelectedPage = 0; window.Show(); await Pump();
+        var vm = window.ViewModel;
+        try
+        {
+            var retries = Descendants(window).OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == L.Get("Maximum retry attempts"));
+            retries.Text = "invalid"; await Drain();
+            Check(!vm.ApplyCommand.CanExecute(null) && !vm.OkCommand.CanExecute(null),
+                "invalid General-page numeric text blocks Apply and OK", checks);
+            vm.SelectedPage = SettingsViewModel.ReceiversPage; await Drain();
+            Check(!vm.ApplyCommand.CanExecute(null) && !vm.OkCommand.CanExecute(null) && vm.Error.Length > 0,
+                "hidden cached page keeps blocking Apply and OK after page switch", checks);
+            vm.SelectedPage = 0; await Drain();
+            retries.Text = "5"; await Drain();
+            Check(vm.OkCommand.CanExecute(null) && vm.Error.Length == 0,
+                "correcting hidden page text clears its validation error", checks);
+
+            vm.AddManual("Manual", "127.0.0.9", 7000); await Pump();
+            vm.SelectedPage = SettingsViewModel.ReceiversPage; await Pump();
+            var manual = vm.Receivers.Single(r => r.Receiver.IsManual);
+            var manualExpander = Descendants(window).OfType<Expander>().Single(expander => ReferenceEquals(expander.DataContext, manual));
+            manualExpander.IsExpanded = true; await Pump();
+            var custom = Descendants(window).OfType<TextBox>().Single(box =>
+                ReferenceEquals(box.DataContext, manual)
+                && BindingOperations.GetBinding(box, TextBox.TextProperty)?.Path?.Path?.EndsWith("Options.CustomBufferMs", StringComparison.Ordinal) == true);
+            vm.Draft.MasterVolume = 90;
+            custom.Text = "invalid"; await Pump();
+            Check(!vm.ApplyCommand.CanExecute(null) && !vm.OkCommand.CanExecute(null) && vm.Error.Length > 0,
+                "invalid manual receiver numeric text blocks Apply and OK", checks);
+            manual.RemoveCommand.Execute(null);
+            await Drain();
+            Check(vm.Receivers.All(r => !r.Receiver.IsManual) && vm.Error.Length == 0
+                && vm.ApplyCommand.CanExecute(null) && vm.OkCommand.CanExecute(null),
+                "removing the invalid manual row prunes detached validation without dropping valid pending edits", checks);
+            Check(await vm.ApplyAsync() && store.Saved.MasterVolume == 90,
+                "apply succeeds once detached validation errors are pruned", checks);
+        }
+        finally { window.Close(); }
+    }
+    private static async Task DisplayNameUpdatesWithoutFocusLossAsync(List<string> checks)
+    {
+        var store = new MemoryStore();
+        var discovery = new MockDiscovery { Items = [new("a", "A", "127.0.0.1")] };
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), new MockFactory(), Application.Current.Dispatcher, isolatedVerification: true);
+        app.SetPanelVisible(true); app.Start(); await app.Startup; await Pump();
+        var window = new SettingsWindow(app); window.ViewModel.SelectedPage = SettingsViewModel.ReceiversPage; window.Show(); window.Activate(); await Pump();
+        var vm = window.ViewModel;
+        try
+        {
+            var row = vm.Receivers.Single(r => r.Receiver.Id == "a");
+            var textBox = Descendants(window).OfType<TextBox>().Single(box =>
+                ReferenceEquals(box.DataContext, row)
+                && BindingOperations.GetBinding(box, TextBox.TextProperty)?.Path?.Path == "Options.DisplayName");
+            textBox.BringIntoView(); await Pump();
+            Check(textBox.Focus() && textBox.IsKeyboardFocused, "display-name editor receives keyboard focus", checks);
+            var ok = (Button)window.FindName("OkButton");
+            textBox.Text = "Studio";
+            await Pump();
+            Check(textBox.IsKeyboardFocused && row.Options.DisplayName == "Studio" && vm.HasChanges && ok.IsEnabled,
+                "display-name edits reach the receiver options and enable OK before focus leaves", checks);
+            Invoke(ok);
+            await Until(() => store.Saved.ReadOptions("a").DisplayName == "Studio" && !vm.HasChanges);
+            Check(app.Settings.ReadOptions("a").DisplayName == "Studio" && store.Saved.ReadOptions("a").DisplayName == "Studio",
+                "default OK persists the display name edited without losing focus", checks);
+        }
+        finally { window.Close(); }
+    }
+    private static async Task GeneralOptionsAsync(List<string> checks)
+    {
+        var store = new MemoryStore();
+        await using var app = new AppViewModel(store, Discovery(), new MockAutostart(), new MockAudio(), new MockFactory(), Application.Current.Dispatcher, isolatedVerification: true);
+        app.SetPanelVisible(true); app.Start(); await app.Startup; await Pump();
+        var window = new SettingsWindow(app); window.ViewModel.SelectedPage = 0; window.Show(); await Pump();
+        var vm = window.ViewModel;
+        ControlPanel? panel = null;
+        try
+        {
+            var masterCheck = Descendants(window).OfType<CheckBox>().Single(box => AutomationProperties.GetName(box) == L.Get("Show master volume"));
+            var softwareCheck = Descendants(window).OfType<CheckBox>().Single(box => AutomationProperties.GetName(box) == L.Get("Use software rendering"));
+            Check(masterCheck.Content as string == L.Get("Show master volume") && masterCheck.IsChecked == true && vm.Draft.ShowMasterControl,
+                "General page exposes the Show master volume checkbox with its saved default", checks);
+            Check(softwareCheck.Content as string == L.Get("Use software rendering") && softwareCheck.IsChecked == false && !vm.Draft.UseSoftwareRendering,
+                "General page exposes the software rendering checkbox with its opt-in default", checks);
+            Check(Descendants(window).OfType<TextBlock>().Any(text => text.Text == L.Get("Uses software rendering to avoid some GPU overlay tools. Takes effect after restarting AirFlash.")),
+                "General page explains the software rendering restart requirement", checks);
+            masterCheck.IsChecked = false;
+            softwareCheck.IsChecked = true;
+            vm.Draft.MasterVolume = 70;
+            await Pump();
+            Check(!vm.Draft.ShowMasterControl && vm.Draft.UseSoftwareRendering && vm.ApplyCommand.CanExecute(null),
+                "General page toggles update the draft and enable Apply", checks);
+            Check(await vm.ApplyAsync() && !app.Settings.ShowMasterControl && app.Settings.UseSoftwareRendering
+                && !store.Saved.ShowMasterControl && store.Saved.UseSoftwareRendering && store.Saved.MasterVolume == 70,
+                "General page checkboxes persist show-master-volume and software-rendering settings", checks);
+            panel = new ControlPanel(app); panel.ShowPanel(); await Pump();
+            var label = (TextBlock)panel.FindName("MasterVolumeLabel");
+            Check(!label.IsVisible && app.Settings.MasterVolume == 70,
+                "hidden master control does not alter the master volume setting", checks);
+            softwareCheck.IsChecked = false; await Pump();
+            vm.CancelCommand.Execute(null); await Pump();
+            Check(app.Settings.UseSoftwareRendering && store.Saved.UseSoftwareRendering,
+                "cancelling an unapplied software-rendering change retains the saved setting", checks);
+            var reopened = new SettingsWindow(app); reopened.ViewModel.SelectedPage = 0; reopened.Show(); await Pump();
+            try
+            {
+                var reloaded = Descendants(reopened).OfType<CheckBox>().Single(box => AutomationProperties.GetName(box) == L.Get("Use software rendering"));
+                Check(reloaded.IsChecked == true, "reopened settings show the saved software-rendering preference", checks);
+            }
+            finally { reopened.Close(); }
+        }
+        finally { panel?.ShutdownPanel(); window.Close(); }
     }
     private static async Task ResetAsync(List<string> checks)
     {

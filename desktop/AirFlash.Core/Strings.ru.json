@@ -462,5 +462,15 @@
   "Audio chain": "Аудиотракт",
   "bit-exact": "побитово",
   "resampled": "с ресемплингом",
-  "{0} one-frame corrections": "Коррекций на один кадр: {0}"
+  "{0} one-frame corrections": "Коррекций на один кадр: {0}",
+  "Name": "Имя",
+  "Show master volume": "Показывать общую громкость",
+  "Use software rendering": "Использовать программный рендеринг",
+  "Uses software rendering to avoid some GPU overlay tools. Takes effect after restarting AirFlash.": "Программный рендеринг помогает избежать некоторых наложений GPU. Изменение вступит в силу после перезапуска AirFlash.",
+  "Diagnostics saved to {0}": "Диагностика сохранена в {0}",
+  "Now Playing source unavailable: {0}": "Источник Now Playing недоступен: {0}",
+  "Cannot resolve IPv4 address: {0} ({1})": "Не удалось определить IPv4-адрес: {0} ({1})",
+  "Now Playing deferred to the next session: {0}": "Now Playing отложено до следующего сеанса: {0}",
+  "Now Playing poll failed: {0}": "Не удалось опросить Now Playing: {0}",
+  "The audio engine exited with code {0} (0x{1}).": "Аудиодвижок завершил работу с кодом {0} (0x{1})."
 }

@@ -46,6 +46,14 @@ public partial class App : Application
         }
         catch (Exception error) { _verificationCultureError = error; }
     }
+    private static bool _softwareRenderingApplied;
+    private static void ApplySoftwareRendering()
+    {
+        if (_softwareRenderingApplied) return;
+        System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+        _softwareRenderingApplied = true;
+        AppPaths.Log("Startup stage=renderer mode=software");
+    }
     private SingleInstance? _instance;
     private ThemeService? _theme;
     private AppViewModel? _viewModel;
@@ -71,6 +79,7 @@ public partial class App : Application
                 Shutdown(1); return;
             }
             L.Initialize(smokeLanguage);
+            if (options.Contains(Program.SoftwareRenderOption)) ApplySoftwareRendering();
             base.OnStartup(args);
             Resources["LatencyChoices"] = Choices.Latencies;
             if (options.Contains("--discovery-perf"))
@@ -99,6 +108,7 @@ public partial class App : Application
             _theme = new();
             var store = new SettingsStore(Path.Combine(AppPaths.DataDirectory, "config.json"));
             var initial = store.Load();
+            if (!_softwareRenderingApplied && initial.UseSoftwareRendering) ApplySoftwareRendering();
             _uiLanguage = initial.UiLanguage;
             _uiTheme = initial.Theme;
             _theme.SetPreference(_uiTheme);

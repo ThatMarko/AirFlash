@@ -927,11 +927,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         }
         else await Session.SetDeviceVolumeAsync(id, 0);
     }
-    public Task SetReceiverVolumeAsync(string id, int value)
-    {
-        RememberDeviceVolume(id, value);
-        return Session.SetDeviceVolumeAsync(id, value);
-    }
+    public Task SetReceiverVolumeAsync(string id, int value) => Session.SetDeviceVolumeAsync(id, value);
     /// <summary>
     /// Remember the last confirmed device volume so the next session can restore
     /// it before streaming starts. Zero is the mute state, not a volume, and
@@ -1066,9 +1062,12 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
                 {
                     if (!_closing && Session.IsIntentCurrent(owner.AutomaticIntent))
                     {
-                        var changedMemberships = draft.SoftwareGroups.Where(group => baseline.SoftwareGroups.FirstOrDefault(previous => previous.Id == group.Id) is { } previous
-                            && (previous.IsMultiRoom != group.IsMultiRoom || !previous.MemberIds.SequenceEqual(group.MemberIds)))
-                        .Select(group => group.Id).ToArray();
+                        var changedMemberships = baseline.SoftwareGroups.Select(group => group.Id)
+                            .Except(draft.SoftwareGroups.Select(group => group.Id))
+                            .Concat(draft.SoftwareGroups.Where(group => baseline.SoftwareGroups.FirstOrDefault(previous => previous.Id == group.Id) is { } previous
+                                && (previous.IsMultiRoom != group.IsMultiRoom || !previous.MemberIds.SequenceEqual(group.MemberIds)))
+                                .Select(group => group.Id))
+                            .ToArray();
                         var context = CaptureSessionSettingsContext(baseline.Receivers.Keys.Except(draft.Receivers.Keys), changedMemberships);
                         var expected = owner;
                         if (owner.Snapshot.Receiver is { IsSoftwareGroup: true } active && changedMemberships.Contains(active.Id)
@@ -1140,7 +1139,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     {
         var capture = await DiagnosticExport.CaptureAsync(Session).ConfigureAwait(false);
         var discovery = (_discovery as IDiscoveryDiagnostics)?.SnapshotDiagnostics();
-        var bundle = DiagnosticExport.Compose(AppPaths.DisplayVersion, EngineVersion, capture.Summary, capture.CounterHistory, discovery);
+        var bundle = DiagnosticExport.Compose(AppPaths.DisplayVersion, EngineVersion, capture.Summary, capture.CounterHistory, discovery, capture.Diagnostics);
         var path = DiagnosticExport.Write(AppPaths.LogDirectory, bundle);
         AppPaths.Log($"Diagnostics exported to {path}");
         return path;

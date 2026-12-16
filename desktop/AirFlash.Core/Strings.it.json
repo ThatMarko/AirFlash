@@ -462,5 +462,15 @@
   "Audio chain": "Catena audio",
   "bit-exact": "bit-exact",
   "resampled": "ricampionato",
-  "{0} one-frame corrections": "{0} correzioni di un frame"
+  "{0} one-frame corrections": "{0} correzioni di un frame",
+  "Name": "Nome",
+  "Show master volume": "Mostra volume principale",
+  "Use software rendering": "Usa rendering software",
+  "Uses software rendering to avoid some GPU overlay tools. Takes effect after restarting AirFlash.": "Il rendering software evita alcuni strumenti di sovrapposizione GPU. Ha effetto dopo il riavvio di AirFlash.",
+  "Diagnostics saved to {0}": "Diagnostica salvata in {0}",
+  "Now Playing source unavailable: {0}": "Sorgente Now Playing non disponibile: {0}",
+  "Cannot resolve IPv4 address: {0} ({1})": "Impossibile risolvere l’indirizzo IPv4: {0} ({1})",
+  "Now Playing deferred to the next session: {0}": "Now Playing rinviato alla prossima sessione: {0}",
+  "Now Playing poll failed: {0}": "Interrogazione di Now Playing non riuscita: {0}",
+  "The audio engine exited with code {0} (0x{1}).": "Il motore audio è terminato con codice {0} (0x{1})."
 }

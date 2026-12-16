@@ -457,9 +457,15 @@ public sealed class SettingsViewModel : ObservableObject, IDisposable
         if (!CanEdit) return;
         var manual = Draft.ManualReceivers.FirstOrDefault(r => r.Id == id);
         if (manual is null) return;
-        Draft.ManualReceivers.Remove(manual); Draft.Receivers.Remove(id);
-        var row = Receivers.FirstOrDefault(r => r.Receiver.Id == id); if (row is not null) { row.Dispose(); Receivers.Remove(row); }
-        SyncSubscriptions(); RefreshValidation();
+        var updating = _updating;
+        _updating = true;
+        try
+        {
+            Draft.ManualReceivers.Remove(manual); Draft.Receivers.Remove(id);
+            SoftwareStereo.RemoveReceiver(Draft, id);
+        }
+        finally { _updating = updating; }
+        RefreshCatalog(); RefreshValidation();
     }
     public async Task LoadApplicationsAsync()
     {
@@ -782,7 +788,7 @@ public sealed class SoftwareGroupEditor : ObservableObject, IDisposable
     private readonly Action _changed;
     private readonly Func<bool> _canEdit;
     private readonly ObservableCollection<StreamChoice> _rates = [];
-    private bool _rejected, _hasMembershipConflict;
+    private bool _hasMembershipConflict;
     private string _membershipError = "", _membershipWarning = "";
     public ObservableCollection<StreamChoice> RateChoices => _rates;
     public bool HasInvalidRate { get; private set; }
@@ -820,7 +826,7 @@ public sealed class SoftwareGroupEditor : ObservableObject, IDisposable
             MembershipWarning = "";
             return;
         }
-        if (!_rejected) MembershipError = "";
+        MembershipError = "";
         MembershipWarning = ids.Length >= 2 && resolved.Any(member => member.Support == AirPlayCapability.Unknown)
             ? L.Get(MixedGroupMessage.UnknownCapabilityKey) : "";
     }
@@ -841,11 +847,11 @@ public sealed class SoftwareGroupEditor : ObservableObject, IDisposable
         if (otherId.Length > 0) membership.TryAdd(Resolve(otherId), out _);
         if (!membership.TryAdd(Resolve(id), out var error))
         {
-            _rejected = true; MembershipError = error ?? "";
+            MembershipError = error ?? "";
             Notify(nameof(LeftId)); Notify(nameof(RightId));
             return;
         }
-        _rejected = false; MembershipError = "";
+        MembershipError = "";
         if (left) Group.LeftId = id; else Group.RightId = id;
         Notify(nameof(LeftId)); Notify(nameof(RightId));
         RefreshMembership();
@@ -861,10 +867,10 @@ public sealed class SoftwareGroupEditor : ObservableObject, IDisposable
         foreach (var other in otherIds) membership.TryAdd(Resolve(other), out _);
         if (!membership.TryAdd(Resolve(id), out var error))
         {
-            _rejected = true; MembershipError = error ?? "";
+            MembershipError = error ?? "";
             return false;
         }
-        _rejected = false; MembershipError = "";
+        MembershipError = "";
         config.ReceiverId = id;
         RefreshMembership();
         return true;
@@ -926,7 +932,7 @@ public sealed class SoftwareGroupEditor : ObservableObject, IDisposable
         {
             if (!canEdit()) return;
             group.Swap();
-            _rejected = false; RefreshMembership();
+            RefreshMembership();
             Notify(nameof(LeftId)); Notify(nameof(RightId));
         }, canEdit);
         RemoveCommand = new(remove, canEdit);

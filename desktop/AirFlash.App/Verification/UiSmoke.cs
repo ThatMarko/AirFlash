@@ -43,6 +43,18 @@ internal static class UiSmoke
         Check(startupText.Contains("Startup stage=platform", StringComparison.Ordinal)
             && startupText.Contains("Startup stage=wpf-resources ready", StringComparison.Ordinal),
             "both startup stages are recorded in isolated smoke logs", checks);
+        var softwareRender = options.Contains(Program.SoftwareRenderOption);
+        Check((System.Windows.Media.RenderOptions.ProcessRenderMode == System.Windows.Interop.RenderMode.SoftwareOnly) == softwareRender,
+            "initial WPF render mode is SoftwareOnly exactly when --software-render is requested", checks);
+        Check(startupText.Contains("Startup stage=renderer mode=software", StringComparison.Ordinal) == softwareRender,
+            "software render mode is logged exactly when requested", checks);
+        Check(Program.StartupOptions([Program.SoftwareRenderOption, "--ui-smoke"]).SequenceEqual([Program.SoftwareRenderOption, "--ui-smoke"])
+            && Program.StartupOptions(["--ui-smoke", Program.SoftwareRenderOption]).Contains(Program.SoftwareRenderOption),
+            "--software-render is a value-less switch that does not consume a following option", checks);
+        Check(!Program.NeedsDiagnosticIsolation([Program.SoftwareRenderOption]) && !Program.IsDiagnostic([Program.SoftwareRenderOption]),
+            "normal startup with --software-render keeps the real data directory", checks);
+        Program.ValidateUiVerificationArguments(["--ui-smoke", Program.SoftwareRenderOption]);
+        checks.Add("--software-render is accepted alongside UI verification");
         Check(!Metadata.SmtcNowPlayingSource.HasMetadata(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Stopped)
             && !Metadata.SmtcNowPlayingSource.HasMetadata(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Closed)
             && Metadata.SmtcNowPlayingSource.HasMetadata(Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus.Paused)
@@ -505,6 +517,11 @@ internal static class UiSmoke
 
             var savedText = await File.ReadAllTextAsync(await app.ExportDiagnosticsAsync());
             using var saved = JsonDocument.Parse(savedText);
+            Check(saved.RootElement.TryGetProperty("playback_diagnostics", out var desktopDiagnostics)
+                && desktopDiagnostics.TryGetProperty("negotiated", out _)
+                && desktopDiagnostics.TryGetProperty("warnings", out _)
+                && desktopDiagnostics.TryGetProperty("clock_status", out _),
+                "Export includes the desktop playback diagnostics projection", checks);
             if (!saved.RootElement.TryGetProperty("counter_delta_history", out var savedHistory))
                 throw new InvalidOperationException("Saved diagnostics are missing playback counter history.");
             var savedMember = savedHistory.EnumerateArray()
@@ -1049,6 +1066,8 @@ internal static class UiSmoke
         public bool AutoReady = true;
         public bool SupportsAdaptiveLead;
         public Action<object>? EmitEvent;
+        public TaskCompletionSource? VolumeConfirmationGate { get; set; }
+        public TaskCompletionSource? VolumeConfirmationEntered { get; set; }
         public ConcurrentQueue<JsonElement> Commands { get; } = new();
         /// <summary>Simulated per-host hardware volume, shared across connections.</summary>
         public ConcurrentDictionary<string, int> DeviceVolumes { get; } = new();
@@ -1112,7 +1131,13 @@ internal static class UiSmoke
                 var host = data.Text("host"); if (host.Length == 0) host = _host;
                 Emit(session, new { @event = "device_volume", host, volume = _volumes[host], sequence, status = "pending", available = true });
                 _ = Task.Run(async () => {
-                    await Task.Delay(350); _volumes[host] = value; factory.DeviceVolumes[host] = value;
+                    if (factory.VolumeConfirmationGate is { } gate)
+                    {
+                        factory.VolumeConfirmationEntered?.TrySetResult();
+                        await gate.Task;
+                    }
+                    else await Task.Delay(350);
+                    _volumes[host] = value; factory.DeviceVolumes[host] = value;
                     Emit(session, new { @event = "device_volume", host, volume = _volumes[host], sequence, status = "confirmed", available = true });
                 });
             }
