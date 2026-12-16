@@ -41,10 +41,11 @@
 //! samples. The first `Free` or `BusyElsewhere` verdict schedules a confirmation
 //! after [`CONFIRM_DELAY`].
 //!
-//! The group-wide gateway reference model ([`judge_all_failed`]) is exercised
-//! by tests. The live session does not run it. Each member's background probe
-//! completes independently, and the sender applies its verdict without
-//! waiting for a synchronized group round or connecting to the gateway.
+//! The group-wide gateway reference model ([`judge_all_failed`]) is wired into
+//! the live session through the asynchronous group coordinator: per-member
+//! background probes feed coordinated waves, and the sender runs the gateway
+//! reference on its own bounded worker without stalling the audio loop.
+//! Single-member sessions and partial waves never suppress.
 use crate::rtsp::{Cancellation, Connection, WireError, is_teardown_request};
 use anyhow::{Context, Result};
 use plist::Value;
@@ -94,8 +95,7 @@ pub const LIVENESS_PATIENCE_WINDOW: Duration = Duration::from_secs(60);
 /// already bounded by the sample count, not by the interval.
 pub const LIVENESS_RETRY: Duration = Duration::from_secs(3);
 
-/// The ports Q46's gateway reference probe tries, in order (the reference is
-/// not consulted by the session loop; see the module docs). The reference only
+/// The ports Q46's gateway reference probe tries, in order. The reference only
 /// needs **any** answer — a completed handshake and a returned RST are equally
 /// good proof that the gateway's stack is on our path — so the first common
 /// port with a listener (or a reject) settles it. 443 comes first because a
@@ -397,8 +397,7 @@ pub enum LivenessSample {
     Probe(ReceiverLiveness),
     /// Every receiver of the group failed in the same round **and the gateway
     /// reference did not answer**, so the common cause is our own network rather
-    /// than N devices dying at once (Q42 + Q46). The session loop never sends
-    /// this today (the group-wide rule is not wired; see the module docs). This is not evidence about this
+    /// than N devices dying at once (Q42 + Q46). This is not evidence about this
     /// receiver: the verdict is `Unknown`, the escalation counter is neither
     /// advanced nor reset. The caller re-probes after [`LIVENESS_RETRY`] to
     /// re-evaluate the reference — a recovered gateway must end the suppression
@@ -530,7 +529,7 @@ impl GatewayReachability {
     }
 }
 
-/// The verdict of the test-only gateway model for one full polling round.
+/// The verdict of the gateway model for one full polling round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AllFailed {
     /// Not every receiver of a multi-receiver session failed this round: each
@@ -584,8 +583,6 @@ impl AllFailed {
 /// only consulted when no gateway could be discovered; when the gateway answers,
 /// time is irrelevant — the reference is the judgement, the clock is the
 /// fallback.
-///
-/// Not called by the session loop; see the module docs for why.
 pub fn judge_all_failed(
     probes: &[ReceiverLiveness],
     receivers: usize,
@@ -707,6 +704,29 @@ pub fn reference_reachability(ip: IpAddr, ports: &[u16], timeout: Duration) -> G
         }
     }
     GatewayReachability::Silent
+}
+
+/// Cancellable form of [`reference_reachability`] for the session's gateway
+/// worker. Returns `None` when `cancel` interrupts the attempt so a stopping
+/// session can abandon the reference probe without fabricating a reachability
+/// result. The result is still never a [`ReceiverLiveness`] and never reaches a
+/// [`Tracker`].
+pub fn reference_reachability_cancellable(
+    ip: IpAddr,
+    ports: &[u16],
+    timeout: Duration,
+    cancel: &Cancellation,
+) -> Option<GatewayReachability> {
+    for port in ports {
+        let liveness = receiver_liveness_cancellable(ip, *port, timeout, cancel)?;
+        if liveness.host_answered() {
+            return Some(GatewayReachability::Answered);
+        }
+    }
+    if cancel.is_cancelled() {
+        return None;
+    }
+    Some(GatewayReachability::Silent)
 }
 
 /// Discover the default gateway and probe it once. `None` means there is no
@@ -1334,14 +1354,17 @@ impl Tracker {
     /// [`LIVENESS_RETRY`]; otherwise a single sample would be the only one this
     /// tracker ever sees (the next probe is otherwise only scheduled by fresh
     /// control-plane evidence, and a dead feedback worker produces no more), so
-    /// the patience limit could never be reached. It never overrides a busy
-    /// queue or the terminal yielded state, and it is bounded: the fifth
-    /// unknown escalates to `Dead`.
+    /// the patience limit could never be reached. An already-future retry is
+    /// preserved so repeated no-probe suppression ticks do not postpone the
+    /// next probe forever. It never overrides a busy queue or the terminal
+    /// yielded state, and it is bounded: the fifth unknown escalates to `Dead`.
     pub fn await_liveness(&mut self, now: Instant) {
         if self.suspended || self.queueing() {
             return;
         }
-        self.next_probe = Some(now + LIVENESS_RETRY);
+        if self.next_probe.is_none_or(|scheduled| scheduled <= now) {
+            self.next_probe = Some(now + LIVENESS_RETRY);
+        }
     }
 
     pub fn due(&self, now: Instant) -> bool {

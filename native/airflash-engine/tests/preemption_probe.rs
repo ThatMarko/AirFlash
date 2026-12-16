@@ -269,6 +269,81 @@ fn cancellable_liveness_probe_honours_cancellation_and_local_answers() {
 }
 
 #[test]
+fn repeated_suppression_ticks_do_not_postpone_the_liveness_retry() {
+    let base = Instant::now();
+    let mut tracker = preemption::Tracker::default();
+    tracker.observe(preemption::Signal::ConnectionClose, base);
+    let note = tracker.observe_liveness(LivenessSample::LocalSuspect, base);
+    assert_eq!(note.verdict, Verdict::Unknown);
+    tracker.await_liveness(base);
+    let scheduled = tracker.scheduled().expect("the retry is scheduled");
+    assert_eq!(scheduled, base + preemption::LIVENESS_RETRY);
+    for tick in 1..100 {
+        let now = base + Duration::from_millis(tick);
+        tracker.observe_liveness(LivenessSample::LocalSuspect, now);
+        tracker.await_liveness(now);
+        assert_eq!(tracker.scheduled(), Some(scheduled));
+        assert_eq!(tracker.liveness_failures(), 0);
+    }
+    assert!(tracker.due(scheduled));
+}
+
+#[test]
+fn cancellable_reference_reachability_answers_cancels_and_never_hangs() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listening = listener.local_addr().unwrap();
+    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = closed_listener.local_addr().unwrap();
+    drop(closed_listener);
+    let cancel = Cancellation::default();
+    assert_eq!(
+        preemption::reference_reachability_cancellable(
+            listening.ip(),
+            &[listening.port()],
+            preemption::GATEWAY_PROBE_TIMEOUT,
+            &cancel,
+        ),
+        Some(preemption::GatewayReachability::Answered)
+    );
+    // A closed local port answers with a RST (`Refused`), which still proves the
+    // gateway stack is on our path; it must never be reported as Silence.
+    assert_eq!(
+        preemption::reference_reachability_cancellable(
+            closed.ip(),
+            &[closed.port()],
+            preemption::GATEWAY_PROBE_TIMEOUT,
+            &cancel,
+        ),
+        Some(preemption::GatewayReachability::Answered)
+    );
+    cancel.cancel();
+    let started = Instant::now();
+    assert_eq!(
+        preemption::reference_reachability_cancellable(
+            closed.ip(),
+            &[closed.port()],
+            Duration::from_secs(30),
+            &cancel,
+        ),
+        None,
+        "cancellation must not fabricate a reachability result"
+    );
+    assert_eq!(
+        preemption::reference_reachability_cancellable(
+            "192.0.2.1".parse().unwrap(),
+            &preemption::GATEWAY_PROBE_PORTS,
+            Duration::from_secs(30),
+            &cancel,
+        ),
+        None
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "a cancelled reference probe must return immediately instead of waiting out its timeout"
+    );
+}
+
+#[test]
 fn probe_errors_time_out_and_fail_open() {
     // A port that was bound and released has no receiver on it.
     let probe = TcpListener::bind("127.0.0.1:0").unwrap();
