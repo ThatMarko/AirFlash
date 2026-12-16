@@ -337,9 +337,11 @@ internal static class ReceiverSettingsRegression
             vm.SelectedPage = SettingsViewModel.StreamingPage;
             var latency = Descendants(window.PageContainer).OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == L.Get("Custom latency"));
             Check(!latency.IsLoaded, "freshly added page control is validated before Loaded", checks);
+            latency.DataContext = vm;
             latency.Text = "invalid"; await Drain();
-            Check(!vm.OkCommand.CanExecute(null) && vm.Error == L.Get("Correct the highlighted fields before applying."),
-                "validation errors raised before Loaded remain tracked and block OK", checks);
+            var okEnabled = vm.OkCommand.CanExecute(null);
+            Check(!okEnabled && vm.Error == L.Get("Correct the highlighted fields before applying."),
+                $"validation errors raised before Loaded remain tracked and block OK (ok={okEnabled}, error={vm.Error}, text={latency.Text})", checks);
             Check(!vm.ApplyCommand.CanExecute(null) && !vm.OkCommand.CanExecute(null) && latency.Text == "invalid",
                 "pre-loaded validation errors still block Apply and OK after layout", checks);
             latency.Text = "5"; await Drain();

@@ -102,6 +102,8 @@ public partial class SettingsWindow : Window
         if (target is not FrameworkElement element) return false;
         for (DependencyObject? current = element; current is not null; current = VisualTreeHelper.GetParent(current))
             if (ReferenceEquals(current, PageContainer)) return true;
+        for (DependencyObject? current = element; current is not null; current = LogicalTreeHelper.GetParent(current))
+            if (ReferenceEquals(current, PageContainer)) return true;
         return false;
     }
     private void OnValidationError(object sender, ValidationErrorEventArgs args)
