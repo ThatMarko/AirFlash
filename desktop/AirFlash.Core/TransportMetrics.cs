@@ -51,11 +51,13 @@ public sealed record EngineNotice(string Code, string Host, string Channel, stri
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Recovered { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ulong? StatusFlags { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? StatusFlagsState { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Outcome { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? Round { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? AutomaticRecoveryAllowed { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<string>? Signals { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? FaultCode { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ProbeError { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? ElapsedMs { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? ProcessExitCode { get; init; }
 
@@ -64,10 +66,13 @@ public sealed record EngineNotice(string Code, string Host, string Channel, stri
         var reason = item.Text("reason");
         var outcome = item.Text("outcome");
         var faultCode = item.Text("fault_code");
+        var statusFlagsState = item.Text("status_flags_state");
+        var probeError = item.Text("probe_error");
         return new(item.Text("code", "engine_error"), item.Text("host"), item.Text("channel"), item.Text("message", L.Get("Audio engine error.")), item.Boolean("retryable"), string.IsNullOrEmpty(reason) ? null : reason)
         {
             Recovered = item.Boolean("recovered"),
             StatusFlags = item.Unsigned("status_flags"),
+            StatusFlagsState = string.IsNullOrEmpty(statusFlagsState) ? null : statusFlagsState,
             Outcome = string.IsNullOrEmpty(outcome) ? null : outcome,
             Round = item.Integer("round"),
             AutomaticRecoveryAllowed = item.Boolean("automatic_recovery_allowed"),
@@ -75,6 +80,7 @@ public sealed record EngineNotice(string Code, string Host, string Channel, stri
                 ? signals.EnumerateArray().Where(signal => signal.ValueKind == JsonValueKind.String).Select(signal => signal.GetString()!).ToArray()
                 : null,
             FaultCode = string.IsNullOrEmpty(faultCode) ? null : faultCode,
+            ProbeError = string.IsNullOrEmpty(probeError) ? null : probeError,
             ElapsedMs = item.Integer("elapsed_ms")
         };
     }

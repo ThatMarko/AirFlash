@@ -1462,8 +1462,34 @@ public sealed class SessionTests
     {
         var connection = new FakeConnection { ReceiverCapabilityResponse = new { @event = "receiver_capabilities", members = Array.Empty<object>() } };
         var catalog = new ReceiverCapabilityCatalog(new FakeFactory(connection));
-        await Assert.ThrowsAsync<NetworkFailure>(() => catalog.QueryAsync(Pod("test") with { Address = "0.0.0.0" }));
+        var failure = await Assert.ThrowsAsync<NetworkFailure>(() => catalog.QueryAsync(Pod("test") with { Address = "0.0.0.0" }));
+        Assert.Equal("0.0.0.0", failure.Host);
+        Assert.Contains("0.0.0.0", failure.Message);
         Assert.DoesNotContain(connection.Commands, command => command.Command == "get_receiver_capabilities");
+    }
+    [Fact]
+    public async Task Pre_identity_resolve_failure_carries_attempted_host_into_redacted_export()
+    {
+        const string address = "0.0.0.0";
+        var factory = new FakeFactory();
+        await using var controller = TestSessionController.Create(factory, new FakeAudio(), timing: Fast);
+        var fault = new TaskCompletionSource<SessionSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += snapshot => { if (snapshot.State == PlaybackState.Error) fault.TrySetResult(snapshot); };
+        await controller.StartAsync(Pod() with { Address = address }, Settings());
+        var failed = await fault.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var notice = failed.Diagnostics!.LastFault!;
+        Assert.Equal(0, factory.OpenCount);
+        Assert.Equal("network_error", notice.Code);
+        Assert.Equal("desktop", notice.Channel);
+        Assert.Equal(address, notice.Host);
+        Assert.True(notice.Retryable);
+        var exported = await DiagnosticExport.ComposeAsync("test", "test", controller);
+        using var bundle = JsonDocument.Parse(exported);
+        var lastFault = bundle.RootElement.GetProperty("playback_diagnostics").GetProperty("last_fault");
+        Assert.Equal("network_error", lastFault.Text("code"));
+        Assert.Equal("receiver-1", lastFault.Text("member"));
+        Assert.Contains("receiver-1", lastFault.Text("message"));
+        Assert.DoesNotContain(address, exported);
     }
     [Fact]
     public async Task SwitchingWaitsForPreviousCleanupAndRejectsStaleEvents()
@@ -2258,6 +2284,40 @@ public sealed class SessionTests
         var entry = Assert.Single(warnings.EnumerateArray(), warning => warning.Text("code") == "preemption_probe");
         Assert.Equal("BusyElsewhere", entry.Text("outcome"));
         Assert.Equal(16UL, entry.GetProperty("status_flags").GetUInt64());
+        Assert.DoesNotContain("192.0.2.10", exported);
+    }
+    [Fact]
+    public async Task Ownership_warning_status_flags_state_and_probe_error_survive_export()
+    {
+        var process = new FakeConnection(autoReady: false);
+        var factory = new FakeFactory(process);
+        await using var controller = TestSessionController.Create(factory, new FakeAudio(), timing: Fast);
+        var fault = new TaskCompletionSource<SessionSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+        controller.Changed += snapshot => { if (snapshot.State == PlaybackState.Error) fault.TrySetResult(snapshot); };
+        await controller.StartAsync(Pod(), Settings(), SessionStartIntent.Automatic);
+        await process.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        process.EmitData(new { @event = "warning", code = "ownership_timeout", channel = "preemption", host = "192.0.2.10", round = 1, recovered = false, message = "missing state" });
+        process.EmitData(new { @event = "warning", code = "ownership_timeout", channel = "preemption", host = "192.0.2.10", round = 2, recovered = false, status_flags_state = "invalid", message = "invalid state" });
+        process.EmitData(new { @event = "warning", code = "automatic_start_probe", channel = "preemption", host = "192.0.2.10", round = 3, recovered = false, status_flags_state = "not_read", probe_error = "probe failed for 192.0.2.10: timeout", message = "not read" });
+        process.EmitData(new { @event = "error", code = "ownership_unconfirmed", channel = "preemption", host = "192.0.2.10", retryable = false, message = "ownership not confirmed" });
+        var failed = await fault.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var history = failed.Diagnostics!.WarningHistory!;
+        Assert.Equal(3, history.Count);
+        Assert.Null(history[0].StatusFlagsState);
+        Assert.Null(history[0].ProbeError);
+        Assert.Equal("invalid", history[1].StatusFlagsState);
+        Assert.Equal("not_read", history[2].StatusFlagsState);
+        Assert.Equal("probe failed for 192.0.2.10: timeout", history[2].ProbeError);
+        var exported = await DiagnosticExport.ComposeAsync("test", "test", controller);
+        using var bundle = JsonDocument.Parse(exported);
+        var warnings = bundle.RootElement.GetProperty("playback_diagnostics").GetProperty("warnings");
+        Assert.Equal(3, warnings.GetArrayLength());
+        Assert.Equal(JsonValueKind.Null, warnings[0].GetProperty("status_flags_state").ValueKind);
+        Assert.Equal(JsonValueKind.Null, warnings[0].GetProperty("probe_error").ValueKind);
+        Assert.Equal("invalid", warnings[1].Text("status_flags_state"));
+        Assert.Equal("not_read", warnings[2].Text("status_flags_state"));
+        Assert.Equal("receiver-1", warnings[2].Text("member"));
+        Assert.Contains("receiver-1", warnings[2].Text("probe_error"));
         Assert.DoesNotContain("192.0.2.10", exported);
     }
     [Fact]

@@ -222,6 +222,157 @@ public sealed class DiagnosticExportTests
     }
 
     [Fact]
+    public void Pre_identity_hostname_failure_exports_tokenized_member_and_message()
+    {
+        const string host = "synthetic-private-nas.local";
+        var diagnostics = new PlaybackDiagnostics
+        {
+            LastFault = new EngineNotice("network_error", host, "desktop", $"Cannot resolve IPv4 address: {host}", true)
+        };
+        var text = DiagnosticExport.Compose("test", "test", null, null, null, diagnostics);
+        using var bundle = JsonDocument.Parse(text);
+        var fault = bundle.RootElement.GetProperty("playback_diagnostics").GetProperty("last_fault");
+        Assert.Equal("network_error", fault.Text("code"));
+        Assert.Equal("receiver-1", fault.Text("member"));
+        Assert.Equal("Cannot resolve IPv4 address: receiver-1", fault.Text("message"));
+        Assert.Equal(JsonValueKind.Null, fault.GetProperty("status_flags_state").ValueKind);
+        Assert.Equal(JsonValueKind.Null, fault.GetProperty("probe_error").ValueKind);
+        Assert.DoesNotContain(host, text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("""{"event":"warning","host":"192.0.2.10","message":"x"}""", null, null)]
+    [InlineData("""{"event":"warning","host":"192.0.2.10","status_flags_state":5,"probe_error":true,"message":"x"}""", null, null)]
+    [InlineData("""{"event":"warning","host":"192.0.2.10","status_flags_state":"missing","message":"x"}""", "missing", null)]
+    [InlineData("""{"event":"warning","host":"192.0.2.10","status_flags_state":"invalid","probe_error":"probe failed","message":"x"}""", "invalid", "probe failed")]
+    [InlineData("""{"event":"warning","host":"192.0.2.10","status_flags_state":"not_read","probe_error":"probe timeout","message":"x"}""", "not_read", "probe timeout")]
+    public void Engine_notice_parses_status_flags_state_and_probe_error(string json, string? state, string? error)
+    {
+        var notice = EngineNotice.Parse(Json(json));
+        Assert.Equal(state, notice.StatusFlagsState);
+        Assert.Equal(error, notice.ProbeError);
+    }
+
+    [Fact]
+    public void Playback_diagnostics_export_status_flags_state_and_sanitized_probe_error()
+    {
+        var userPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AirFlashSynthetic", "probe.json");
+        const string host = "synthetic-probe-host.local";
+        var diagnostics = new PlaybackDiagnostics
+        {
+            WarningHistory = new[]
+            {
+                new EngineNotice("automatic_start_probe", host, "preemption", "probe") { StatusFlagsState = "not_read", ProbeError = $"probe failed for {host} at 203.0.113.77 path {userPath}" },
+                new EngineNotice("ownership_timeout", host, "preemption", "timeout") { StatusFlagsState = "invalid" },
+                new EngineNotice("preemption_probe", host, "preemption", "probe")
+            }
+        };
+        var text = DiagnosticExport.Compose("test", "test", null, null, null, diagnostics);
+        using var bundle = JsonDocument.Parse(text);
+        var warnings = bundle.RootElement.GetProperty("playback_diagnostics").GetProperty("warnings");
+        Assert.Equal(3, warnings.GetArrayLength());
+        Assert.Equal("not_read", warnings[0].Text("status_flags_state"));
+        Assert.Equal("receiver-1", warnings[0].Text("member"));
+        Assert.Contains("receiver-1", warnings[0].Text("probe_error"));
+        Assert.Contains("[redacted]", warnings[0].Text("probe_error"));
+        Assert.Contains("[user-path]", warnings[0].Text("probe_error"));
+        Assert.Equal("invalid", warnings[1].Text("status_flags_state"));
+        Assert.Equal(JsonValueKind.Null, warnings[1].GetProperty("probe_error").ValueKind);
+        Assert.Equal(JsonValueKind.Null, warnings[2].GetProperty("status_flags_state").ValueKind);
+        Assert.Equal(JsonValueKind.Null, warnings[2].GetProperty("probe_error").ValueKind);
+        Assert.DoesNotContain(host, text, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("203.0.113.77", text, StringComparison.Ordinal);
+        Assert.DoesNotContain(userPath, text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Playback_diagnostics_sanitize_all_free_form_fields()
+    {
+        const string host = "synthetic-private-host.local";
+        const string secret = "synthetic-password-value";
+        var userPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AirFlashSynthetic", "config.json");
+        var hostile = $"host {host} ip 203.0.113.77 mac AA:BB:CC:DD:EE:99 path {userPath} password={secret}";
+        EngineNotice Notice(string code) => new(code, host, "preemption", hostile)
+        {
+            Reason = hostile, Outcome = hostile, FaultCode = hostile, StatusFlagsState = hostile,
+            ProbeError = hostile, Signals = ["FeedbackLost", hostile]
+        };
+        var clock = Json(JsonSerializer.Serialize(new
+        {
+            phase = hostile,
+            network = new { last_receive_error = new { kind = hostile, os_code = 10035 } },
+            members = new[]
+            {
+                new
+                {
+                    host,
+                    mode = hostile,
+                    offset_source = hostile,
+                    phase = hostile,
+                    packets = new { last_rejection = hostile, last_send_error = new { kind = hostile, os_code = 10060 } }
+                }
+            }
+        }));
+        var negotiated = Json(JsonSerializer.Serialize(new
+        {
+            host, receiver_id = "synthetic-receiver", codec = hostile, transport = hostile, timing = hostile,
+            clock_role = hostile, channel = hostile, qualification = hostile
+        }));
+        var peer = Json(JsonSerializer.Serialize(new { host, model = hostile, source_version = hostile }));
+        var diagnostics = new PlaybackDiagnostics
+        {
+            LastFault = Notice("host_error"),
+            WarningHistory = [Notice("synthetic_warning")],
+            Negotiated = [negotiated],
+            ClockStatus = clock,
+            PeerInfo = [peer]
+        };
+
+        var text = DiagnosticExport.Compose("test", "test", null, null, null, diagnostics);
+        using var bundle = JsonDocument.Parse(text);
+        var playback = bundle.RootElement.GetProperty("playback_diagnostics");
+        void Sanitized(string? value, string field)
+        {
+            Assert.True(!string.IsNullOrEmpty(value), field);
+            Assert.True(!value!.Contains(host, StringComparison.OrdinalIgnoreCase), field);
+            Assert.DoesNotContain("203.0.113.77", value, StringComparison.Ordinal);
+            Assert.DoesNotContain("AA:BB:CC:DD:EE:99", value, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(userPath, value, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain(secret, value, StringComparison.OrdinalIgnoreCase);
+        }
+        foreach (var notice in new[] { playback.GetProperty("last_fault"), playback.GetProperty("warnings")[0] })
+        {
+            foreach (var field in new[] { "code", "channel", "message", "reason", "outcome", "fault_code", "status_flags_state", "probe_error" })
+                Sanitized(notice.GetProperty(field).GetString(), field);
+            var signals = notice.GetProperty("signals");
+            Assert.Equal("FeedbackLost", signals[0].GetString());
+            Sanitized(signals[1].GetString(), "signals");
+        }
+        var negotiatedOut = Assert.Single(playback.GetProperty("negotiated").EnumerateArray());
+        Assert.Equal("receiver-1", negotiatedOut.Text("member"));
+        foreach (var field in new[] { "codec", "transport", "timing", "clock_role", "channel", "qualification" })
+            Sanitized(negotiatedOut.Text(field), field);
+        var clockOut = playback.GetProperty("clock_status");
+        Sanitized(clockOut.Text("phase"), "phase");
+        Sanitized(clockOut.GetProperty("network").GetProperty("last_receive_error").Text("kind"), "kind");
+        var member = Assert.Single(clockOut.GetProperty("members").EnumerateArray());
+        Assert.Equal("receiver-1", member.Text("member"));
+        Sanitized(member.Text("mode"), "mode");
+        Sanitized(member.Text("offset_source"), "offset_source");
+        Sanitized(member.Text("phase"), "phase");
+        var packets = member.GetProperty("packets");
+        Sanitized(packets.Text("last_rejection"), "last_rejection");
+        Sanitized(packets.GetProperty("last_send_error").Text("kind"), "kind");
+        var peerOut = Assert.Single(playback.GetProperty("peer_info").EnumerateArray());
+        Assert.Equal("receiver-1", peerOut.Text("member"));
+        Sanitized(peerOut.Text("model"), "model");
+        Sanitized(peerOut.Text("source_version"), "source_version");
+
+        foreach (var forbidden in new[] { host, "203.0.113.77", "AA:BB:CC:DD:EE:99", userPath, secret })
+            Assert.DoesNotContain(forbidden, text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void Compose_tolerates_missing_diagnostic_fields()
     {
         using (var emptyBundle = JsonDocument.Parse(DiagnosticExport.Compose("test", "test", null, null, null, new PlaybackDiagnostics())))

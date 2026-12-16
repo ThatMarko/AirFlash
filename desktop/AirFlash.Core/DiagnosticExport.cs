@@ -223,27 +223,29 @@ public static class DiagnosticExport
     private static void WriteNotice(Utf8JsonWriter writer, EngineNotice notice, IdentityTokens tokens)
     {
         writer.WriteStartObject();
-        WriteNullableString(writer, "code", notice.Code);
-        WriteNullableString(writer, "channel", notice.Channel);
+        WriteSafeString(writer, "code", notice.Code, tokens);
+        WriteSafeString(writer, "channel", notice.Channel, tokens);
         WriteNullableBool(writer, "retryable", notice.Retryable);
-        WriteNullableString(writer, "reason", notice.Reason);
+        WriteSafeString(writer, "reason", notice.Reason, tokens);
         WriteNullableBool(writer, "recovered", notice.Recovered);
         if (notice.StatusFlags is { } flags) writer.WriteNumber("status_flags", flags); else writer.WriteNull("status_flags");
-        WriteNullableString(writer, "outcome", notice.Outcome);
+        WriteSafeString(writer, "status_flags_state", notice.StatusFlagsState, tokens);
+        WriteSafeString(writer, "outcome", notice.Outcome, tokens);
         if (notice.Round is { } round) writer.WriteNumber("round", round); else writer.WriteNull("round");
         WriteNullableBool(writer, "automatic_recovery_allowed", notice.AutomaticRecoveryAllowed);
-        WriteNullableString(writer, "fault_code", notice.FaultCode);
+        WriteSafeString(writer, "fault_code", notice.FaultCode, tokens);
+        WriteSafeString(writer, "probe_error", notice.ProbeError, tokens);
         if (notice.ElapsedMs is { } elapsed) writer.WriteNumber("elapsed_ms", elapsed); else writer.WriteNull("elapsed_ms");
         if (notice.Signals is { } signals)
         {
             writer.WriteStartArray("signals");
-            foreach (var signal in signals) writer.WriteStringValue(signal);
+            foreach (var signal in signals) writer.WriteStringValue(SanitizeMessage(signal, tokens));
             writer.WriteEndArray();
         }
         else writer.WriteNull("signals");
         if (notice.ProcessExitCode is { } exit) writer.WriteNumber("process_exit_code", exit); else writer.WriteNull("process_exit_code");
         WriteNullableString(writer, "member", tokens.Lookup(notice.Host));
-        WriteNullableString(writer, "message", SanitizeMessage(notice.Message, tokens));
+        WriteSafeString(writer, "message", notice.Message, tokens);
         writer.WriteEndObject();
     }
 
@@ -254,13 +256,13 @@ public static class DiagnosticExport
         var receiver = has ? StringProperty(item, "receiver_id") : null;
         writer.WriteStartObject();
         WriteNullableString(writer, "member", tokens.Lookup(host) ?? tokens.Lookup(receiver));
-        WriteNullableString(writer, "codec", has ? StringProperty(item, "codec") : null);
-        WriteNullableString(writer, "transport", has ? StringProperty(item, "transport") : null);
-        WriteNullableString(writer, "timing", has ? StringProperty(item, "timing") : null);
-        WriteNullableString(writer, "clock_role", has ? StringProperty(item, "clock_role") : null);
-        WriteNullableString(writer, "channel", has ? StringProperty(item, "channel") : null);
+        WriteSafeString(writer, "codec", has ? StringProperty(item, "codec") : null, tokens);
+        WriteSafeString(writer, "transport", has ? StringProperty(item, "transport") : null, tokens);
+        WriteSafeString(writer, "timing", has ? StringProperty(item, "timing") : null, tokens);
+        WriteSafeString(writer, "clock_role", has ? StringProperty(item, "clock_role") : null, tokens);
+        WriteSafeString(writer, "channel", has ? StringProperty(item, "channel") : null, tokens);
         WriteNullableScalar(writer, "sync_offset_ms", has ? NumberProperty(item, "sync_offset_ms") : null);
-        WriteNullableString(writer, "qualification", has ? StringProperty(item, "qualification") : null);
+        WriteSafeString(writer, "qualification", has ? StringProperty(item, "qualification") : null, tokens);
         WriteNullableScalar(writer, "sample_rate", has ? NumberProperty(item, "sample_rate") : null);
         WriteNullableScalar(writer, "requested_latency_ms", has ? NumberProperty(item, "requested_latency_ms") : null);
         WriteNullableScalar(writer, "effective_latency_ms", has ? NumberProperty(item, "effective_latency_ms") : null);
@@ -273,7 +275,7 @@ public static class DiagnosticExport
     private static void WriteClockStatus(Utf8JsonWriter writer, JsonElement status, IdentityTokens tokens)
     {
         writer.WriteStartObject();
-        WriteNullableString(writer, "phase", StringProperty(status, "phase"));
+        WriteSafeString(writer, "phase", StringProperty(status, "phase"), tokens);
         WriteNullableScalar(writer, "event_port", NumberProperty(status, "event_port"));
         WriteNullableScalar(writer, "general_port", NumberProperty(status, "general_port"));
         writer.WritePropertyName("mmcss");
@@ -293,7 +295,7 @@ public static class DiagnosticExport
             WriteNullableScalar(writer, "general_received", NumberProperty(network, "general_received"));
             WriteNullableScalar(writer, "unknown_peer", NumberProperty(network, "unknown_peer"));
             WriteNullableScalar(writer, "receive_errors", NumberProperty(network, "receive_errors"));
-            WriteSocketFailure(writer, "last_receive_error", network);
+            WriteSocketFailure(writer, "last_receive_error", network, tokens);
             writer.WriteEndObject();
         }
         else writer.WriteNullValue();
@@ -311,18 +313,18 @@ public static class DiagnosticExport
         var local = StringProperty(member, "local_address");
         writer.WriteStartObject();
         WriteNullableString(writer, "member", tokens.Lookup(host) ?? tokens.Lookup(local));
-        WriteNullableString(writer, "mode", StringProperty(member, "mode"));
+        WriteSafeString(writer, "mode", StringProperty(member, "mode"), tokens);
         WriteNullableScalar(writer, "exchanges", NumberProperty(member, "exchanges"));
         WriteNullableScalar(writer, "ready", BoolProperty(member, "ready"));
         WriteNullableScalar(writer, "last_exchange_age_ms", NumberProperty(member, "last_exchange_age_ms"));
         WriteNullableScalar(writer, "offset_ns", NumberProperty(member, "offset_ns"));
-        WriteNullableString(writer, "offset_source", StringProperty(member, "offset_source"));
+        WriteSafeString(writer, "offset_source", StringProperty(member, "offset_source"), tokens);
         WriteNullableScalar(writer, "grants", NumberProperty(member, "grants"));
         WriteNullableScalar(writer, "received_grants", NumberProperty(member, "received_grants"));
         WriteNullableScalar(writer, "active_subscriptions", NumberProperty(member, "active_subscriptions"));
         WriteNullableScalar(writer, "round_trip_ns", NumberProperty(member, "round_trip_ns"));
         WriteNullableScalar(writer, "jitter_ns", NumberProperty(member, "jitter_ns"));
-        WriteNullableString(writer, "phase", StringProperty(member, "phase"));
+        WriteSafeString(writer, "phase", StringProperty(member, "phase"), tokens);
         WriteNullableScalar(writer, "exchange_timeout_ms", NumberProperty(member, "exchange_timeout_ms"));
         WriteNullableScalar(writer, "bmca_priority1", NumberProperty(member, "bmca_priority1"));
         WriteNullableScalar(writer, "bmca_clock_class", NumberProperty(member, "bmca_clock_class"));
@@ -331,12 +333,12 @@ public static class DiagnosticExport
         WriteNullableScalar(writer, "better_master", BoolProperty(member, "better_master"));
         writer.WritePropertyName("packets");
         if (member.TryGetProperty("packets", out var packets) && packets.ValueKind == JsonValueKind.Object)
-            WriteClockPackets(writer, packets);
+            WriteClockPackets(writer, packets, tokens);
         else writer.WriteNullValue();
         writer.WriteEndObject();
     }
 
-    private static void WriteClockPackets(Utf8JsonWriter writer, JsonElement packets)
+    private static void WriteClockPackets(Utf8JsonWriter writer, JsonElement packets, IdentityTokens tokens)
     {
         writer.WriteStartObject();
         WriteNullableScalar(writer, "raw_received", NumberProperty(packets, "raw_received"));
@@ -350,10 +352,10 @@ public static class DiagnosticExport
         }
         else writer.WriteNullValue();
         WriteNullableScalar(writer, "rejected", NumberProperty(packets, "rejected"));
-        WriteNullableString(writer, "last_rejection", StringProperty(packets, "last_rejection"));
+        WriteSafeString(writer, "last_rejection", StringProperty(packets, "last_rejection"), tokens);
         WriteNullableScalar(writer, "last_round_trip_ns", NumberProperty(packets, "last_round_trip_ns"));
         WriteNullableScalar(writer, "send_errors", NumberProperty(packets, "send_errors"));
-        WriteSocketFailure(writer, "last_send_error", packets);
+        WriteSocketFailure(writer, "last_send_error", packets, tokens);
         WriteNullableScalar(writer, "pdelay_responses", NumberProperty(packets, "pdelay_responses"));
         WriteNullableScalar(writer, "subscription_requests_sent", NumberProperty(packets, "subscription_requests_sent"));
         WriteNullableScalar(writer, "subscription_send_errors", NumberProperty(packets, "subscription_send_errors"));
@@ -365,13 +367,13 @@ public static class DiagnosticExport
         writer.WriteEndObject();
     }
 
-    private static void WriteSocketFailure(Utf8JsonWriter writer, string name, JsonElement owner)
+    private static void WriteSocketFailure(Utf8JsonWriter writer, string name, JsonElement owner, IdentityTokens tokens)
     {
         writer.WritePropertyName(name);
         if (owner.TryGetProperty(name, out var error) && error.ValueKind == JsonValueKind.Object)
         {
             writer.WriteStartObject();
-            WriteNullableString(writer, "kind", StringProperty(error, "kind"));
+            WriteSafeString(writer, "kind", StringProperty(error, "kind"), tokens);
             WriteNullableScalar(writer, "os_code", NumberProperty(error, "os_code"));
             writer.WriteEndObject();
         }
@@ -383,8 +385,8 @@ public static class DiagnosticExport
         var has = peer.ValueKind == JsonValueKind.Object;
         writer.WriteStartObject();
         WriteNullableString(writer, "member", has ? tokens.Lookup(StringProperty(peer, "host")) : null);
-        WriteNullableString(writer, "model", has ? StringProperty(peer, "model") : null);
-        WriteNullableString(writer, "source_version", has ? StringProperty(peer, "source_version") : null);
+        WriteSafeString(writer, "model", has ? StringProperty(peer, "model") : null, tokens);
+        WriteSafeString(writer, "source_version", has ? StringProperty(peer, "source_version") : null, tokens);
         writer.WriteEndObject();
     }
 
@@ -404,6 +406,9 @@ public static class DiagnosticExport
     {
         if (value is null) writer.WriteNull(name); else writer.WriteString(name, value);
     }
+
+    private static void WriteSafeString(Utf8JsonWriter writer, string name, string? value, IdentityTokens tokens)
+        => WriteNullableString(writer, name, SanitizeMessage(value, tokens));
 
     private static void WriteNullableBool(Utf8JsonWriter writer, string name, bool? value)
     {

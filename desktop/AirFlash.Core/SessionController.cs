@@ -1930,23 +1930,24 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         // A failure to reach the receiver is desktop evidence, not an engine
         // verdict: keep it distinct from engine protocol errors so the gate
         // classifier does not blame the network for an IPC problem.
-        var notice = error switch
-        {
-            EngineFailure engineFailure => engineFailure.Notice,
-            AdaptiveRebuild adaptive => new EngineNotice("adaptive_rebuild", "", "scheduler", adaptive.Message, true),
-            EngineShutdownException shutdown => new EngineNotice("engine_cleanup_failed", "", "desktop", shutdown.Message, false),
-            EngineProcessExitException exit => new EngineNotice("host_error", "", "desktop",
-                L.Format("The audio engine exited with code {0} (0x{1}).", exit.ExitCode,
-                    unchecked((uint)exit.ExitCode).ToString("X8", CultureInfo.InvariantCulture)))
-                { ProcessExitCode = exit.ExitCode },
-            SocketException socket => new EngineNotice("network_error", "", "desktop", socket.Message, true),
-            NetworkFailure network => new EngineNotice("network_error", "", "desktop", network.Message, true),
-            _ => new EngineNotice("host_error", "", "desktop", error.Message)
-        };
+        EngineNotice notice;
         PlaybackDiagnostics diagnostics;
         lock (_sync)
         {
             if (epoch != _generation) return null;
+            notice = error switch
+            {
+                EngineFailure engineFailure => engineFailure.Notice,
+                AdaptiveRebuild adaptive => new EngineNotice("adaptive_rebuild", "", "scheduler", adaptive.Message, true),
+                EngineShutdownException shutdown => new EngineNotice("engine_cleanup_failed", "", "desktop", shutdown.Message, false),
+                EngineProcessExitException exit => new EngineNotice("host_error", "", "desktop",
+                    L.Format("The audio engine exited with code {0} (0x{1}).", exit.ExitCode,
+                        unchecked((uint)exit.ExitCode).ToString("X8", CultureInfo.InvariantCulture)))
+                    { ProcessExitCode = exit.ExitCode },
+                SocketException socket => new EngineNotice("network_error", _receiver?.Address ?? "", "desktop", socket.Message, true),
+                NetworkFailure network => new EngineNotice("network_error", network.Host, "desktop", network.Message, true),
+                _ => new EngineNotice("host_error", "", "desktop", error.Message)
+            };
             if (notice.Code is "preempted" or "ownership_unconfirmed") _manualRecoveryRequired = true;
             // A failed reconnect must not erase the last streaming failure snapshot.
             diagnostics = _diagnostics = _diagnostics with { LastFault = notice, CaptureBeforeFault = _snapshot.Metrics ?? _diagnostics.CaptureBeforeFault, TransportBeforeFault = _diagnostics.Transport ?? _diagnostics.TransportBeforeFault };

@@ -380,8 +380,16 @@ public sealed class IpcFailureTests
         await controller.StartAsync(Receiver(), new AppSettings { ForceReconnect = false, MaxReconnectAttempts = 1 });
         await fault.Task.WaitAsync(Limit);
         Assert.Equal(L.Get("Could not reach the receiver over the network. Check that it is powered on and on the same network as this PC."), controller.Snapshot.Message);
-        Assert.Equal("network_error", controller.Snapshot.Diagnostics?.LastFault?.Code);
-        Assert.Equal("desktop", controller.Snapshot.Diagnostics?.LastFault?.Channel);
+        var notice = controller.Snapshot.Diagnostics?.LastFault!;
+        Assert.Equal("network_error", notice.Code);
+        Assert.Equal("desktop", notice.Channel);
+        Assert.Equal("192.0.2.10", notice.Host);
+        Assert.True(notice.Retryable);
+        var exported = await DiagnosticExport.ComposeAsync("test", "test", controller);
+        using var bundle = JsonDocument.Parse(exported);
+        var lastFault = bundle.RootElement.GetProperty("playback_diagnostics").GetProperty("last_fault");
+        Assert.Equal("receiver-1", lastFault.Text("member"));
+        Assert.DoesNotContain("192.0.2.10", exported);
         Assert.Equal(1, factory.OpenCount);
     }
 

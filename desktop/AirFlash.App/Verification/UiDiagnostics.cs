@@ -324,7 +324,7 @@ internal static class UiDiagnostics
         connection.Emit(new { @event = "peer_info", host, model = "SyntheticModel2,1", source_version = "354.54.6" });
         connection.Emit(new { @event = "negotiated", receiver_id = "synthetic-receiver-id", host, port = 7000, codec = "alac", transport = "realtime", timing = "ptp", clock_role = "sender", sample_rate = 48000, effective_latency_ms = 200, requested_latency_ms = 200 });
         connection.Emit(new { @event = "clock_status", phase = "ready", engine_path = "C:/Synthetic/engine/airflash-engine.exe", network = new { last_receive_error = new { kind = "timeout", os_code = 110 } }, members = new[] { new { host, local_address = "192.0.2.44", mode = "sender", ready = true, exchanges = 2, offset_ns = 1000 } } });
-        connection.Emit(new { @event = "warning", code = "automatic_start_probe", channel = "preemption", host, status_flags = 131072UL, round = 1, outcome = "Free", recovered = false, message = $"Synthetic probe host {host} at 192.0.2.44 path {userPath}" });
+        connection.Emit(new { @event = "warning", code = "automatic_start_probe", channel = "preemption", host, status_flags = 131072UL, status_flags_state = "not_read", round = 1, outcome = "Free", probe_error = $"Synthetic probe error host {host} at 192.0.2.44 path {userPath}", recovered = false, message = $"Synthetic probe host {host} at 192.0.2.44 path {userPath}" });
         await Snapshot(app.Session, snapshot => snapshot.Diagnostics is
         {
             Negotiated: { Count: > 0 }, PeerInfo: { Count: > 0 }, Warnings: { Count: > 0 },
@@ -342,7 +342,11 @@ internal static class UiDiagnostics
             "saved diagnostics keep the negotiated allowlist without raw host fields", checks);
         var warning = playback.GetProperty("warnings").EnumerateArray().Single(item => item.Text("code") == "automatic_start_probe");
         Check(warning.Integer("status_flags") == 131072 && warning.Integer("round") == 1 && warning.Text("outcome") == "Free"
-            && warning.Text("message").Contains("[user-path]", StringComparison.Ordinal),
+            && warning.Text("status_flags_state") == "not_read"
+            && warning.Text("message").Contains("[user-path]", StringComparison.Ordinal)
+            && warning.Text("probe_error").Contains("receiver-1", StringComparison.Ordinal)
+            && warning.Text("probe_error").Contains("[redacted]", StringComparison.Ordinal)
+            && warning.Text("probe_error").Contains("[user-path]", StringComparison.Ordinal),
             "saved diagnostics retain pre-start probe evidence and redact the warning path", checks);
         var peer = playback.GetProperty("peer_info").EnumerateArray().Single(item => item.Text("model") == "SyntheticModel2,1");
         Check(peer.Text("source_version") == "354.54.6" && !peer.TryGetProperty("host", out _),
