@@ -52,7 +52,7 @@ public sealed class DiagnosticTextTests
     }
 
     [Fact]
-    public void Invalid_utf16_in_a_log_event_cannot_abort_the_session()
+    public void Invalid_utf16_in_a_log_event_returns_valid_redacted_json()
     {
         using var json = JsonDocument.Parse("{\"host\":\"\\uD800\"}");
         using var safe = JsonDocument.Parse(DiagnosticExport.RedactJsonForLog(json.RootElement));
