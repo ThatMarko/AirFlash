@@ -224,12 +224,12 @@ impl Worker {
                         }
                         let (host, uri) = (&peer.host, &peer.uri);
                         let mut connection = peer.connection.lock().unwrap();
-                        // Check again under the transaction lock so an in-flight
-                        // normal update cannot overwrite the experiment's tags.
+                        // A new track, a clear or a colour test may have arrived
+                        // while waiting for this peer's shared RTSP connection.
                         if done.is_cancelled() {
                             return;
                         }
-                        if glow.is_active() {
+                        if glow.is_active() || !control.is_current(sequence) {
                             break;
                         }
                         let current = timeline.current();
@@ -261,6 +261,10 @@ impl Worker {
                         }
                         if done.is_cancelled() {
                             return;
+                        }
+                        // The progress reply can also outlive the selected track.
+                        if glow.is_active() || !control.is_current(sequence) {
+                            break;
                         }
                         let tags = dmap_tags(&now);
                         let pending_art = artwork.as_ref().filter(|art| {
@@ -313,6 +317,12 @@ impl Worker {
                         }
                     }
 
+                    if glow.is_active() || !control.is_current(sequence) {
+                        // Some peers may already have the superseded tags. Bypass
+                        // the progress throttle even if the previous track returns.
+                        last = None;
+                        continue;
+                    }
                     let _ = tx.try_send(json!({
                         "event": "metadata_sent",
                         "title": now.title,

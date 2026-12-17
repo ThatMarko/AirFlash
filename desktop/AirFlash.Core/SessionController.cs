@@ -126,8 +126,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private bool _diagnosticsSupported;
     private bool _diagnosticStreaming;
     private JsonElement? _lastDiagnostic;
-    private readonly SemaphoreSlim _nowPlayingWriter = new(1, 1);
     private NowPlaying? _nowPlaying;
+    private readonly SemaphoreSlim _nowPlayingWriter = new(1, 1);
     private long _nowPlayingSampledAt;
     private bool _canClearNowPlaying, _nowPlayingMayBeSet;
     private readonly object _sync = new();
