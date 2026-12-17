@@ -2,9 +2,9 @@
 //! listeners. No real receiver and no HomePod.
 use airflash_engine::{
     preemption::{
-        self, action_for, action_for_result, LivenessSample, ProbeAction, ProbeOutcome,
-        ReceiverLiveness, Verdict, PASSWORD_REQUIRED, RECEIVER_SESSION_ACTIVE,
-        STEREO_PARTNER_UNREACHABLE,
+        self, LivenessSample, PASSWORD_REQUIRED, ProbeAction, ProbeOutcome,
+        RECEIVER_SESSION_ACTIVE, ReceiverLiveness, STEREO_PARTNER_UNREACHABLE, Verdict, action_for,
+        action_for_result,
     },
     rtsp::{Cancellation, Connection},
 };
@@ -75,7 +75,10 @@ fn probe_reads_the_live_status_flags_on_a_fresh_connection_each_time() {
     .unwrap();
     assert_eq!(first.outcome, ProbeOutcome::Free);
     assert_eq!(first.status_flags, Some(0));
-    assert_eq!(first.status_flags_state, preemption::StatusFlagsState::Present);
+    assert_eq!(
+        first.status_flags_state,
+        preemption::StatusFlagsState::Present
+    );
     // A second probe opens a second connection: nothing is cached from mDNS.
     let second = preemption::probe(
         address,
@@ -194,7 +197,10 @@ fn missing_status_flags_is_unknown_and_still_reclaims() {
         .unwrap();
         assert_eq!(report.outcome, ProbeOutcome::Unknown);
         assert_eq!(report.status_flags, None);
-        assert_eq!(report.status_flags_state, preemption::StatusFlagsState::Missing);
+        assert_eq!(
+            report.status_flags_state,
+            preemption::StatusFlagsState::Missing
+        );
         assert_eq!(action_for(report.outcome), ProbeAction::Reclaim);
         server.join().unwrap();
     }
@@ -472,10 +478,7 @@ fn an_unknown_chain_escalates_to_dead_and_one_ok_resets_it() {
     let mut now = base;
     for step in 1..preemption::LIVENESS_PATIENCE {
         now += preemption::LIVENESS_RETRY;
-        let note = tracker.observe_liveness(
-            LivenessSample::Probe(ReceiverLiveness::Unknown),
-            now,
-        );
+        let note = tracker.observe_liveness(LivenessSample::Probe(ReceiverLiveness::Unknown), now);
         assert_eq!(
             note.verdict,
             Verdict::Unknown,
@@ -488,10 +491,7 @@ fn an_unknown_chain_escalates_to_dead_and_one_ok_resets_it() {
         assert_eq!(tracker.scheduled(), Some(now + preemption::LIVENESS_RETRY));
     }
     now += preemption::LIVENESS_RETRY;
-    let escalated = tracker.observe_liveness(
-        LivenessSample::Probe(ReceiverLiveness::Unknown),
-        now,
-    );
+    let escalated = tracker.observe_liveness(LivenessSample::Probe(ReceiverLiveness::Unknown), now);
     assert_eq!(
         escalated.verdict,
         Verdict::Dead,
@@ -577,7 +577,10 @@ fn a_silent_gateway_suppresses_the_all_failed_round_and_marks_none_dead() {
             ProbeOutcome::OursActive,
             "healthy media + unknown liveness keeps our session"
         );
-        assert_eq!(action_for(ProbeOutcome::OursActive), ProbeAction::FallThrough);
+        assert_eq!(
+            action_for(ProbeOutcome::OursActive),
+            ProbeAction::FallThrough
+        );
     }
     // One receiver failing is that receiver's problem, never "all failed".
     assert!(!preemption::all_receivers_failed(
@@ -664,10 +667,7 @@ fn a_power_off_is_reclaimed_in_about_fifteen_seconds() {
         );
         assert_eq!(judgement, preemption::AllFailed::DevicesGone);
         verdict = tracker
-            .observe_liveness(
-                LivenessSample::Probe(ReceiverLiveness::Unknown),
-                now,
-            )
+            .observe_liveness(LivenessSample::Probe(ReceiverLiveness::Unknown), now)
             .verdict;
         if verdict == Verdict::Dead {
             break;
@@ -675,7 +675,11 @@ fn a_power_off_is_reclaimed_in_about_fifteen_seconds() {
         tracker.await_liveness(now);
         now += preemption::LIVENESS_RETRY;
     }
-    assert_eq!(verdict, Verdict::Dead, "a genuine power-off must be reclaimed");
+    assert_eq!(
+        verdict,
+        Verdict::Dead,
+        "a genuine power-off must be reclaimed"
+    );
     let elapsed = now.saturating_duration_since(base);
     assert!(
         elapsed <= Duration::from_secs(15),
@@ -697,10 +701,7 @@ fn a_roaming_client_is_not_declared_dead() {
     let mut tracker = preemption::Tracker::default();
     let mut now = base;
     for step in 0..preemption::LIVENESS_PATIENCE - 1 {
-        let note = tracker.observe_liveness(
-            LivenessSample::Probe(ReceiverLiveness::Unknown),
-            now,
-        );
+        let note = tracker.observe_liveness(LivenessSample::Probe(ReceiverLiveness::Unknown), now);
         assert_eq!(
             note.verdict,
             Verdict::Unknown,

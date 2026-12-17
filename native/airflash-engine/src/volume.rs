@@ -1,8 +1,6 @@
 //! Device volume is receiver state, independent of PCM gain. All RTSP I/O stays
 //! off the media thread and shares the feedback connection's transaction lock.
-use crate::rtsp::{
-    Cancellation, Connection, WORKER_JOIN_BUDGET, join_bounded, lock_with_cancel,
-};
+use crate::rtsp::{Cancellation, Connection, WORKER_JOIN_BUDGET, join_bounded, lock_with_cancel};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -71,12 +69,7 @@ fn read(connection: &mut Connection, stop: &Cancellation) -> Result<u8> {
         .context("invalid initialVolume type")?;
     from_db(db)
 }
-fn write(
-    connection: &mut Connection,
-    uri: &str,
-    percent: u8,
-    stop: &Cancellation,
-) -> Result<()> {
+fn write(connection: &mut Connection, uri: &str, percent: u8, stop: &Cancellation) -> Result<()> {
     connection
         .request_cancellable(
             "SET_PARAMETER",
@@ -340,18 +333,35 @@ mod tests {
     fn both_stereo_pairs_can_mute_and_raise_volume() {
         let hosts = ["living-left", "living-right", "bed-left", "bed-right"];
         let control = Control::default();
-        for host in hosts { control.register(host); }
+        for host in hosts {
+            control.register(host);
+        }
         for (i, host) in hosts.iter().enumerate() {
-            control.set_member(host, Command { sequence: i as u64 + 1, percent: 0 });
+            control.set_member(
+                host,
+                Command {
+                    sequence: i as u64 + 1,
+                    percent: 0,
+                },
+            );
         }
         for host in hosts {
             assert_eq!(control.for_host(host).map(|c| c.percent), Some(0), "{host}");
         }
         for host in &hosts[2..] {
-            control.set_member(host, Command { sequence: 5, percent: 35 });
+            control.set_member(
+                host,
+                Command {
+                    sequence: 5,
+                    percent: 35,
+                },
+            );
         }
         for (i, host) in hosts.iter().enumerate() {
-            assert_eq!(control.for_host(host).unwrap().percent, if i < 2 { 0 } else { 35 });
+            assert_eq!(
+                control.for_host(host).unwrap().percent,
+                if i < 2 { 0 } else { 35 }
+            );
         }
     }
     #[test]

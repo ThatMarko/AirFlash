@@ -429,6 +429,39 @@ public sealed class WindowsDiscoveryTests
     }
 
     [Fact]
+    public void MetadataOnlyBrowseInvalidationClearsCachedRecordAndRetriesHelper()
+    {
+        var time = new ManualDeadlineClock();
+        var api = new FakeDns();
+        using var discovery = Create(api, time);
+        IReadOnlyList<Receiver> last = [];
+        var publications = 0;
+        var failures = 0;
+        discovery.Changed += items => { last = items; publications++; };
+        discovery.Failed += _ => failures++;
+        discovery.Start();
+        var record = RecordFor(UnicodeName, "192.0.2.10", "synthetic-unicode", "Гостиная");
+        api.Browsers[0].Announce(0, new DnsAnnouncement(UnicodeName, 120, record));
+        Assert.Single(last);
+        Assert.Equal(1, publications);
+        Assert.Empty(api.Resolvers);
+
+        api.Browsers[0].Announce(0, new DnsAnnouncement(UnicodeName, 0, null, AdvertisementUpdate: false));
+        Assert.Equal(2, publications);
+        Assert.Empty(last);
+        Assert.Equal(0, discovery.Snapshot.CachedRecords);
+        Assert.Equal(1, discovery.Snapshot.AdvertisedNames);
+        var resolver = Assert.Single(api.Resolvers);
+        Assert.Equal(1, discovery.Snapshot.PendingResolves);
+
+        resolver.Resolve(0, record);
+        Assert.Single(last);
+        Assert.Equal(3, publications);
+        Assert.Equal(0, discovery.Snapshot.PendingResolves);
+        Assert.Equal(0, failures);
+    }
+
+    [Fact]
     public void BrowseRecordRetiresPendingHelperAndRejectsLateResult()
     {
         var time = new ManualDeadlineClock();

@@ -205,6 +205,33 @@ public sealed class SoftwareStereoTests
         Assert.Null(settings.Validate());
     }
     [Fact]
+    public void RemoveReceiverRepairsLegacyReferencesWhenDeletedIdIsNotAMember()
+    {
+        var settings = new AppSettings();
+        var left = new SoftwareStereoGroup
+        {
+            Id = "software:left-only", Name = "LeftOnly", GroupMode = "multi_room", LeftId = "removed", RightId = "b",
+            Members = [new() { ReceiverId = "a" }, new() { ReceiverId = "b" }, new() { ReceiverId = "c" }]
+        };
+        var right = new SoftwareStereoGroup
+        {
+            Id = "software:right-only", Name = "RightOnly", GroupMode = "multi_room", LeftId = "d", RightId = "removed",
+            Members = [new() { ReceiverId = "d" }, new() { ReceiverId = "e" }, new() { ReceiverId = "f" }]
+        };
+        settings.SoftwareGroups.Add(left); settings.SoftwareGroups.Add(right);
+
+        SoftwareStereo.RemoveReceiver(settings, "removed");
+
+        Assert.Equal("a", left.LeftId);
+        Assert.Equal("b", left.RightId);
+        Assert.Equal("d", right.LeftId);
+        Assert.Equal("e", right.RightId);
+        Assert.Equal(new[] { "a", "b", "c" }, left.Members.Select(member => member.ReceiverId));
+        Assert.Equal(new[] { "d", "e", "f" }, right.Members.Select(member => member.ReceiverId));
+        Assert.DoesNotContain("removed", new[] { left.LeftId, left.RightId, right.LeftId, right.RightId });
+        Assert.Null(settings.Validate());
+    }
+    [Fact]
     public void CapabilityHandshakeRejectsAnOlderEngineBeforeSendingNewParameters()
     {
         Assert.Throws<IOException>(() => EngineHandshake.RequireStreamingCapabilities(System.Text.Json.JsonSerializer.SerializeToElement(new { version = 1, @event = "hello", capabilities = new[] { "continuity" } })));

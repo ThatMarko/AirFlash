@@ -21,9 +21,12 @@ $global:packageEvents = [Collections.Generic.List[object]]::new()
 $global:packageRemovals = [Collections.Generic.List[object]]::new()
 $global:packageMetadataSubstitutions = 0
 function Assert-FixturePath([string]$Path) {
-    $root = [IO.Path]::GetFullPath($global:packageCase.fixture).TrimEnd('\')
+    $separator = [IO.Path]::DirectorySeparatorChar
+    $separators = [char[]]@(
+        [IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $root = [IO.Path]::GetFullPath($global:packageCase.fixture).TrimEnd($separators)
     $full = [IO.Path]::GetFullPath($Path)
-    if (-not $full.StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase)) {
+    if (-not $full.StartsWith($root + $separator, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Fixture operation escaped its disposable directory: $full"
     }
 }

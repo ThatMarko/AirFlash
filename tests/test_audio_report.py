@@ -190,6 +190,18 @@ def test_compare_rejects_mismatched_sample_widths(tmp_path):
         compare(sixteen, thirty_two)
 
 
+@pytest.mark.parametrize(("channels", "rate"), [(0, 48000), (-1, 48000), (2, 0), (2, -48000)])
+def test_wrap_rejects_invalid_raw_layout(tmp_path, channels, rate):
+    raw = tmp_path / "tap.raw"
+    raw.write_bytes(b"\x00\x00" * 8)
+    raw.with_suffix(".json").write_text(
+        json.dumps({"rate": rate, "channels": channels, "bits": 16, "frames": 4}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError):
+        wrap(raw, tmp_path / "tap.wav")
+
+
 @pytest.mark.parametrize(("first_channels", "second_channels"), [(1, 2), (2, 1)])
 def test_compare_rejects_mismatched_channel_counts(tmp_path, first_channels, second_channels):
     first = write_pcm_wav(

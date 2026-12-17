@@ -323,6 +323,10 @@ internal static class ReceiverSettingsRegression
         }
         finally { window.Close(); }
     }
+    private sealed class LogicalOnlyHost : FrameworkElement
+    {
+        public void AddLogical(UIElement child) => AddLogicalChild(child);
+    }
     private static async Task PreLoadedValidationAsync(List<string> checks)
     {
         var store = new MemoryStore();
@@ -337,13 +341,21 @@ internal static class ReceiverSettingsRegression
             vm.SelectedPage = SettingsViewModel.StreamingPage;
             var latency = Descendants(window.PageContainer).OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == L.Get("Custom latency"));
             Check(!latency.IsLoaded, "freshly added page control is validated before Loaded", checks);
-            latency.SetBinding(TextBox.TextProperty, new Binding(nameof(AppSettings.CustomBufferMs))
+            var latencyBinding = BindingOperations.GetBindingExpression(latency, TextBox.TextProperty);
+            Check(latencyBinding is not null, "pre-loaded latency control carries the production XAML validation binding", checks);
+            latencyBinding?.UpdateTarget();
+            var logicalHost = new LogicalOnlyHost();
+            var logicalTarget = new TextBox();
+            logicalHost.AddLogical(logicalTarget);
+            window.PageContainer.Children.Add(logicalHost);
+            try
             {
-                Source = vm.Draft,
-                UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged,
-                ValidatesOnExceptions = true,
-                NotifyOnValidationError = true,
-            });
+                Check(!Descendants(window.PageContainer).Contains(logicalTarget),
+                    "logical-only validation target is not a visual descendant", checks);
+                Check(window.IsAttachedValidationTarget(logicalTarget),
+                    "logical-tree attachment retains a validation target before visual attachment", checks);
+            }
+            finally { window.PageContainer.Children.Remove(logicalHost); }
             latency.Text = "invalid"; await Drain();
             var okEnabled = vm.OkCommand.CanExecute(null);
             Check(!okEnabled && vm.Error == L.Get("Correct the highlighted fields before applying."),

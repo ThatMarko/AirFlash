@@ -705,7 +705,7 @@ public sealed class SessionTests
     }
 
     [Fact]
-    public async Task ClockStartupFailureRetainsPerPeerDiagnosticsAndEnginePathInLog()
+    public async Task ClockStartupFailureLogsRedactedPerPeerDiagnosticsWithoutEnginePath()
     {
         var process = new FakeConnection(autoReady: false);
         var logs = new ConcurrentQueue<string>();
@@ -732,7 +732,8 @@ public sealed class SessionTests
         Assert.Equal("waiting_sync_pair", status.GetProperty("members")[0].Text("phase"));
         Assert.Equal(6, status.GetProperty("network").Integer("general_received"));
         Assert.Contains(logs, line => line.Contains("Session failure:") &&
-            line.Contains("airflash-engine.exe") && line.Contains("waiting_sync_pair"));
+            line.Contains("waiting_sync_pair") && !line.Contains("C:\\Users") &&
+            !line.Contains("airflash-engine.exe") && !line.Contains("127.0.0.1"));
     }
 
     [Fact]
@@ -2259,6 +2260,26 @@ public sealed class SessionTests
         Assert.Equal(0UL, warnings[0].GetProperty("status_flags").GetUInt64());
         Assert.Equal(JsonValueKind.Null, warnings[1].GetProperty("status_flags").ValueKind);
         Assert.DoesNotContain("192.0.2.10", exported);
+    }
+    [Fact]
+    public async Task WarningLogsRedactCompoundSecretsPathsAndHosts()
+    {
+        var process = new FakeConnection();
+        var logs = new ConcurrentQueue<string>();
+        await using var controller = TestSessionController.Create(new FakeFactory(process), new FakeAudio(), logs.Enqueue, timing: Fast);
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        process.EmitData(new
+        {
+            @event = "warning", code = "automatic_start_probe", channel = "preemption", host = "192.0.2.10",
+            probe_error = "Cookie: sid=SECRET1; access_token=SECRET2 at C:\\ProgramData\\AirFlash\\log.txt fe80::1234%12 ::ffff:192.0.2.1",
+            message = "{\"client_secret\":\"SECRET3\"} at 192.0.2.10"
+        });
+        await Until(() => logs.Any(line => line.Contains("Engine warning:")));
+        var line = logs.First(entry => entry.Contains("Engine warning:"));
+        Assert.Contains("receiver-1", line);
+        foreach (var secret in new[] { "192.0.2.10", "SECRET1", "SECRET2", "SECRET3", "C:\\ProgramData", "fe80::1234", "%12", ".0.2.1" })
+            Assert.DoesNotContain(secret, line);
     }
     [Fact]
     public async Task Recovered_preemption_probe_evidence_is_retained_without_becoming_active_warning()

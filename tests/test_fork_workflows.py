@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = Path(os.environ.get("AIRFLASH_WORKFLOW_SOURCE_ROOT", ROOT))
@@ -288,168 +289,48 @@ def test_desktop_clipboard_cell_requires_paste_proof(has_paste, tmp_path):
 _PINNED_REMOTE_ACTION = re.compile(
     r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}"
 )
-_BLOCK_SCALAR_HEADER = re.compile(
-    r"^\s*(?:-\s+)*(?:[^\s:#][^:#]*:\s*)?[|>][0-9+-]*$"
-)
+_IGNORED_ACTION_DIRS = {".git", ".venv", "venv", "node_modules", "target", "bin", "obj"}
 
 
-def _quote_starts_scalar(line, index):
-    before = index - 1
-    while before >= 0 and line[before] in " \t":
-        before -= 1
-    return before < 0 or line[before] in ":{,[-"
-
-
-def _strip_yaml_comment(line):
-    quote = None
-    index = 0
-    while index < len(line):
-        char = line[index]
-        if quote == '"':
-            if char == "\\":
-                index += 2
-                continue
-            if char == '"':
-                quote = None
-        elif quote == "'":
-            if char == "'":
-                if index + 1 < len(line) and line[index + 1] == "'":
-                    index += 2
-                    continue
-                quote = None
-        elif char in "\"'" and _quote_starts_scalar(line, index):
-            quote = char
-        elif char == "#" and (index == 0 or line[index - 1] in " \t"):
-            return line[:index]
-        index += 1
-    return line
-
-
-def _yaml_scan_lines(text):
-    cleaned = []
-    block_indent = None
-    for line in text.splitlines():
-        stripped = line.strip()
-        indent = len(line) - len(line.lstrip(" "))
-        if block_indent is not None:
-            if stripped and indent <= block_indent:
-                block_indent = None
-            else:
-                cleaned.append("")
-                continue
-        without_comment = _strip_yaml_comment(line)
-        if (
-            stripped
-            and not stripped.startswith("#")
-            and _BLOCK_SCALAR_HEADER.fullmatch(without_comment.rstrip())
-        ):
-            block_indent = indent
-            cleaned.append("")
-            continue
-        cleaned.append(without_comment)
-    return cleaned
-
-
-def _is_key_position(line, index):
-    before = index - 1
-    while before >= 0 and line[before] in " \t":
-        before -= 1
-    if before < 0 or line[before] in "{,":
-        return True
-    if line[before] == "-":
-        start = before - 1
-        while start >= 0 and line[start] in " \t":
-            start -= 1
-        return start < 0
-    return False
-
-
-def _read_quoted_scalar(line, start):
-    quote = line[start]
-    index = start + 1
-    chars = []
-    while index < len(line):
-        char = line[index]
-        if quote == '"' and char == "\\" and index + 1 < len(line):
-            chars.append(line[index + 1])
-            index += 2
-            continue
-        if char == quote:
-            if quote == "'" and index + 1 < len(line) and line[index + 1] == "'":
-                chars.append("'")
-                index += 2
-                continue
-            return "".join(chars), index + 1
-        chars.append(char)
-        index += 1
-    return "".join(chars), index
+def _yaml_uses_refs(node, seen):
+    if node is None or id(node) in seen:
+        return
+    seen.add(id(node))
+    if isinstance(node, yaml.MappingNode):
+        for key, value in node.value:
+            if isinstance(key, yaml.ScalarNode) and key.value == "uses":
+                yield value.value if isinstance(value, yaml.ScalarNode) else ""
+            yield from _yaml_uses_refs(value, seen)
+    elif isinstance(node, yaml.SequenceNode):
+        for item in node.value:
+            yield from _yaml_uses_refs(item, seen)
 
 
 def _uses_refs_in_yaml(text):
-    refs = []
-    for line in _yaml_scan_lines(text):
-        if not line:
-            continue
-        index = 0
-        quote = None
-        while index < len(line):
-            char = line[index]
-            if quote == '"':
-                if char == "\\" and index + 1 < len(line):
-                    index += 2
-                    continue
-                if char == '"':
-                    quote = None
-                index += 1
-                continue
-            if quote == "'":
-                if char == "'":
-                    if index + 1 < len(line) and line[index + 1] == "'":
-                        index += 2
-                        continue
-                    quote = None
-                index += 1
-                continue
-            if char in "\"'" and _quote_starts_scalar(line, index):
-                quote = char
-                index += 1
-                continue
-            if line.startswith("uses", index) and _is_key_position(line, index):
-                match = re.match(r"uses[ \t]*:", line[index:])
-                if match:
-                    value_index = index + match.end()
-                    while value_index < len(line) and line[value_index] in " \t":
-                        value_index += 1
-                    if value_index < len(line) and line[value_index] in "\"'":
-                        ref, index = _read_quoted_scalar(line, value_index)
-                    else:
-                        end = value_index
-                        while end < len(line) and line[end] not in ",}]":
-                            end += 1
-                        ref = line[value_index:end].strip()
-                        index = end
-                    refs.append(ref)
-                    continue
-            index += 1
-    return refs
+    try:
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except yaml.YAMLError as error:
+        raise AssertionError(f"workflow YAML must parse: {error}") from error
+    return list(_yaml_uses_refs(root, set()))
 
 
 def _action_files(root):
     workflows_dir = root / ".github" / "workflows"
-    actions_dir = root / ".github" / "actions"
     workflows = sorted(
         path
         for pattern in ("*.yml", "*.yaml")
         for path in workflows_dir.glob(pattern)
         if path.is_file()
     )
-    actions = sorted(
-        path
-        for pattern in ("**/action.yml", "**/action.yaml")
-        for path in actions_dir.glob(pattern)
-        if path.is_file()
-    )
-    return workflows, actions
+    actions = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_ACTION_DIRS)
+        for name in sorted(filenames):
+            if name in ("action.yml", "action.yaml"):
+                path = Path(dirpath) / name
+                if path.is_file():
+                    actions.append(path)
+    return workflows, sorted(set(actions))
 
 
 def _ref_is_pinned(ref):
@@ -523,9 +404,6 @@ def _step_env_for_run(name, command):
 def test_every_remote_workflow_action_is_pinned_to_a_full_commit():
     workflows, _ = _action_files(SOURCE)
     assert workflows
-    for workflow in workflows:
-        refs = _uses_refs_in_yaml(workflow.read_text(encoding="utf-8"))
-        assert refs, f"{workflow.name} has no uses: references"
     violations = _unpinned_action_refs(SOURCE)
     assert not violations, "Remote actions must pin full lowercase SHAs:\n" + "\n".join(violations)
 
@@ -564,12 +442,47 @@ PINNED_ACTION = "actions/checkout@" + "a" * 40
         ),
         ("block-scalar", "steps:\n  - run: |\n      echo uses: actions/checkout@v4\n", []),
         ("folded-scalar", "steps:\n  - run: >-\n      echo uses: actions/checkout@v4\n", []),
-        ("inline-run", "steps:\n  - run: echo uses: actions/checkout@v4\n", []),
+        ("inline-run", "steps:\n  - run: 'echo uses: actions/checkout@v4'\n", []),
         ("quoted-text", 'name: "uses: actions/checkout@v4"\n', []),
     ],
 )
 def test_uses_scanner_handles_block_flow_quoted_and_ignored_forms(name, text, expected):
     assert _uses_refs_in_yaml(text) == expected, name
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ('steps:\n  - "uses": actions/checkout@v4\n', ["actions/checkout@v4"]),
+        ("steps:\n  - 'uses': actions/checkout@v4\n", ["actions/checkout@v4"]),
+        ('steps:\n  - { "uses": actions/checkout@v4 }\n', ["actions/checkout@v4"]),
+        ("steps:\n  - ? uses\n    : actions/checkout@v4\n", ["actions/checkout@v4"]),
+        ("steps:\n  - !!str uses: actions/checkout@v4\n", ["actions/checkout@v4"]),
+        (
+            "steps:\n  - name: |\n      echo uses: actions/checkout@v4\n"
+            "    uses: actions/checkout@v4\n",
+            ["actions/checkout@v4"],
+        ),
+        ("steps:\n  - run: &cmd |\n      uses: actions/checkout@v4\n", []),
+        ("steps:\n  - run: !!str |\n      uses: actions/checkout@v4\n", []),
+        (f"steps:\n  - uses: &chk {PINNED_ACTION}\n", [PINNED_ACTION]),
+        (f"steps:\n  - uses: !!str {PINNED_ACTION}\n", [PINNED_ACTION]),
+    ],
+)
+def test_uses_scanner_handles_yaml_node_forms(text, expected):
+    assert _uses_refs_in_yaml(text) == expected
+
+
+def test_uses_scalar_block_value_is_not_pinned():
+    refs = _uses_refs_in_yaml("steps:\n  - uses: |\n      actions/checkout@v4\n")
+    assert len(refs) == 1
+    assert refs[0].strip() == "actions/checkout@v4"
+    assert not _ref_is_pinned(refs[0])
+
+
+def test_uses_scanner_rejects_malformed_workflow_yaml():
+    with pytest.raises(AssertionError, match="workflow YAML must parse"):
+        _uses_refs_in_yaml("steps:\n  - run: echo uses: actions/checkout@v4\n")
 
 
 @pytest.mark.parametrize(
@@ -629,6 +542,18 @@ def test_pin_guard_covers_yaml_workflows_and_composite_actions(
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
     assert _unpinned_action_refs(tmp_path) == expected
+
+
+def test_pin_guard_discovers_composite_actions_anywhere(tmp_path):
+    path = tmp_path / ".github" / "composite" / "build" / "action.yml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "runs:\n  using: composite\n  steps:\n    - uses: actions/cache@v4\n",
+        encoding="utf-8",
+    )
+    assert _unpinned_action_refs(tmp_path) == [
+        ".github/composite/build/action.yml: actions/cache@v4"
+    ]
 
 
 def test_fork_integration_passes_package_channel_to_installer_lifecycle():

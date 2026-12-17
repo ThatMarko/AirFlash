@@ -282,7 +282,10 @@ fn pair_accepts_a_maximum_length_device_id_before_the_pin_flow() {
         socket.write_all(&response).unwrap();
         socket.flush().unwrap();
         let n = socket.read(&mut buffer).unwrap();
-        assert!(n > 0, "validation must not reject a maximum-length identity");
+        assert!(
+            n > 0,
+            "validation must not reject a maximum-length identity"
+        );
         let request = std::str::from_utf8(&buffer[..n]).unwrap();
         assert!(request.starts_with("POST /pair-pin-start"), "{request}");
         write!(
@@ -358,7 +361,12 @@ fn capability_query_runs_off_the_ipc_loop_and_stop_cancels_it() {
         .recv_timeout(EVENT_TIMEOUT)
         .expect("capability query reached the receiver");
     input
-        .write_all(&request_bytes("hello-during", "cap-session", "hello", json!({})))
+        .write_all(&request_bytes(
+            "hello-during",
+            "cap-session",
+            "hello",
+            json!({}),
+        ))
         .unwrap();
     input.flush().unwrap();
     let hello = next_event(&events);
@@ -376,7 +384,12 @@ fn capability_query_runs_off_the_ipc_loop_and_stop_cancels_it() {
     let stopped = event_with_id(&events, "stop-1");
     assert_eq!(stopped["event"], "stopped");
     input
-        .write_all(&request_bytes("after-stop", "cap-session", "hello", json!({})))
+        .write_all(&request_bytes(
+            "after-stop",
+            "cap-session",
+            "hello",
+            json!({}),
+        ))
         .unwrap();
     input.flush().unwrap();
     let hello = next_event(&events);

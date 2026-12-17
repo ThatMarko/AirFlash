@@ -5,7 +5,7 @@ use crate::{
     preemption::{self, Signal},
     rtp::{self, FRAMES, Packetizer, Retransmit},
     rtsp::{
-        Cancellation, Connection, WireError, WORKER_JOIN_BUDGET, join_bounded, lock_with_cancel,
+        Cancellation, Connection, WORKER_JOIN_BUDGET, WireError, join_bounded, lock_with_cancel,
     },
 };
 use anyhow::{Context, Result};
@@ -323,6 +323,10 @@ impl Health {
         }
         std::mem::take(&mut state.preemption_signals)
     }
+    /// Non-destructive signal snapshot for timeout evidence.
+    pub fn preemption_signals(&self) -> Vec<Signal> {
+        self.0.lock().unwrap().preemption_signals.clone()
+    }
     fn notice(&self, host: &str, channel: &str, code: &str, message: &str, recovered: bool) {
         self.0
             .lock()
@@ -365,12 +369,7 @@ impl EventWorker {
         host: String,
         health: Health,
         stop: Cancellation,
-        spawn: impl FnOnce(
-            Connection,
-            String,
-            Health,
-            Cancellation,
-        ) -> std::io::Result<JoinHandle<()>>,
+        spawn: impl FnOnce(Connection, String, Health, Cancellation) -> std::io::Result<JoinHandle<()>>,
     ) -> Result<Self> {
         // Clear the previous channel fault before this worker can record a new
         // one; the caller must not erase an immediate reconnect failure. Restore
@@ -756,7 +755,11 @@ fn observe_queued_ownership_signals_cancellable(
     stop: &Cancellation,
 ) -> Result<Option<Fault>> {
     let mut connection = lock_with_cancel(connection, stop)?;
-    Ok(inspect_queued_ownership_signals(&mut connection, host, health))
+    Ok(inspect_queued_ownership_signals(
+        &mut connection,
+        host,
+        health,
+    ))
 }
 fn inspect_queued_ownership_signals(
     connection: &mut Connection,
@@ -866,9 +869,7 @@ fn buffered_fault(host: impl ToString, error: BufferedError) -> Fault {
             false,
             "buffered frame exceeds the 16-bit length prefix",
         ),
-        BufferedError::Io(error) => {
-            Fault::from_error(host, "buffered", &anyhow::Error::new(error))
-        }
+        BufferedError::Io(error) => Fault::from_error(host, "buffered", &anyhow::Error::new(error)),
     }
 }
 pub struct MediaTransport {
@@ -1820,10 +1821,7 @@ mod schedule_tests {
             None
         );
         let next = now + Duration::from_secs(1);
-        assert_eq!(
-            schedule.relax_step(next, frame, Duration::ZERO),
-            None
-        );
+        assert_eq!(schedule.relax_step(next, frame, Duration::ZERO), None);
         assert_eq!(
             schedule.relax_step(next, Duration::ZERO, Duration::ZERO),
             Some(frame)
@@ -1838,10 +1836,7 @@ mod schedule_tests {
         );
         assert_eq!(floored.shift, floor);
         let mut zero = MediaSchedule::new(start, 44_100);
-        assert_eq!(
-            zero.relax_step(now, Duration::ZERO, Duration::ZERO),
-            None
-        );
+        assert_eq!(zero.relax_step(now, Duration::ZERO, Duration::ZERO), None);
     }
 
     #[test]

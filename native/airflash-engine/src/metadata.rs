@@ -25,9 +25,7 @@
 #[cfg(test)]
 use crate::rtsp::Connection;
 use crate::{
-    rtsp::{
-        Cancellation, WireError, WORKER_JOIN_BUDGET, join_bounded, lock_with_cancel,
-    },
+    rtsp::{Cancellation, WORKER_JOIN_BUDGET, WireError, join_bounded, lock_with_cancel},
     sound_glow::Peer,
 };
 use anyhow::{Result, ensure};
@@ -140,7 +138,11 @@ impl Control {
         self.0.lock().unwrap().clone()
     }
     fn is_current(&self, sequence: u64) -> bool {
-        self.0.lock().unwrap().as_ref().is_some_and(|(latest, _, _)| *latest == sequence)
+        self.0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(latest, _, _)| *latest == sequence)
     }
 }
 
@@ -233,9 +235,11 @@ impl Worker {
                         last = None;
                         last_test = test;
                     }
-                    let fresh = revision != last_revision || last.as_ref().is_none_or(|(old, previous, at)| {
-                        *old != sequence && (previous != &now || at.elapsed() >= PROGRESS_INTERVAL)
-                    });
+                    let fresh = revision != last_revision
+                        || last.as_ref().is_none_or(|(old, previous, at)| {
+                            *old != sequence
+                                && (previous != &now || at.elapsed() >= PROGRESS_INTERVAL)
+                        });
                     if !fresh {
                         thread::sleep(Duration::from_millis(50));
                         continue;
@@ -254,7 +258,8 @@ impl Worker {
                             return;
                         }
                         let (host, uri) = (&peer.host, &peer.uri);
-                        let mut connection = match lock_with_cancel(peer.connection.as_ref(), &done) {
+                        let mut connection = match lock_with_cancel(peer.connection.as_ref(), &done)
+                        {
                             Ok(connection) => connection,
                             Err(error) => {
                                 if done.is_cancelled() {
@@ -324,34 +329,43 @@ impl Worker {
                             // Repeat the real tags with the same session and RTP header format
                             // as the colour tests, even when the thumbnail arrived a poll late.
                             let tag_result = crate::sound_glow::send_locked(
-                                peer, &mut connection, "application/x-dmap-tagged", &tags, &done,
+                                peer,
+                                &mut connection,
+                                "application/x-dmap-tagged",
+                                &tags,
+                                &done,
                             );
                             let (part, bytes, result) = match tag_result {
                                 Ok(()) => {
                                     tags_sent[index] = Some(tags);
                                     tags_updated = true;
-                                    if !glow.is_current(revision) || !control.is_current(sequence) { continue; }
+                                    if !glow.is_current(revision) || !control.is_current(sequence) {
+                                        continue;
+                                    }
                                     let result = crate::sound_glow::send_locked(
-                                        peer, &mut connection, "image/jpeg", &art.jpeg, &done,
+                                        peer,
+                                        &mut connection,
+                                        "image/jpeg",
+                                        &art.jpeg,
+                                        &done,
                                     );
                                     ("artwork", art.jpeg.len(), result)
                                 }
                                 Err(error) => ("metadata", tags.len(), Err(error)),
                             };
                             artwork_attempt[index] = revision;
-                            let _ = tx.try_send(json!({"event":"sound_glow_result","sequence":revision,
+                            let _ = tx.try_send(
+                                json!({"event":"sound_glow_result","sequence":revision,
                                 "palette":"player_artwork","part":part,"host":host,"bytes":bytes,
                                 "accepted":result.is_ok(),"light_verified":false,
-                                "message":result.err().map(|e| format!("{e:#}"))}));
+                                "message":result.err().map(|e| format!("{e:#}"))}),
+                            );
                         } else if tags_enabled[index]
                             && !tags.is_empty()
                             && tags_sent[index].as_ref() != Some(&tags)
                         {
-                            let headers = set_parameter_headers(
-                                peer,
-                                "application/x-dmap-tagged",
-                                stamp,
-                            );
+                            let headers =
+                                set_parameter_headers(peer, "application/x-dmap-tagged", stamp);
                             if let Err(error) = connection.request_cancellable(
                                 "SET_PARAMETER",
                                 uri,
@@ -590,7 +604,10 @@ mod tests {
     fn worker_sends_progress_then_tags_and_only_repeats_progress() {
         let mut cover_count = 0;
         let (addr, received, server) = scripted_server(move |request| {
-            if request.to_ascii_lowercase().contains("content-type: image/jpeg") {
+            if request
+                .to_ascii_lowercase()
+                .contains("content-type: image/jpeg")
+            {
                 cover_count += 1;
                 if cover_count == 2 {
                     return "415 Unsupported Media Type";
@@ -664,7 +681,12 @@ mod tests {
         }})).unwrap();
         let next = || received.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(next().0.to_ascii_lowercase().contains("text/parameters"));
-        assert!(next().0.to_ascii_lowercase().contains("application/x-dmap-tagged"));
+        assert!(
+            next()
+                .0
+                .to_ascii_lowercase()
+                .contains("application/x-dmap-tagged")
+        );
         control.set(4, actual.clone());
         assert!(next().0.to_ascii_lowercase().contains("text/parameters"));
         let (tag_header, tag_body) = next();
@@ -672,7 +694,11 @@ mod tests {
         assert!(tag_header.contains("Session: test-session"));
         assert!(tag_header.contains("RTP-Info: seq=0;rtptime=0"));
         let (header, body) = next();
-        assert!(header.to_ascii_lowercase().contains("content-type: image/jpeg"));
+        assert!(
+            header
+                .to_ascii_lowercase()
+                .contains("content-type: image/jpeg")
+        );
         assert!(header.contains("Session: test-session"));
         assert!(header.contains("RTP-Info: seq=0;rtptime=0"));
         assert_eq!(body, jpeg);
@@ -689,7 +715,9 @@ mod tests {
         assert_eq!(next().1, jpeg);
         let rejection = loop {
             let event = worker.events.recv_timeout(Duration::from_secs(2)).unwrap();
-            if event["event"] == "sound_glow_result" && event["sequence"] == 3 { break event; }
+            if event["event"] == "sound_glow_result" && event["sequence"] == 3 {
+                break event;
+            }
         };
         assert_eq!(rejection["accepted"], false);
         let mut different = actual;

@@ -25,7 +25,9 @@ public sealed class FileMuteRecoveryJournal(string directory) : IMuteRecoveryJou
             _lease = stream;
             return new Lease(this, stream);
         }
-        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33)
+        // Windows sharing violations are 32/33; Unix flock reports EAGAIN (11) or EWOULDBLOCK (35).
+        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33
+            || (!OperatingSystem.IsWindows() && (error.HResult & 0xffff) is 11 or 35))
         {
             throw new MuteRecoveryBusyException("Another process owns mute recovery. Close it before retrying.", error);
         }

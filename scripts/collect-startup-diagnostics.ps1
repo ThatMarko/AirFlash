@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$Executable,
     [string]$OutputDirectory = (Join-Path $env:USERPROFILE 'Desktop'),
-    [ValidateRange(5,120)][int]$TimeoutSeconds = 30
+    [ValidateRange(5,120)][int]$TimeoutSeconds = 30,
+    [string]$TaskKillPath = ''
 )
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Executable).Path
@@ -19,9 +20,21 @@ function Protect-Text([string]$Text) {
             $Text = $Text -replace [regex]::Escape($path), '[user-path]'
         }
     }
-    $labels = '(?:pin|password|secret|token|credentials|(?:private_|public_|session_)?key|pairing_pin)'
-    $Text = $Text -replace ('(?i)("' + $labels + '"\s*:\s*)("(?:\\.|[^"\\])*"|[0-9]+)'), '$1"[redacted]"'
-    $Text = $Text -replace ('(?i)\b(' + $labels + ')\s*[:=]\s*("[^"\r\n]*"|[^\s,;]+)'), '$1=[redacted]'
+    $Text = $Text -replace '"[^"\r\n]*[A-Za-z]:[\\/][^"\r\n]*"', '"[user-path]"'
+    $Text = $Text -replace '(?<![A-Za-z0-9])[A-Za-z]:\\[^\s"''<>|]+', '[user-path]'
+    $Text = $Text -replace '(?<![A-Za-z0-9])\\\\[^\s"''<>|]+', '[user-path]'
+    $Text = $Text -replace '(?<![A-Za-z0-9])/(?:srv|var|etc|opt|home|Users|tmp|private|root|mnt)/[^\s"''<>|]+', '[user-path]'
+    $key = '(?:(?:access|api|private|public|session|client|refresh|secret|auth|oauth|bearer|user|account|pairing|setup|service)[_-]?)?(?:tokens?|keys?|secrets?|passwords?|passwd|pwd|passcodes?|pins?|pincodes?|passphrases?|credentials?|cookie|authorization)|(?:pairing|setup)[_-]?code'
+    $Text = $Text -replace ('(?i)(?<!["''])\b(Authorization|Proxy-Authorization|Cookie|Set-Cookie)\s*:\s*[^\r\n"\x27]+'), '$1: [redacted]'
+    $Text = $Text -replace ('(?i)("(?:' + $key + ')"\s*:\s*)("(?:\\.|[^"\\])*"|[0-9]+)'), '$1"[redacted]"'
+    $Text = $Text -replace ('(?i)(?<![A-Za-z0-9])(' + $key + ')\s*[:=]\s*("[^"\r\n]*"|[^\s,;"\x27]+)'), '$1=[redacted]'
+    $Text = $Text -replace '(?i)\b(Bearer|Basic|Digest|Negotiate|NTLMSSP?|OAuth2?)\s+[^\s,;"'']+', '$1 [redacted]'
+    $Text = $Text -replace '\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b', '[redacted]'
+    $Text = $Text -replace '\b[0-9A-Fa-f]{12}\b', '[redacted]'
+    $Text = $Text -replace '(?i)(?<![0-9A-Fa-f:])::ffff:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b', '[redacted]'
+    $Text = $Text -replace '\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b', '[redacted]'
+    $Text = $Text -replace '(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4})?::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?(?![0-9A-Fa-f:])(?:%[0-9A-Za-z_.-]+)?', '[redacted]'
+    $Text = $Text -replace '(?<![0-9A-Fa-f:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){3,7}(?![0-9A-Fa-f:])(?:%[0-9A-Za-z_.-]+)?', '[redacted]'
     return $Text
 }
 function Write-ProtectedJson($Value, [string]$Path) {
@@ -40,16 +53,48 @@ function Get-Sha256([string]$Path) {
     try { return [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
     finally { $stream.Dispose(); $hash.Dispose() }
 }
-function Stop-OwnedDiagnosticProcessTree([Diagnostics.Process]$Process, [int]$WaitMilliseconds = 5000) {
+function Stop-OwnedDiagnosticProcessTree([Diagnostics.Process]$Process, [int]$WaitMilliseconds = 5000, [string]$TaskKillPath = '') {
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    if (-not $TaskKillPath -and $env:SystemRoot) {
+        $TaskKillPath = Join-Path $env:SystemRoot 'System32\taskkill.exe'
+    }
     try { if ($Process.HasExited) { return 'HostOnlyTerminated' } }
     catch { return 'Failed' }
     try { $ownedProcessId = $Process.Id } catch { return 'Failed' }
     $taskKillExitCode = $null
+    $killer = $null
     try {
-        & taskkill.exe /PID $ownedProcessId /T /F *> $null
-        $taskKillExitCode = $LASTEXITCODE
+        $fallbackReserve = [int][Math]::Min(1000, [Math]::Max(250, [int]($WaitMilliseconds / 4)))
+        $taskKillBudget = [int][Math]::Max([long]0, [long]$WaitMilliseconds - $fallbackReserve - $clock.ElapsedMilliseconds)
+        if ($taskKillBudget -gt 0 -and $TaskKillPath) {
+            $startInfo = New-Object Diagnostics.ProcessStartInfo
+            $startInfo.FileName = $TaskKillPath
+            $startInfo.Arguments = '/PID ' + $ownedProcessId + ' /T /F'
+            $startInfo.UseShellExecute = $false
+            $startInfo.CreateNoWindow = $true
+            $startInfo.RedirectStandardOutput = $true
+            $startInfo.RedirectStandardError = $true
+            $killer = New-Object Diagnostics.Process
+            $killer.StartInfo = $startInfo
+            if ($killer.Start()) {
+                $null = $killer.StandardOutput.ReadToEndAsync()
+                $null = $killer.StandardError.ReadToEndAsync()
+                $taskKillBudget = [int][Math]::Max([long]0, [long]$WaitMilliseconds - $fallbackReserve - $clock.ElapsedMilliseconds)
+                if ($taskKillBudget -gt 0 -and $killer.WaitForExit($taskKillBudget)) {
+                    try { $taskKillExitCode = $killer.ExitCode } catch { $taskKillExitCode = $null }
+                } else {
+                    try { if (-not $killer.HasExited) { $killer.Kill() } } catch { }
+                    $killWait = [int][Math]::Min(100, [Math]::Max([long]0, [long]$WaitMilliseconds - $clock.ElapsedMilliseconds))
+                    if ($killWait -gt 0) { try { $null = $killer.WaitForExit($killWait) } catch { } }
+                }
+            }
+        }
     } catch { }
+    finally {
+        if ($null -ne $killer) {
+            try { $killer.Dispose() } catch { }
+        }
+    }
     if ($taskKillExitCode -eq 0) {
         try {
             $remaining = [int][Math]::Max([long]0, [long]$WaitMilliseconds - $clock.ElapsedMilliseconds)
@@ -59,7 +104,11 @@ function Stop-OwnedDiagnosticProcessTree([Diagnostics.Process]$Process, [int]$Wa
     try {
         if (-not $Process.HasExited) { $Process.Kill() }
         $remaining = [int][Math]::Max([long]0, [long]$WaitMilliseconds - $clock.ElapsedMilliseconds)
-        if ($Process.WaitForExit($remaining)) { return 'HostOnlyTerminated' }
+        if ($remaining -gt 0) {
+            if ($Process.WaitForExit($remaining)) { return 'HostOnlyTerminated' }
+        } else {
+            try { if ($Process.HasExited) { return 'HostOnlyTerminated' } } catch { }
+        }
     } catch { }
     try { if ($Process.HasExited) { return 'HostOnlyTerminated' } } catch { }
     return 'Failed'
@@ -83,6 +132,8 @@ $process.StartInfo.FileName = $exe
 $process.StartInfo.Arguments = '--compat-check --output "' + $rawOutput + '"'
 $process.StartInfo.UseShellExecute = $false
 $process.StartInfo.CreateNoWindow = $true
+$process.StartInfo.RedirectStandardOutput = $true
+$process.StartInfo.RedirectStandardError = $true
 # Some launchers inherit both Path and PATH. Framework's lazy StringDictionary
 # initialization throws on these Windows-equivalent names, leaving it partial.
 try { $childEnvironment = $process.StartInfo.get_EnvironmentVariables() }
@@ -102,10 +153,12 @@ $childEnvironment['COREHOST_TRACEFILE'] = $rawTrace
 $childEnvironment['COREHOST_TRACE_VERBOSITY'] = '4'
 try {
     if (-not $process.Start()) { throw 'Process.Start returned false.' }
+    $null = $process.StandardOutput.ReadToEndAsync()
+    $null = $process.StandardError.ReadToEndAsync()
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         $report.launch = @{ timed_out = $true; timeout_seconds = $TimeoutSeconds }
         # Only this owned diagnostic process and its owned engine may be terminated.
-        $termination = Stop-OwnedDiagnosticProcessTree $process
+        $termination = Stop-OwnedDiagnosticProcessTree -Process $process -TaskKillPath $TaskKillPath
         if ($termination -eq 'TreeTerminated') {
             $report.launch['terminated'] = $true
             $report.launch['termination'] = 'tree'

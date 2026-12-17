@@ -45,7 +45,10 @@ The script creates a uniquely named report directory and ZIP. It runs
 `--compat-check --output <file>`, collects process-local .NET host traces and
 relevant application events, and exports only startup log lines from that check.
 It bounds collected text, redacts user paths and labelled secrets, and excludes
-settings and pairing files. Review the ZIP before sharing it.
+settings and pairing files. Timeout cleanup keeps its taskkill and host-kill
+fallback inside one deadline, uses `%SystemRoot%\System32\taskkill.exe` rather
+than PATH discovery, and redirects child stdio so a surviving child cannot hold
+the caller's output pipes open. Review the ZIP before sharing it.
 
 The compatibility check verifies system architecture, native DNS-SD exports,
 engine extraction and the JSONL v1 hello. It does not discover devices, pair,

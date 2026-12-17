@@ -237,6 +237,8 @@ impl QueueRegulator {
 }
 
 /// Capture-clock versus RTP-rate estimate from the queue-depth slope.
+const MAX_SAMPLE_GAP: Duration = Duration::from_millis(40);
+
 #[derive(Clone, Debug)]
 pub struct DriftEstimator {
     window: Duration,
@@ -265,23 +267,30 @@ impl DriftEstimator {
     }
     /// Record the current queue depth in frames and return the drift estimate.
     pub fn observe(&mut self, now: Instant, depth_frames: f64) -> f64 {
-        self.observe_with_correction(now, depth_frames, 0.0)
+        self.observe_with_correction(now, depth_frames, 0.0, Duration::ZERO)
     }
     /// Record queue depth while subtracting the correction ratio (ppm, positive
-    /// = more output frames) that was active over the interval ending at `now`.
+    /// = more output frames) applied to `processed` audio time since the
+    /// previous observation. A wall-clock gap larger than a few chunks resets
+    /// the window because audio was not processed during that interval.
     pub fn observe_with_correction(
         &mut self,
         now: Instant,
         depth_frames: f64,
         correction_ppm: f64,
+        processed: Duration,
     ) -> f64 {
         if !depth_frames.is_finite() || !correction_ppm.is_finite() {
             return self.ppm;
         }
         if let Some(last) = self.last_at {
-            let dt = now.saturating_duration_since(last).as_secs_f64();
-            self.compensation_frames +=
-                correction_ppm * self.rate / 1_000_000.0 * dt;
+            let gap = now.saturating_duration_since(last);
+            if gap > MAX_SAMPLE_GAP {
+                self.reset();
+            } else {
+                self.compensation_frames +=
+                    correction_ppm * self.rate / 1_000_000.0 * processed.as_secs_f64();
+            }
         }
         self.last_at = Some(now);
         let depth_frames = depth_frames - self.compensation_frames;
@@ -378,9 +387,15 @@ mod tests {
         let counters = servo.counters();
         assert!(servo.engaged(), "30 ms of sustained lateness must engage");
         assert_eq!(counters.engagements, 1);
-        assert!(servo.correction_ppm() > 0.0, "correction speeds the source up");
+        assert!(
+            servo.correction_ppm() > 0.0,
+            "correction speeds the source up"
+        );
         assert!(servo.correction_ppm() <= servo.config().max_ppm);
-        assert!(counters.saturated > 0, "the integral will reach the ceiling");
+        assert!(
+            counters.saturated > 0,
+            "the integral will reach the ceiling"
+        );
     }
 
     #[test]
@@ -440,7 +455,10 @@ mod tests {
         for step in 0..600 {
             calm.update(0.6, at(start, step * 8));
         }
-        assert!(!calm.engaged(), "0.6 ms of filtered error is inside the dead band");
+        assert!(
+            !calm.engaged(),
+            "0.6 ms of filtered error is inside the dead band"
+        );
         assert_eq!(calm.correction_ppm(), 0.0);
     }
 
@@ -572,6 +590,7 @@ mod tests {
                     at(start, step * 5),
                     100.0,
                     if step == 0 { 0.0 } else { applied_ppm },
+                    Duration::from_millis(5),
                 );
             }
             assert!(
@@ -592,6 +611,7 @@ mod tests {
                 at(start, step * 5),
                 100.0,
                 if step == 0 { 0.0 } else { -100.0 },
+                Duration::from_millis(5),
             );
         }
         assert!((drift.ppm() - 100.0).abs() < 2.0);
@@ -630,6 +650,7 @@ mod tests {
                     at(start, step * 5),
                     100.0 + depth_rate * seconds,
                     if step == 0 { 0.0 } else { applied_ppm },
+                    Duration::from_millis(5),
                 );
             }
             assert!(
@@ -638,5 +659,65 @@ mod tests {
                 drift.ppm()
             );
         }
+    }
+
+    #[test]
+    fn an_observation_gap_resets_correction_compensation_and_window() {
+        let start = Instant::now();
+        let rate = 44_100.0;
+        let applied_ppm = 200.0;
+        let mut drift = DriftEstimator::new(Duration::from_secs(2), rate);
+        for step in 0..=400 {
+            let seconds = step as f64 * 0.005;
+            drift.observe_with_correction(
+                at(start, step * 5),
+                100.0 + applied_ppm / 1e6 * rate * seconds,
+                if step == 0 { 0.0 } else { applied_ppm },
+                Duration::from_millis(5),
+            );
+        }
+        assert!(drift.ppm().abs() < 2.0, "steady drift {}", drift.ppm());
+        let before_gap = drift.compensation_frames;
+        assert!(before_gap.abs() > 0.0);
+
+        let after_gap = start + Duration::from_secs(5);
+        let resumed = drift.observe_with_correction(
+            after_gap,
+            5_000.0,
+            applied_ppm,
+            Duration::from_millis(5),
+        );
+        assert_eq!(
+            resumed, 0.0,
+            "a stale window must not report drift after a gap"
+        );
+        assert_eq!(drift.compensation_frames, 0.0);
+        assert_eq!(drift.samples.len(), 1);
+        assert!(drift.last_at.is_some());
+    }
+
+    #[test]
+    fn processed_audio_time_not_wall_clock_drives_correction_compensation() {
+        let start = Instant::now();
+        let rate = 44_100.0;
+        let mut drift = DriftEstimator::new(Duration::from_secs(2), rate);
+        for step in 0..=20 {
+            drift.observe_with_correction(
+                at(start, step * 10),
+                100.0,
+                if step == 0 { 0.0 } else { 200.0 },
+                Duration::from_millis(10),
+            );
+        }
+        let before = drift.compensation_frames;
+        // A burst pumps the next chunk at the same wall instant but still
+        // processed one chunk of audio.
+        drift.observe_with_correction(at(start, 200), 100.0, 200.0, Duration::from_millis(10));
+        let expected = 200.0 * rate / 1_000_000.0 * 0.01;
+        assert!((drift.compensation_frames - before - expected).abs() < 1e-9);
+        // No processed audio means no compensation even if wall time advances.
+        let before_idle = drift.compensation_frames;
+        drift.observe_with_correction(at(start, 210), 100.0, 200.0, Duration::ZERO);
+        assert_eq!(drift.compensation_frames, before_idle);
     }
 }

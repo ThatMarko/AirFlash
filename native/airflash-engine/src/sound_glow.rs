@@ -97,24 +97,37 @@ impl Control {
         }
         let update: Update = serde_json::from_value(params)?;
         if let Some(track) = &update.track {
-            ensure!([&track.title, &track.artist, &track.album].iter().all(|s| s.len() <= 4096),
-                    "player artwork tags too long");
-            ensure!(!(track.title.is_empty() && track.artist.is_empty() && track.album.is_empty()),
-                    "player artwork needs a track");
+            ensure!(
+                [&track.title, &track.artist, &track.album]
+                    .iter()
+                    .all(|s| s.len() <= 4096),
+                "player artwork tags too long"
+            );
+            ensure!(
+                !(track.title.is_empty() && track.artist.is_empty() && track.album.is_empty()),
+                "player artwork needs a track"
+            );
         }
         self.replace(update.sequence, None, update.track.map(Arc::new))
     }
     pub fn set(&self, command: Command) -> Result<()> {
         self.replace(command.sequence, Some(command), None)
     }
-    fn replace(&self, sequence: u64, command: Option<Command>, player: Option<Arc<PlayerArtwork>>) -> Result<()> {
+    fn replace(
+        &self,
+        sequence: u64,
+        command: Option<Command>,
+        player: Option<Arc<PlayerArtwork>>,
+    ) -> Result<()> {
         let mut current = self.0.lock().unwrap();
         if let Some(error) = &current.unavailable {
             anyhow::bail!("Sound Glow worker unavailable: {error}");
         }
         ensure!(sequence > current.sequence, "stale sound glow command");
         current.sequence = sequence;
-        if command.is_some() { current.last_test = sequence; }
+        if command.is_some() {
+            current.last_test = sequence;
+        }
         current.command = command;
         current.player = player;
         Ok(())
@@ -174,7 +187,14 @@ pub struct Peer {
 pub fn position(sequence: u16, timestamp: u32) -> u64 {
     ((sequence as u64) << 32) | timestamp as u64
 }
-fn send_part(peer: &Peer, content_type: &str, body: &[u8], stop: &Cancellation, control: &Control, sequence: u64) -> Result<()> {
+fn send_part(
+    peer: &Peer,
+    content_type: &str,
+    body: &[u8],
+    stop: &Cancellation,
+    control: &Control,
+    sequence: u64,
+) -> Result<()> {
     let mut connection = loop {
         stop.check()?;
         match peer.connection.try_lock() {
@@ -183,11 +203,20 @@ fn send_part(peer: &Peer, content_type: &str, body: &[u8], stop: &Cancellation, 
             Err(TryLockError::Poisoned(error)) => anyhow::bail!("{error}"),
         }
     };
-    ensure!(control.is_current(sequence), "superseded sound glow request");
+    ensure!(
+        control.is_current(sequence),
+        "superseded sound glow request"
+    );
     send_locked(peer, &mut connection, content_type, body, stop)
 }
 
-pub fn send_locked(peer: &Peer, connection: &mut Connection, content_type: &str, body: &[u8], stop: &Cancellation) -> Result<()> {
+pub fn send_locked(
+    peer: &Peer,
+    connection: &mut Connection,
+    content_type: &str,
+    body: &[u8],
+    stop: &Cancellation,
+) -> Result<()> {
     let current = peer.position.load(Ordering::Acquire);
     let mut headers = vec![
         ("Content-Type", content_type.to_owned()),
@@ -599,21 +628,35 @@ mod tests {
     #[test]
     fn invalid_player_artwork_cannot_replace_the_last_good_request() {
         let control = Control::default();
-        let update = |seq, data: String| json!({"palette":"player_artwork","sequence":seq,"track":{
-            "title":"Track","artist":"","album":"","jpeg":data
-        }});
+        let update = |seq, data: String| {
+            json!({"palette":"player_artwork","sequence":seq,"track":{
+                "title":"Track","artist":"","album":"","jpeg":data
+            }})
+        };
         let jpeg = Palette::Green.artwork().unwrap();
-        control.set_request(update(1, STANDARD.encode(jpeg))).unwrap();
-        for bad in ["%%%".to_owned(), STANDARD.encode(b"not a JPEG"), "A".repeat(MAX_ARTWORK_BYTES * 2)] {
+        control
+            .set_request(update(1, STANDARD.encode(jpeg)))
+            .unwrap();
+        for bad in [
+            "%%%".to_owned(),
+            STANDARD.encode(b"not a JPEG"),
+            "A".repeat(MAX_ARTWORK_BYTES * 2),
+        ] {
             assert!(control.set_request(update(2, bad)).is_err());
         }
         let (_, revision, good) = control.player_snapshot();
         assert_eq!(revision, 1);
         assert_eq!(good.unwrap().jpeg, jpeg);
-        control.set_request(json!({"sequence":2,"palette":"player_artwork","track":null})).unwrap();
+        control
+            .set_request(json!({"sequence":2,"palette":"player_artwork","track":null}))
+            .unwrap();
         assert!(control.player_snapshot().2.is_none());
         assert!(!control.is_active());
-        assert!(control.set_request(update(1, STANDARD.encode(jpeg))).is_err());
+        assert!(
+            control
+                .set_request(update(1, STANDARD.encode(jpeg)))
+                .is_err()
+        );
     }
     #[test]
     fn commands_are_explicit_bounded_and_monotonic() {

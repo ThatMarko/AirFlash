@@ -58,11 +58,16 @@ def read_wav(path: Path) -> tuple[np.ndarray, int]:
 def _read_raw_codes(path: Path, sidecar: Path) -> tuple[np.ndarray, int]:
     spec = json.loads(sidecar.read_text(encoding="utf-8"))
     channels, bits = int(spec["channels"]), int(spec["bits"])
+    rate = int(spec["rate"])
+    if channels <= 0:
+        raise ValueError(f"channel count must be positive, got {channels}")
+    if rate <= 0:
+        raise ValueError(f"sample rate must be positive, got {rate}")
     if bits not in (16, 32):
         raise ValueError(f"only 16-bit and 32-bit taps are supported, got {bits}")
     codes = np.frombuffer(path.read_bytes(), dtype="<i2" if bits == 16 else "<i4")
     usable = len(codes) - len(codes) % channels
-    return codes[:usable].reshape(-1, channels), int(spec["rate"])
+    return codes[:usable].reshape(-1, channels), rate
 
 
 def read_raw(path: Path, sidecar: Path) -> tuple[np.ndarray, int]:
@@ -128,8 +133,12 @@ def compare(first: Path, second: Path) -> dict:
         "frames": [int(codes_a.shape[0]), int(codes_b.shape[0])],
     }
     if frames:
-        exact_delta = codes_a[:frames].astype(np.int64) - codes_b[:frames].astype(np.int64)
-        difference["max_difference_lsb"] = int(np.max(np.abs(exact_delta)))
+        max_delta = 0
+        for start in range(0, frames, 65_536):
+            stop = min(start + 65_536, frames)
+            delta = codes_a[start:stop].astype(np.int64) - codes_b[start:stop].astype(np.int64)
+            max_delta = max(max_delta, int(np.max(np.abs(delta))))
+        difference["max_difference_lsb"] = max_delta
         if rms_a > 0:
             residual_rms = float(np.sqrt(np.mean(residual**2)))
             difference["null_db"] = float(20.0 * np.log10(max(residual_rms, 1e-12) / rms_a))

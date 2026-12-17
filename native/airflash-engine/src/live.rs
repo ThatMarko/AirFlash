@@ -1216,6 +1216,8 @@ struct Pipeline {
     inputs: [VecDeque<f32>; 2],
     input_times: VecDeque<u64>,
     chunk: usize,
+    /// Nominal audio duration covered by one input chunk for drift compensation.
+    chunk_duration: Duration,
     stream_rate: u32,
     input_rate: u32,
     /// The capture delivers 16-bit integers, so untouched samples stay on the grid.
@@ -1232,6 +1234,7 @@ struct Pipeline {
 impl Pipeline {
     fn new(stream_rate: u32, format: Format, bit_exact: bool) -> Result<Self> {
         let chunk = (format.rate / 100) as usize;
+        let chunk_duration = Duration::from_secs_f64(chunk as f64 / format.rate as f64);
         let direct = bit_exact && format.rate == stream_rate;
         Ok(Self {
             resampler: if direct {
@@ -1242,6 +1245,7 @@ impl Pipeline {
             inputs: [VecDeque::new(), VecDeque::new()],
             input_times: VecDeque::new(),
             chunk,
+            chunk_duration,
             stream_rate,
             input_rate: format.rate,
             source_is_pcm16: format.tag == 1 && format.bits == 16,
@@ -1374,10 +1378,12 @@ impl Pipeline {
             // Positive ratio change produces more frames, which drains the
             // deficit; both controllers already speak that sign.
             let correction = ((queue_ppm + servo_ppm) / 1e6).clamp(-0.0005, 0.0005);
-            drift
-                .lock()
-                .unwrap()
-                .observe_with_correction(now, have as f64, self.applied_correction_ppm);
+            drift.lock().unwrap().observe_with_correction(
+                now,
+                have as f64,
+                self.applied_correction_ppm,
+                self.chunk_duration,
+            );
             self.applied_correction_ppm = correction * 1_000_000.0;
             if let Some(resampler) = &mut self.resampler {
                 resampler.set_resample_ratio_relative(1.0 + correction, true)?;
@@ -3610,6 +3616,7 @@ pub(crate) mod tests {
                     start + Duration::from_millis(step * 5),
                     frames_per_second * seconds,
                     if step == 0 { 0.0 } else { -100.0 },
+                    Duration::from_millis(5),
                 );
             }
             assert!(drift.lock().unwrap().ppm().abs() > 10.0);

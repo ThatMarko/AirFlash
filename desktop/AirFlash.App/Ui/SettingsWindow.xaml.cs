@@ -97,7 +97,7 @@ public partial class SettingsWindow : Window
             if (!IsAttachedValidationTarget(target)) _errors.Remove(error);
         ViewModel.SetValidationErrors(_errors.Count);
     }
-    private bool IsAttachedValidationTarget(DependencyObject target)
+    internal bool IsAttachedValidationTarget(DependencyObject target)
     {
         if (target is not FrameworkElement element) return false;
         for (DependencyObject? current = element; current is not null; current = VisualTreeHelper.GetParent(current))

@@ -82,18 +82,14 @@ impl Drop for CapabilityQuery {
     }
 }
 fn cancel_capability_gate(gate: &std::sync::Mutex<bool>) {
-    *gate
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    *gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
 }
 fn emit_capability_event(
     gate: &std::sync::Mutex<bool>,
     build: impl FnOnce() -> Value,
     send: impl FnOnce(Value),
 ) {
-    let guard = gate
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let guard = gate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let event = if *guard {
         capability_cancelled_event()
     } else {
@@ -417,9 +413,8 @@ fn main() {
                         });
                     }
                     Err(error) => {
-                        let error = anyhow::anyhow!(
-                            "cannot start capability query worker: {error}"
-                        );
+                        let error =
+                            anyhow::anyhow!("cannot start capability query worker: {error}");
                         send(
                             &id,
                             &session,

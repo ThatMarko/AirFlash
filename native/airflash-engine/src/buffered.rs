@@ -18,12 +18,8 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::QueueFull => f.write_str("buffered media queue full"),
-            Self::FrameTooLarge => {
-                f.write_str("buffered frame exceeds the 16-bit length prefix")
-            }
-            Self::DeadlineMissed => {
-                f.write_str("buffered frame missed its presentation deadline")
-            }
+            Self::FrameTooLarge => f.write_str("buffered frame exceeds the 16-bit length prefix"),
+            Self::DeadlineMissed => f.write_str("buffered frame missed its presentation deadline"),
             Self::PeerClosed => f.write_str("buffered peer closed connection"),
             Self::Io(error) => write!(f, "buffered transport error: {error}"),
         }

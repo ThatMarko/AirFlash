@@ -122,7 +122,7 @@ jobs:
           $binaryRecord = Get-Content -LiteralPath (Join-Path $env:DESKTOP_OUTPUT 'binary.json') -Raw | ConvertFrom-Json
           $binary = $binaryRecord.path
           $results = [Collections.Generic.List[object]]::new()
-          function Invoke-DesktopCell([string]$Name, [string]$Mode, [string]$Culture, [string]$Language, [bool]$Clipboard = $false, [bool]$SoftwareRender = $false, [string]$DirectoryName = '', [string]$ReportName = 'report.json', [string]$ReceiptName = 'receipt.json') {
+          function Invoke-DesktopCell([string]$Name, [string]$Mode, [string]$Culture, [string]$Language, [bool]$Clipboard = $false, [bool]$SoftwareRender = $false, [string]$DirectoryName = '', [string]$ReportName = 'report.json', [string]$ReceiptName = 'receipt.json', [string]$StdoutName = 'stdout.log', [string]$StderrName = 'stderr.log') {
             $directory = Join-Path $env:DESKTOP_OUTPUT $(if ($DirectoryName) { $DirectoryName } else { $Name })
             New-Item -ItemType Directory -Path $directory -Force | Out-Null
             $reportPath = Join-Path $directory $ReportName
@@ -180,7 +180,7 @@ jobs:
                   if (-not $process.HasExited) { $process.Kill(); $killed = $true; [void]$process.WaitForExit(10000) }
                 } catch { $problems.Add('Owned process cleanup: ' + $_.Exception.Message) }
               }
-              foreach ($capture in @(@{ task = $stdoutTask; name = 'stdout.log' }, @{ task = $stderrTask; name = 'stderr.log' })) {
+              foreach ($capture in @(@{ task = $stdoutTask; name = $StdoutName }, @{ task = $stderrTask; name = $StderrName })) {
                 $text = ''
                 try {
                   if ($null -ne $capture.task) {
@@ -311,7 +311,7 @@ jobs:
           foreach ($cell in $focused) { Invoke-DesktopCell $cell.name $cell.mode 'en-US' 'en' }
           Invoke-DesktopCell 'pairing-clipboard' '--ui-pairing-smoke' 'en-US' 'en' $true
           Invoke-DesktopCell -Name 'software-render' -Mode '--receiver-settings-regression' -Culture 'en-US' -Language 'en' -SoftwareRender $true
-          Invoke-DesktopCell -Name 'software-render-fresh-normal' -Mode '--receiver-settings-regression' -Culture 'en-US' -Language 'en' -DirectoryName 'software-render' -ReportName 'normal-report.json' -ReceiptName 'receipt-fresh-normal.json'
+          Invoke-DesktopCell -Name 'software-render-fresh-normal' -Mode '--receiver-settings-regression' -Culture 'en-US' -Language 'en' -DirectoryName 'software-render-normal' -ReportName 'normal-report.json' -ReceiptName 'receipt-fresh-normal.json' -StdoutName 'normal-stdout.log' -StderrName 'normal-stderr.log'
           Invoke-FreshSoftwareRenderCell $binary
           foreach ($culture in @('en-US', 'zh-TW')) {
             foreach ($language in @('en', 'zh-CN', 'zh-TW')) { Invoke-DesktopCell "full-$culture-$language" 'full' $culture $language }

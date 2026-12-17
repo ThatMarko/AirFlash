@@ -985,6 +985,30 @@ public sealed class NativeDnsOperationTests
         before.AssertRestored(released: 1);
     }
 
+    [Fact]
+    public void BrowseAcceptsZeroLengthAndDuplicateInlineTxtStrings()
+    {
+        using var calls = new FakeNativeCalls();
+        var before = Counters.Read();
+        var events = new List<DnsAnnouncement>();
+        var operation = new NativeDnsServiceApi(calls).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.Start();
+        var records = calls.Records(list => list
+            .Ptr(Name, 120)
+            .Srv(Name, "speaker.local.", 7000)
+            .Txt(Name, ["", "deviceid=first", "DEVICEID=second"])
+            .A("speaker.local.", [192, 0, 2, 10]));
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), records, calls);
+
+        var record = Assert.IsType<ServiceRecord>(Assert.Single(events).Record);
+        var pair = Assert.Single(record.Txt);
+        Assert.Equal("deviceid", pair.Key);
+        Assert.Equal("first", pair.Value);
+        Assert.Equal(1, calls.FreeRecordCalls);
+        calls.SettleTestBoundary();
+        before.AssertRestored(released: 1);
+    }
+
     [Theory]
     [InlineData(0, (ushort)7)]
     [InlineData(1, (ushort)15)]
@@ -1241,7 +1265,6 @@ public sealed class NativeDnsOperationTests
             ("TXT string over limit", list => list.Ptr(Name, 120).Txt(Name, [new string('x', 4097)])),
             ("TXT total over limit", list => list.Ptr(Name, 120).Txt(Name,
                 Enumerable.Range(0, 17).Select(index => (char)('a' + index) + new string('x', 4000)).ToArray())),
-            ("duplicate TXT keys", list => list.Ptr(Name, 120).Txt(Name, ["deviceid=a", "DEVICEID=b"])),
             ("empty TXT key", list => list.Ptr(Name, 120).Txt(Name, ["=value"])),
             ("lone surrogate TXT", list => list.Ptr(Name, 120).Txt(Name, ["deviceid=bad\uD800"])),
             ("truncated A", list => list.Ptr(Name, 120).A("speaker.local.", [192, 0, 2, 10], dataLength: 3)),
@@ -1321,6 +1344,48 @@ public sealed class NativeDnsOperationTests
         var stillCleared = Assert.Single(events);
         Assert.Null(stillCleared.Record);
         Assert.Equal(3, calls.FreeRecordCalls);
+        calls.SettleTestBoundary();
+        before.AssertRestored(released: 1);
+    }
+
+    [Fact]
+    public void BrowseMetadataOnlyWithdrawalEmitsResolutionInvalidationWithoutPtr()
+    {
+        using var calls = new FakeNativeCalls();
+        var before = Counters.Read();
+        var events = new List<DnsAnnouncement>();
+        var operation = new NativeDnsServiceApi(calls).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.Start();
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), calls.Records(list => list
+            .Ptr(Name, 120)
+            .Srv(Name, "speaker.local.", 7000)
+            .Txt(Name, ["deviceid=synthetic-device"])
+            .A("speaker.local.", [192, 0, 2, 10])), calls);
+        Assert.NotNull(Assert.Single(events).Record);
+        events.Clear();
+
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), calls.Records(list => list
+            .Srv(Name, "speaker.local.", 7000, ttl: 0)), calls);
+        var withdrawn = Assert.Single(events);
+        Assert.False(withdrawn.AdvertisementUpdate);
+        Assert.Equal(Name, withdrawn.Name);
+        Assert.Equal(0u, withdrawn.Ttl);
+        Assert.Null(withdrawn.Record);
+        events.Clear();
+
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), calls.Records(list => list
+            .Srv(Name, "speaker.local.", 7000, ttl: 0)), calls);
+        Assert.Empty(events);
+
+        NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), calls.Records(list => list
+            .Srv(Name, "speaker.local.", 7000)
+            .Txt(Name, ["deviceid=synthetic-device"])
+            .A("speaker.local.", [192, 0, 2, 10])), calls);
+        var restored = Assert.Single(events);
+        Assert.False(restored.AdvertisementUpdate);
+        Assert.NotNull(restored.Record);
+        Assert.Equal(7000, restored.Record!.Port);
+        Assert.Equal(4, calls.FreeRecordCalls);
         calls.SettleTestBoundary();
         before.AssertRestored(released: 1);
     }

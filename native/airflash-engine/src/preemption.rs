@@ -342,10 +342,7 @@ pub fn receiver_liveness_cancellable(
 
 /// Build the structured nonretryable `ownership_unconfirmed` fault with a
 /// machine-readable reason while preserving the shared error prefix.
-pub fn ownership_unconfirmed_for(
-    host: impl ToString,
-    reason: &str,
-) -> crate::transport::Fault {
+pub fn ownership_unconfirmed_for(host: impl ToString, reason: &str) -> crate::transport::Fault {
     crate::transport::Fault::new(
         host,
         "preemption",
@@ -859,9 +856,7 @@ fn parse_status_flags(info: &Value) -> Result<u64, StatusFlagsState> {
     let Some(value) = dictionary.get("statusFlags") else {
         return Err(StatusFlagsState::Missing);
     };
-    value
-        .as_unsigned_integer()
-        .ok_or(StatusFlagsState::Invalid)
+    value.as_unsigned_integer().ok_or(StatusFlagsState::Invalid)
 }
 
 /// Parse one `/info` body. Kept separate from the socket so the classification
@@ -1323,6 +1318,20 @@ impl Tracker {
     /// confirmation or retry is pending ride on that probe's evidence line.
     pub fn take_signals(&mut self) -> Vec<Signal> {
         std::mem::take(&mut self.signals)
+    }
+
+    /// Drop a confirmation scheduled before a group-wide local-network episode:
+    /// suppressed rounds do not feed `note_result`, so pairing a stale pending
+    /// verdict with the first post-episode probe would fabricate a disagreement.
+    pub fn clear_pending_confirmation(&mut self) {
+        if self.pending.take().is_some() {
+            self.next_probe = None;
+        }
+    }
+
+    /// Pending signals without draining them, for timeout evidence.
+    pub fn pending_signals(&self) -> Vec<Signal> {
+        self.signals.clone()
     }
 
     /// Feed one liveness sample through Q42's escalation rule. The verdict is
@@ -1798,10 +1807,7 @@ mod tests {
         );
         let mut info = plist::Dictionary::new();
         info.insert("statusFlags".into(), Value::Integer(0.into()));
-        assert_eq!(
-            parse_status_flags(&Value::Dictionary(info)),
-            Ok(0)
-        );
+        assert_eq!(parse_status_flags(&Value::Dictionary(info)), Ok(0));
     }
 
     #[test]

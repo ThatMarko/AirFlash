@@ -461,19 +461,39 @@ mod tests {
         for id in ["", oversized.as_str()] {
             let root = TemporaryRoot::new();
             let error = expect_error(save(&root.0, id, &synthetic_credentials()));
-            assert!(error.to_string().contains("invalid accessory identity"), "{error}");
+            assert!(
+                error.to_string().contains("invalid accessory identity"),
+                "{error}"
+            );
             assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 0);
             let error = expect_error(load(&root.0, id));
-            assert!(error.to_string().contains("invalid accessory identity"), "{error}");
+            assert!(
+                error.to_string().contains("invalid accessory identity"),
+                "{error}"
+            );
             let error = expect_error(save_password(&root.0, id, "synthetic-password"));
-            assert!(error.to_string().contains("invalid accessory identity"), "{error}");
+            assert!(
+                error.to_string().contains("invalid accessory identity"),
+                "{error}"
+            );
             let error = expect_error(load_password(&root.0, id));
-            assert!(error.to_string().contains("invalid accessory identity"), "{error}");
+            assert!(
+                error.to_string().contains("invalid accessory identity"),
+                "{error}"
+            );
         }
         let root = TemporaryRoot::new();
         for (accessory, controller, expected) in [
-            (Vec::new(), b"synthetic-controller".to_vec(), "empty credential identity"),
-            (b"synthetic-accessory".to_vec(), Vec::new(), "empty credential identity"),
+            (
+                Vec::new(),
+                b"synthetic-controller".to_vec(),
+                "empty credential identity",
+            ),
+            (
+                b"synthetic-accessory".to_vec(),
+                Vec::new(),
+                "empty credential identity",
+            ),
             (
                 vec![b'a'; MAX_IDENTITY_BYTES + 1],
                 b"synthetic-controller".to_vec(),

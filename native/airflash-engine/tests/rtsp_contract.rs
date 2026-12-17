@@ -193,9 +193,7 @@ fn a_poisoned_connection_never_carries_another_request() {
         Some(WireError::Poisoned)
     ));
     assert!(
-        connection
-            .finish_session("rtsp://127.0.0.1/test")
-            .is_err(),
+        connection.finish_session("rtsp://127.0.0.1/test").is_err(),
         "a poisoned session must not send TEARDOWN either"
     );
     server.join().unwrap();
@@ -204,7 +202,8 @@ fn a_poisoned_connection_never_carries_another_request() {
 #[test]
 fn delayed_reply_from_timed_out_volume_query_is_not_next_response() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut connection = Connection::connect(listener.local_addr().unwrap(), Cancellation::default()).unwrap();
+    let mut connection =
+        Connection::connect(listener.local_addr().unwrap(), Cancellation::default()).unwrap();
     let (socket, _) = listener.accept().unwrap();
     let server = thread::spawn(move || {
         let mut peer = Connection::from_stream(socket, Cancellation::default()).unwrap();
@@ -215,7 +214,13 @@ fn delayed_reply_from_timed_out_volume_query_is_not_next_response() {
     connection.set_timeout(Duration::from_millis(30)).unwrap();
     assert!(connection.request("GET", "/info", &[], &[]).is_err());
     connection.set_timeout(Duration::from_secs(2)).unwrap();
-    assert_eq!(connection.request("POST", "/feedback", &[], &[]).unwrap().body, b"new");
+    assert_eq!(
+        connection
+            .request("POST", "/feedback", &[], &[])
+            .unwrap()
+            .body,
+        b"new"
+    );
     server.join().unwrap();
 }
 
@@ -234,10 +239,8 @@ fn cancelling_a_pending_request_keeps_the_connection_usable_for_the_next_cseq() 
         seen_tx.send(()).unwrap();
         release_rx.recv().unwrap();
         peer.write(
-            format!(
-                "RTSP/1.0 200 OK\r\nCSeq: {first_seq}\r\nContent-Length: 3\r\n\r\nold"
-            )
-            .as_bytes(),
+            format!("RTSP/1.0 200 OK\r\nCSeq: {first_seq}\r\nContent-Length: 3\r\n\r\nold")
+                .as_bytes(),
         )
         .unwrap();
         let second = peer.read().unwrap();
@@ -248,10 +251,8 @@ fn cancelling_a_pending_request_keeps_the_connection_usable_for_the_next_cseq() 
         );
         let second_seq = &second.headers["cseq"];
         peer.write(
-            format!(
-                "RTSP/1.0 200 OK\r\nCSeq: {second_seq}\r\nContent-Length: 3\r\n\r\nnew"
-            )
-            .as_bytes(),
+            format!("RTSP/1.0 200 OK\r\nCSeq: {second_seq}\r\nContent-Length: 3\r\n\r\nnew")
+                .as_bytes(),
         )
         .unwrap();
     });

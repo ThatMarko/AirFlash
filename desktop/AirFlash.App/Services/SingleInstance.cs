@@ -5,7 +5,7 @@ namespace AirFlash.App.Services;
 public sealed class SingleInstance : IAsyncDisposable
 {
     private static readonly TimeSpan InitialRetryDelay = TimeSpan.FromMilliseconds(200);
-    private static readonly TimeSpan MaximumRetryDelay = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan MaximumRetryDelay = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan RetryLogInterval = TimeSpan.FromSeconds(30);
     private readonly Mutex _mutex;
     private readonly string _pipeName;
@@ -35,19 +35,20 @@ public sealed class SingleInstance : IAsyncDisposable
                 await using var pipe = new NamedPipeServerStream(_pipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await pipe.WaitForConnectionAsync(_stop.Token);
                 var input = new byte[1];
-                if (await pipe.ReadAsync(input, _stop.Token) == 1) activate();
+                if (await pipe.ReadAsync(input, _stop.Token) == 1)
+                {
+                    try { activate(); }
+                    catch (Exception error) { LogThrottled(error, ref lastLog); }
+                }
                 delay = InitialRetryDelay;
                 continue;
             }
             catch (OperationCanceledException) when (_stop.IsCancellationRequested) { break; }
-            catch (IOException error)
+            catch (Exception error) when (!_stop.IsCancellationRequested
+                && error is IOException or UnauthorizedAccessException or OperationCanceledException
+                    or ObjectDisposedException)
             {
-                var now = DateTime.UtcNow;
-                if (lastLog == DateTime.MinValue || now - lastLog >= RetryLogInterval)
-                {
-                    lastLog = now;
-                    AppPaths.Log(error.ToString());
-                }
+                LogThrottled(error, ref lastLog);
             }
             try { await Task.Delay(delay, _stop.Token); }
             catch (OperationCanceledException) when (_stop.IsCancellationRequested) { break; }
@@ -55,6 +56,15 @@ public sealed class SingleInstance : IAsyncDisposable
             delay = next >= MaximumRetryDelay.TotalMilliseconds ? MaximumRetryDelay : TimeSpan.FromMilliseconds(next);
         }
     });
+    private static void LogThrottled(Exception error, ref DateTime lastLog)
+    {
+        var now = DateTime.UtcNow;
+        if (lastLog == DateTime.MinValue || now - lastLog >= RetryLogInterval)
+        {
+            lastLog = now;
+            AppPaths.Log(error.ToString());
+        }
+    }
     public async ValueTask DisposeAsync()
     {
         try

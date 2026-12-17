@@ -1125,16 +1125,44 @@ impl Redactor {
                 Value::Array(items.iter().map(|item| self.value(item, key)).collect())
             }
             Value::String(text) if key.is_some_and(is_identity_key) => {
-                if text.is_empty() {
-                    Value::String(String::new())
-                } else {
-                    let canonical = canonical_identity(text);
-                    Value::String(self.pseudonym(canonical))
-                }
+                Value::String(self.identity(text))
             }
             Value::String(text) => Value::String(self.text(text)),
             other => other.clone(),
         }
+    }
+
+    fn identity(&mut self, text: &str) -> String {
+        if text.is_empty() {
+            return String::new();
+        }
+        let trimmed = text.trim();
+        if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>()
+            && let Some(key) = canonical_ip(&addr.ip().to_string())
+        {
+            return format!("{}:{}", self.pseudonym(key), addr.port());
+        }
+        let (host, port) = split_host_port(trimmed);
+        if !port.is_empty()
+            && let Some(key) = canonical_ip(host).or_else(|| canonical_hostname(host))
+        {
+            return format!("{}{}", self.pseudonym(key), port);
+        }
+        if let Some(inner) = trimmed
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            && let Some(key) = canonical_ip(inner)
+        {
+            return self.pseudonym(key);
+        }
+        let host_text = trimmed.strip_suffix('.').unwrap_or(trimmed);
+        if let Some(key) = canonical_ip(trimmed)
+            .or_else(|| canonical_mac(trimmed))
+            .or_else(|| canonical_hostname(host_text))
+        {
+            return self.pseudonym(key);
+        }
+        self.pseudonym(format!("value:{text}"))
     }
 
     fn object(&mut self, fields: &serde_json::Map<String, Value>) -> Value {
@@ -1170,6 +1198,15 @@ impl Redactor {
         let mut out = String::with_capacity(text.len());
         let mut i = 0usize;
         while i < chars.len() {
+            if path_start(&chars, i) {
+                let (end, content_end) = path_span(&chars, i);
+                let path: String = chars[i..content_end].iter().collect();
+                let label = self.pseudonym(format!("path:{path}"));
+                out.push_str(&label);
+                out.extend(&chars[content_end..end]);
+                i = end;
+                continue;
+            }
             if let Some((authority_start, authority_end)) = url_span(&chars, i) {
                 out.extend(&chars[i..authority_start]);
                 let authority: String = chars[authority_start..authority_end].iter().collect();
@@ -1179,9 +1216,7 @@ impl Redactor {
             }
             if is_word_start(&chars, i)
                 && starts_with_ignore_case(&chars, i, "bearer")
-                && chars
-                    .get(i + 6)
-                    .is_some_and(|ch| ch.is_whitespace())
+                && chars.get(i + 6).is_some_and(|ch| ch.is_whitespace())
             {
                 let mut ws = i + 6;
                 while ws < chars.len() && chars[ws].is_whitespace() {
@@ -1207,7 +1242,7 @@ impl Redactor {
                 }
                 let key: String = chars[i..key_end].iter().collect();
                 if sensitive_key(&key)
-                    && let Some(assignment) = sensitive_assignment(&chars, key_end)
+                    && let Some(assignment) = sensitive_assignment(&chars, &key, key_end)
                 {
                     out.extend(&chars[i..assignment.prefix_end]);
                     out.push_str("[redacted]");
@@ -1216,15 +1251,6 @@ impl Redactor {
                     continue;
                 }
             }
-            if path_start(&chars, i) {
-                let (end, content_end) = path_span(&chars, i);
-                let path: String = chars[i..content_end].iter().collect();
-                let label = self.pseudonym(format!("path:{path}"));
-                out.push_str(&label);
-                out.extend(&chars[content_end..end]);
-                i = end;
-                continue;
-            }
             if is_candidate_char(chars[i]) {
                 let mut end = i;
                 while end < chars.len() && is_candidate_char(chars[end]) {
@@ -1232,7 +1258,10 @@ impl Redactor {
                 }
                 let token: String = chars[i..end].iter().collect();
                 if let Some(assignment) = candidate_sensitive_assignment(&chars, &token, end) {
-                    out.extend(&chars[i..assignment.prefix_end]);
+                    let prefix: String = chars[i..assignment.prefix_end].iter().collect();
+                    let (core, whitespace) = prefix.split_at(prefix.trim_end().len());
+                    out.push_str(&self.scrub_candidate(core));
+                    out.push_str(whitespace);
                     out.push_str("[redacted]");
                     out.extend(&chars[assignment.tail_start..assignment.tail_end]);
                     i = assignment.consumed_end;
@@ -1356,24 +1385,6 @@ impl Redactor {
     }
 }
 
-fn canonical_identity(text: &str) -> String {
-    let trimmed = text.trim();
-    if let Some(key) = canonical_ip(trimmed) {
-        return key;
-    }
-    if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>() {
-        return format!("socket:{addr}");
-    }
-    if let Some(key) = canonical_mac(trimmed) {
-        return key;
-    }
-    let host_text = trimmed.strip_suffix('.').unwrap_or(trimmed);
-    if let Some(key) = canonical_hostname(host_text) {
-        return key;
-    }
-    format!("value:{text}")
-}
-
 fn canonical_ip(text: &str) -> Option<String> {
     if let Ok(ip) = text.parse::<std::net::IpAddr>() {
         return Some(format!("ip:{ip}"));
@@ -1383,12 +1394,12 @@ fn canonical_ip(text: &str) -> Option<String> {
         && !zone.contains('%')
         && !zone.starts_with('.')
         && !zone.ends_with('.')
-        && zone.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
-        })
+        && zone
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
         && let Ok(ip) = address.parse::<std::net::Ipv6Addr>()
     {
-        return Some(format!("ip:{ip}"));
+        return Some(format!("ip:{ip}%{}", zone.to_ascii_lowercase()));
     }
     is_ipv4(text).then(|| format!("ip:{text}"))
 }
@@ -1635,23 +1646,21 @@ struct Assignment {
     consumed_end: usize,
 }
 
-fn candidate_sensitive_assignment(
-    chars: &[char],
-    token: &str,
-    end: usize,
-) -> Option<Assignment> {
-    if let Some(key) = token.strip_suffix(':') {
+fn candidate_sensitive_assignment(chars: &[char], token: &str, end: usize) -> Option<Assignment> {
+    if let Some(key) = token.strip_suffix(':')
+        && !key.contains(':')
+    {
         let component = key.rsplit('.').next().unwrap_or(key);
         if !key.is_empty()
             && sensitive_key(component)
-            && let Some(assignment) = assignment_value(chars, end)
+            && let Some(assignment) = assignment_value(chars, end, component)
         {
             return Some(assignment);
         }
     }
     for (offset, _) in token.match_indices(':') {
         let key = &token[..offset];
-        if key.is_empty() {
+        if key.is_empty() || key.contains(':') {
             continue;
         }
         let component = key.rsplit('.').next().unwrap_or(key);
@@ -1659,20 +1668,20 @@ fn candidate_sensitive_assignment(
             continue;
         }
         let value_start = end - token.len() + offset + 1;
-        if let Some(assignment) = assignment_value(chars, value_start) {
+        if let Some(assignment) = assignment_value(chars, value_start, component) {
             return Some(assignment);
         }
     }
     if !token.ends_with(':') {
         let component = token.rsplit('.').next().unwrap_or(token);
         if sensitive_key(component) {
-            return sensitive_assignment(chars, end);
+            return sensitive_assignment(chars, component, end);
         }
     }
     None
 }
 
-fn sensitive_assignment(chars: &[char], key_end: usize) -> Option<Assignment> {
+fn sensitive_assignment(chars: &[char], key: &str, key_end: usize) -> Option<Assignment> {
     let mut i = key_end;
     if i < chars.len() && matches!(chars[i], '"' | '\'') {
         i += 1;
@@ -1683,10 +1692,156 @@ fn sensitive_assignment(chars: &[char], key_end: usize) -> Option<Assignment> {
     if i >= chars.len() || !matches!(chars[i], '=' | ':') {
         return None;
     }
-    assignment_value(chars, i + 1)
+    assignment_value(chars, i + 1, key)
 }
 
-fn assignment_value(chars: &[char], mut i: usize) -> Option<Assignment> {
+fn is_cookie_key(key: &str) -> bool {
+    let normalized: String = key
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    matches!(normalized.as_str(), "cookie" | "setcookie")
+}
+
+fn auth_scheme(chars: &[char], start: usize) -> Option<(usize, bool)> {
+    const SCHEMES: [(&str, bool); 8] = [
+        ("bearer", false),
+        ("basic", false),
+        ("digest", true),
+        ("negotiate", false),
+        ("ntlm", false),
+        ("ntlmssp", false),
+        ("oauth", false),
+        ("oauth2", false),
+    ];
+    for (scheme, digest) in SCHEMES {
+        let end = start + scheme.len();
+        if starts_with_ignore_case(chars, start, scheme)
+            && chars.get(end).is_some_and(|ch| ch.is_whitespace())
+        {
+            return Some((end, digest));
+        }
+    }
+    None
+}
+
+fn cookie_segment_end(chars: &[char], start: usize) -> usize {
+    if start >= chars.len() {
+        return start;
+    }
+    if matches!(chars[start], '"' | '\'') {
+        let quote = chars[start];
+        let mut end = start + 1;
+        while end < chars.len() {
+            if chars[end] == '\\' && end + 1 < chars.len() {
+                end += 2;
+                continue;
+            }
+            if chars[end] == quote {
+                return end + 1;
+            }
+            if matches!(chars[end], '\n' | '\r') {
+                return end;
+            }
+            end += 1;
+        }
+        return end;
+    }
+    let mut end = start;
+    while end < chars.len() && !is_value_delimiter(chars[end]) && !matches!(chars[end], ';') {
+        end += 1;
+    }
+    end
+}
+
+fn cookie_value_end(chars: &[char], start: usize) -> usize {
+    let mut end = cookie_segment_end(chars, start);
+    loop {
+        let mut sep = end;
+        while sep < chars.len() && matches!(chars[sep], ' ' | '\t') {
+            sep += 1;
+        }
+        if chars.get(sep) != Some(&';') {
+            break;
+        }
+        let mut next = sep + 1;
+        while next < chars.len() && matches!(chars[next], ' ' | '\t') {
+            next += 1;
+        }
+        if next >= chars.len() {
+            break;
+        }
+        let mut equals = next;
+        while equals < chars.len()
+            && (chars[equals].is_ascii_alphanumeric() || matches!(chars[equals], '_' | '-' | '.'))
+        {
+            equals += 1;
+        }
+        if equals == next || chars.get(equals) != Some(&'=') {
+            break;
+        }
+        let mut value_start = equals + 1;
+        while value_start < chars.len() && matches!(chars[value_start], ' ' | '\t') {
+            value_start += 1;
+        }
+        if value_start >= chars.len() {
+            break;
+        }
+        let pair_end = cookie_segment_end(chars, value_start);
+        if pair_end == value_start {
+            break;
+        }
+        end = pair_end;
+    }
+    end
+}
+
+fn wrapped_value_end(chars: &[char], start: usize) -> Option<usize> {
+    let (opener, closer) = match chars.get(start)? {
+        '[' => ('[', ']'),
+        '(' => ('(', ')'),
+        '{' => ('{', '}'),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut index = start;
+    while index < chars.len() {
+        let current = chars[index];
+        if let Some(active) = quote {
+            if current == '\\' {
+                index += 2;
+                continue;
+            }
+            if current == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(current, '"' | '\'') {
+            quote = Some(current);
+            index += 1;
+            continue;
+        }
+        if matches!(current, '\n' | '\r') {
+            return None;
+        }
+        if current == opener {
+            depth += 1;
+        } else if current == closer {
+            depth -= 1;
+            if depth == 0 {
+                return Some(index + 1);
+            }
+        }
+        index += 1;
+    }
+    None
+}
+
+fn assignment_value(chars: &[char], mut i: usize, key: &str) -> Option<Assignment> {
     while i < chars.len() && chars[i].is_whitespace() {
         i += 1;
     }
@@ -1724,18 +1879,48 @@ fn assignment_value(chars: &[char], mut i: usize) -> Option<Assignment> {
         });
     }
     let content_start = i;
-    if starts_with_ignore_case(chars, content_start, "bearer")
-        && chars
-            .get(content_start + 6)
-            .is_some_and(|ch| ch.is_whitespace())
-    {
-        let mut value_start = content_start + 6;
-        while value_start < chars.len() && chars[value_start].is_whitespace() {
+    if let Some(value_end) = wrapped_value_end(chars, content_start) {
+        let content_end = trim_value_end(chars, content_start, value_end);
+        return Some(Assignment {
+            prefix_end: content_start,
+            tail_start: content_end,
+            tail_end: value_end,
+            consumed_end: value_end,
+        });
+    }
+    if is_cookie_key(key) {
+        let value_end = cookie_value_end(chars, content_start);
+        if value_end == content_start {
+            return None;
+        }
+        let content_end = trim_value_end(chars, content_start, value_end);
+        if content_end == content_start {
+            return None;
+        }
+        return Some(Assignment {
+            prefix_end: content_start,
+            tail_start: content_end,
+            tail_end: value_end,
+            consumed_end: value_end,
+        });
+    }
+    if let Some((scheme_end, digest)) = auth_scheme(chars, content_start) {
+        let mut value_start = scheme_end;
+        while value_start < chars.len()
+            && chars[value_start].is_whitespace()
+            && !matches!(chars[value_start], '\n' | '\r')
+        {
             value_start += 1;
         }
         let mut value_end = value_start;
-        while value_end < chars.len() && !is_value_delimiter(chars[value_end]) {
-            value_end += 1;
+        if digest {
+            while value_end < chars.len() && !matches!(chars[value_end], '\n' | '\r') {
+                value_end += 1;
+            }
+        } else {
+            while value_end < chars.len() && !is_value_delimiter(chars[value_end]) {
+                value_end += 1;
+            }
         }
         let content_end = trim_value_end(chars, value_start, value_end);
         if content_end > value_start {
@@ -1801,7 +1986,12 @@ fn is_url_authority_delimiter(ch: char) -> bool {
 
 fn split_trailing_punctuation(text: &str) -> (&str, &str) {
     let mut end = text.len();
-    while end > 0 && matches!(text.as_bytes()[end - 1], b'.' | b',' | b';' | b':' | b'!' | b'?') {
+    while end > 0
+        && matches!(
+            text.as_bytes()[end - 1],
+            b'.' | b',' | b';' | b':' | b'!' | b'?'
+        )
+    {
         end -= 1;
     }
     (&text[..end], &text[end..])
@@ -1821,12 +2011,59 @@ fn path_start(chars: &[char], index: usize) -> bool {
         return true;
     }
     const ROOTS: [&str; 9] = [
-        "/home/", "/Users/", "/tmp/", "/var/", "/etc/", "/opt/", "/mnt/", "/root/",
+        "/home/",
+        "/Users/",
+        "/tmp/",
+        "/var/",
+        "/etc/",
+        "/opt/",
+        "/mnt/",
+        "/root/",
         "/private/",
     ];
-    ROOTS
-        .iter()
-        .any(|root| starts_with_str(chars, index, root))
+    ROOTS.iter().any(|root| starts_with_str(chars, index, root))
+}
+
+fn path_token_terminator(token: &[char]) -> bool {
+    if token.iter().any(|ch| matches!(ch, '=' | '&')) {
+        return true;
+    }
+    let lower: String = token.iter().flat_map(|ch| ch.to_lowercase()).collect();
+    matches!(
+        lower.as_str(),
+        "a" | "an"
+            | "and"
+            | "are"
+            | "as"
+            | "at"
+            | "before"
+            | "but"
+            | "by"
+            | "during"
+            | "end"
+            | "error"
+            | "failed"
+            | "for"
+            | "from"
+            | "if"
+            | "in"
+            | "is"
+            | "of"
+            | "on"
+            | "opening"
+            | "or"
+            | "reading"
+            | "the"
+            | "then"
+            | "to"
+            | "via"
+            | "was"
+            | "were"
+            | "when"
+            | "while"
+            | "with"
+            | "without"
+    )
 }
 
 fn path_span(chars: &[char], start: usize) -> (usize, usize) {
@@ -1846,12 +2083,18 @@ fn path_span(chars: &[char], start: usize) -> (usize, usize) {
     {
         end += 1;
     }
+    let mut saw_separator = chars[start..end].iter().any(|ch| matches!(ch, '\\' | '/'));
     loop {
         let mut ws = end;
+        let mut crossed_line = false;
         while ws < chars.len() && chars[ws].is_whitespace() {
+            if matches!(chars[ws], '\n' | '\r') {
+                crossed_line = true;
+                break;
+            }
             ws += 1;
         }
-        if ws == end || ws >= chars.len() {
+        if crossed_line || ws == end || ws >= chars.len() {
             break;
         }
         let mut token_end = ws;
@@ -1861,20 +2104,28 @@ fn path_span(chars: &[char], start: usize) -> (usize, usize) {
         {
             token_end += 1;
         }
-        let has_separator = chars[ws..token_end]
-            .iter()
-            .any(|ch| matches!(ch, '\\' | '/'));
-        if !has_separator {
+        if token_end == ws {
             break;
         }
+        let token = &chars[ws..token_end];
+        let has_separator = token.iter().any(|ch| matches!(ch, '\\' | '/'));
+        if !has_separator {
+            if !saw_separator || path_token_terminator(token) {
+                break;
+            }
+            if matches!(token.first(), Some('['))
+                || token
+                    .iter()
+                    .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | ':'))
+            {
+                break;
+            }
+        }
+        saw_separator |= has_separator;
         end = token_end;
     }
     let mut content_end = end;
-    while content_end > start
-        && matches!(
-            chars[content_end - 1],
-            '.' | ',' | ';' | ':' | '!' | '?'
-        )
+    while content_end > start && matches!(chars[content_end - 1], '.' | ',' | ';' | ':' | '!' | '?')
     {
         content_end -= 1;
     }
@@ -1949,10 +2200,7 @@ mod tests {
         assert_eq!(hosts.len(), 2, "host-keyed map cardinality is preserved");
         let keys: Vec<_> = hosts.keys().cloned().collect();
         assert_ne!(keys[0], keys[1]);
-        assert!(
-            keys.iter().all(|key| key.starts_with("host-")),
-            "{keys:?}"
-        );
+        assert!(keys.iter().all(|key| key.starts_with("host-")), "{keys:?}");
         let packets: Vec<_> = hosts
             .values()
             .map(|value| value["packets"].as_u64().unwrap())
@@ -1977,7 +2225,10 @@ mod tests {
         assert!(detail.contains(&format!("Port {host}:7000,")), "{detail}");
         assert!(detail.contains("(host-"), "{detail}");
         assert!(detail.contains("]:7000"), "{detail}");
-        assert!(detail.contains("mac host-") && detail.ends_with('.'), "{detail}");
+        assert!(
+            detail.contains("mac host-") && detail.ends_with('.'),
+            "{detail}"
+        );
         assert!(detail.contains(" peer "), "{detail}");
     }
 
@@ -2011,10 +2262,7 @@ mod tests {
             detail.contains(&format!("rtsp://{host}:7000/stream")),
             "{detail}"
         );
-        assert!(
-            detail.contains(&format!("and {host}:7000")),
-            "{detail}"
-        );
+        assert!(detail.contains(&format!("and {host}:7000")), "{detail}");
     }
 
     #[test]
@@ -2066,6 +2314,28 @@ mod tests {
     }
 
     #[test]
+    fn redaction_preserves_prefixed_identities_value_wrappers_and_ipv6_zones() {
+        let raw = json!({
+            "message": "receiver 192.168.1.20.token:7000 failed pin=[1234] token={5678} endpoint [fe80::1%ste0]:7000 on fe80::1234%12 and fe80::1234%13"
+        });
+        let redacted = redact(&raw);
+        let message = redacted["message"].as_str().unwrap();
+        assert!(!message.contains("192.168.1.20"), "{message}");
+        assert!(!message.contains("fe80::1%ste0"), "{message}");
+        assert!(!message.contains("1234]"), "{message}");
+        assert!(!message.contains("[redacted]]"), "{message}");
+        assert!(!message.contains("[redacted]}"), "{message}");
+        assert!(!message.contains("7000]"), "{message}");
+        assert!(message.contains("pin=[redacted]"), "{message}");
+        assert!(message.contains("token=[redacted]"), "{message}");
+        assert!(!message.contains("fe80::1234%12"), "{message}");
+        assert!(!message.contains("fe80::1234%13"), "{message}");
+        let tail = message.rsplit(" and ").collect::<Vec<_>>();
+        assert_eq!(tail.len(), 2, "{message}");
+        assert_ne!(tail[0].trim(), tail[1].trim(), "{message}");
+    }
+
+    #[test]
     fn redaction_scrubs_sensitive_assignments_in_prefixed_candidates_and_json_text() {
         let raw = json!({
             "message": "foo.access_token=secret-value and pairingCode=1234 and pin = 2468 and {\"pin\":\"1357\"} and foo.refresh_token:refresh-secret",
@@ -2075,44 +2345,25 @@ mod tests {
         let twice = redact(&raw);
         assert_eq!(redacted, twice);
         let message = redacted["message"].as_str().unwrap();
-        for forbidden in [
-            "secret-value",
-            "1234",
-            "2468",
-            "1357",
-            "refresh-secret",
-        ] {
+        for forbidden in ["secret-value", "1234", "2468", "1357", "refresh-secret"] {
             assert!(!message.contains(forbidden), "{message}");
         }
-        assert!(
-            message.contains("foo.access_token=[redacted]"),
-            "{message}"
-        );
+        assert!(message.contains("foo.access_token=[redacted]"), "{message}");
         assert!(message.contains("pairingCode=[redacted]"), "{message}");
         assert!(message.contains("pin = [redacted]"), "{message}");
-        assert!(
-            message.contains("{\"pin\":\"[redacted]\"}"),
-            "{message}"
-        );
+        assert!(message.contains("{\"pin\":\"[redacted]\"}"), "{message}");
         assert!(
             message.contains("foo.refresh_token:[redacted]"),
             "{message}"
         );
         assert!(message.contains(" and "), "{message}");
         let error = redacted["error"].as_str().unwrap();
-        for forbidden in [
-            "secret-with-tab",
-            "pwd-value",
-            "secret-after-colon",
-        ] {
+        for forbidden in ["secret-with-tab", "pwd-value", "secret-after-colon"] {
             assert!(!error.contains(forbidden), "{error}");
         }
         assert!(error.contains("token \t : [redacted]"), "{error}");
         assert!(error.contains("pwd\n=\t[redacted]"), "{error}");
-        assert!(
-            error.contains("foo.access_token: [redacted]"),
-            "{error}"
-        );
+        assert!(error.contains("foo.access_token: [redacted]"), "{error}");
         assert_eq!(
             redacted.as_object().unwrap().len(),
             raw.as_object().unwrap().len()
@@ -3007,5 +3258,54 @@ mod tests {
         assert!(lines[1].starts_with("session-42,"));
         assert!(lines[2].starts_with("session-43,"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn redaction_scrubs_auth_cookies_paths_with_spaces_and_socket_pseudonyms() {
+        let raw = json!({
+            "identity": {"address": "192.168.1.20:7000"},
+            "message": "Authorization: Basic dXNlcjpwYXNz; Cookie: sid=abc; theme=dark and peer 192.168.1.20:7000 failed at C:\\Program Files (x86)\\Vendor\\Customer\\file.txt end",
+            "paths": "failed at C:\\Users\\Alice Smith and C://Users/alice/file end",
+            "prose": "Cookie: sid=abc; theme=dark after header",
+            "digest": "Authorization: Digest username=\"alice\", response=\"deadbeef\" tail"
+        });
+        let redacted = redact(&raw);
+        let twice = redact(&raw);
+        assert_eq!(redacted, twice);
+        let identity = redacted["identity"]["address"].as_str().unwrap();
+        let message = redacted["message"].as_str().unwrap();
+        assert!(identity.ends_with(":7000") && identity.starts_with("host-"));
+        for forbidden in [
+            "dXNlcjpwYXNz",
+            "sid=abc",
+            "theme=dark",
+            "Program Files",
+            "Vendor",
+            "Customer",
+            "file.txt",
+            "192.168.1.20",
+            "abc",
+            "dark",
+        ] {
+            assert!(!message.contains(forbidden), "{message}");
+        }
+        assert!(message.contains(&format!("peer {identity}")), "{message}");
+        assert!(message.contains("Basic [redacted]"), "{message}");
+        let paths = redacted["paths"].as_str().unwrap();
+        for forbidden in ["Alice", "Smith", "alice", "Users"] {
+            assert!(!paths.contains(forbidden), "{paths}");
+        }
+        assert!(paths.contains("failed at"), "{paths}");
+        let prose = redacted["prose"].as_str().unwrap();
+        assert_eq!(prose, "Cookie: [redacted] after header");
+        let digest = redacted["digest"].as_str().unwrap();
+        assert!(
+            !digest.contains("alice") && !digest.contains("deadbeef"),
+            "{digest}"
+        );
+        assert_eq!(
+            redacted.as_object().unwrap().len(),
+            raw.as_object().unwrap().len()
+        );
     }
 }

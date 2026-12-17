@@ -1,5 +1,9 @@
 # Control traffic and local mute
 
+## Audit verification correction — 2026-12-16
+
+Committed in `8a02c03` (parent `7089f04`) and hardened in the audit pass: optional audio-notification teardown now routes unregister/dispose failures through `LogOptionalNotificationFailure` while still releasing recovery state, and `FileMuteRecoveryJournal` maps Unix `flock` contention to `MuteRecoveryBusyException` so the xUnit lease assertion passes without a Linux exclusion. Windows `--ui-smoke --ui-mute-recovery-smoke` runtime qualification remains deferred to a Windows host.
+
 ## Optional endpoint notification setup correction — 2026-12-16
 
 Working tree on `fix/ulw-audit-remediation` after `f89fe66` (uncommitted). `AudioService` treats `MMDeviceEnumerator` construction and `RegisterEndpointNotificationCallback` as best-effort after the MTA queue starts: a setup failure disposes a partially created registration, clears `_notifications`, logs without throwing and still completes `_initialized`, so endpoint enumeration and recovery operations remain usable. Successful registration still receives endpoint callbacks and is unregistered then disposed during async disposal; the FIFO MTA queue is unchanged. An internal `IEndpointNotificationRegistration` boundary lets `UiMuteRecovery` exercise synthetic setup failure and successful cleanup. Local source-derived controls on 2026-12-16 (Linux host): locked solution build 0 warnings/0 errors and recovery xUnit tests 111/111 passing excluding the pre-existing Linux-only file-lease assertion; the Windows `--ui-smoke --ui-mute-recovery-smoke` runtime harness remains deferred on this host.

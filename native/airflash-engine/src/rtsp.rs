@@ -26,8 +26,7 @@ pub struct Cancellation {
 impl Cancellation {
     pub fn is_cancelled(&self) -> bool {
         fn cancelled(state: &CancelState) -> bool {
-            state.stopped.load(Ordering::Acquire)
-                || state.parent.as_deref().is_some_and(cancelled)
+            state.stopped.load(Ordering::Acquire) || state.parent.as_deref().is_some_and(cancelled)
         }
         cancelled(&self.state)
     }

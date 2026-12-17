@@ -1673,7 +1673,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                     WarningHistory = history.TakeLast(32).ToArray()
                                 };
                             }
-                            log?.Invoke($"Engine warning: {item}");
+                            log?.Invoke($"Engine warning: {DiagnosticExport.RedactJsonForLog(item, notice.Host)}");
                             if (startedAt != 0 && AdaptivePlan() is not null) lock (_sync) _adaptive.Recovery(notice.Code);
                             // Republish so the warning reaches the diagnostics snapshot. A
                             // takeover is never a warning: under receiver_ownership_guard the
@@ -1952,7 +1952,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             // A failed reconnect must not erase the last streaming failure snapshot.
             diagnostics = _diagnostics = _diagnostics with { LastFault = notice, CaptureBeforeFault = _snapshot.Metrics ?? _diagnostics.CaptureBeforeFault, TransportBeforeFault = _diagnostics.Transport ?? _diagnostics.TransportBeforeFault };
         }
-        log?.Invoke($"Session failure: {JsonSerializer.Serialize(diagnostics)}\n{error}");
+        log?.Invoke($"Session failure: {DiagnosticExport.RedactDiagnosticsForLog(diagnostics)}\n{DiagnosticExport.RedactTextForLog(error.ToString(), notice.Host)}");
         return notice;
     }
     private sealed class PairCancelledException : OperationCanceledException;

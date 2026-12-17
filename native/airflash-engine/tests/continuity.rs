@@ -672,10 +672,8 @@ fn feedback_timeout_restarts_and_clears_degradation() {
             .expect("feedback retry after timeout");
         assert!(second.first.starts_with("POST /feedback"));
         let seq = &second.headers["cseq"];
-        c.write(
-            format!("RTSP/1.0 200 OK\r\nCSeq: {seq}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
-        )
-        .unwrap();
+        c.write(format!("RTSP/1.0 200 OK\r\nCSeq: {seq}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+            .unwrap();
         while !server_stop.is_cancelled() {
             match c.read_for(Duration::from_millis(20), Some(&server_stop)) {
                 Ok(Some(msg)) => {
@@ -702,10 +700,7 @@ fn feedback_timeout_restarts_and_clears_degradation() {
     )
     .unwrap();
     until(|| health.control_degraded().is_some());
-    assert_eq!(
-        health.control_degraded().unwrap().code,
-        "feedback_timeout"
-    );
+    assert_eq!(health.control_degraded().unwrap().code, "feedback_timeout");
     until(|| health.snapshot().feedback_successes > 0);
     assert!(health.control_degraded().is_none());
     assert!(health.check().is_ok());

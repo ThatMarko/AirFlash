@@ -92,6 +92,51 @@ public sealed class DiagnosticExportTests
     }
 
     [Fact]
+    public void Compose_sanitizes_scoped_and_ipv4_mapped_ipv6_in_diagnostics_fields()
+    {
+        var diagnostics = new PlaybackDiagnostics
+        {
+            LastFault = new EngineNotice("host_error", "192.0.2.10", "desktop",
+                "peer fe80::1234%12 failed at ::ffff:192.0.2.1 secret")
+        };
+        var text = DiagnosticExport.Compose("test", "test", null, null, null, diagnostics);
+        using var bundle = JsonDocument.Parse(text);
+        var message = bundle.RootElement.GetProperty("playback_diagnostics")
+            .GetProperty("last_fault").Text("message");
+        Assert.DoesNotContain("fe80::1234", message);
+        Assert.DoesNotContain("%12", message);
+        Assert.DoesNotContain("192.0.2.1", message);
+        Assert.DoesNotContain(".0.2.1", message);
+        Assert.DoesNotContain("192.0.2.10", message);
+    }
+
+    [Fact]
+    public void Compose_exports_preemption_local_network_evidence()
+    {
+        var diagnostics = new PlaybackDiagnostics
+        {
+            WarningHistory =
+            [
+                new EngineNotice("preemption_local_network", "", "preemption", "all failed")
+                {
+                    Receivers = 2, Probes = ["dead", "dead"], Verdict = "local_network",
+                    Gateway = "unreachable", GatewayProbed = true, AllFailedForMs = 42
+                }
+            ]
+        };
+        var text = DiagnosticExport.Compose("test", "test", null, null, null, diagnostics);
+        using var bundle = JsonDocument.Parse(text);
+        var warning = Assert.Single(bundle.RootElement.GetProperty("playback_diagnostics")
+            .GetProperty("warnings").EnumerateArray());
+        Assert.Equal(2, warning.Integer("receivers"));
+        Assert.Equal("dead", warning.GetProperty("probes")[0].GetString());
+        Assert.Equal("local_network", warning.Text("verdict"));
+        Assert.Equal("unreachable", warning.Text("gateway"));
+        Assert.True(warning.GetProperty("gateway_probed").GetBoolean());
+        Assert.Equal(42, warning.Integer("all_failed_for_ms"));
+    }
+
+    [Fact]
     public void Compose_with_diagnostics_adds_redacted_playback_diagnostics()
     {
         var userPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "SyntheticPrivate", "config.json");

@@ -87,7 +87,10 @@ impl Packetizer {
         let delta = Duration::from_nanos(delta_ns.unsigned_abs());
         for packet in &mut self.history {
             packet.deadline = if delta_ns >= 0 {
-                packet.deadline.checked_add(delta).unwrap_or(packet.deadline)
+                packet
+                    .deadline
+                    .checked_add(delta)
+                    .unwrap_or(packet.deadline)
             } else {
                 packet
                     .deadline

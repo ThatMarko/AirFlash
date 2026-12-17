@@ -15,6 +15,13 @@ namespace AirFlash.Core;
 /// </remarks>
 public static class DiagnosticExport
 {
+    private static readonly Regex MacPair = new(@"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex MacBare = new(@"\b[0-9A-Fa-f]{12}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex Ipv4Mapped = new(@"(?i)(?<![0-9A-Fa-f:])::ffff:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex Ipv6Compressed = new(@"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4})?::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?(?![0-9A-Fa-f:])(?:%[0-9A-Za-z_.-]+)?", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex Ipv6Expanded = new(@"(?<![0-9A-Fa-f:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){3,7}(?![0-9A-Fa-f:])(?:%[0-9A-Za-z_.-]+)?", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex Ipv4 = new(@"\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
     /// <summary>Request a redacted snapshot of the current stream. After playback
     /// stops, return the last accepted snapshot if available. Returns null when
     /// the controller has no snapshot for the request.</summary>
@@ -29,6 +36,74 @@ public static class DiagnosticExport
     {
         ArgumentNullException.ThrowIfNull(controller);
         return controller.CaptureDiagnosticsAsync(cancellation);
+    }
+
+    internal static string RedactDiagnosticsForLog(PlaybackDiagnostics diagnostics)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream)) WritePlaybackDiagnostics(writer, diagnostics);
+        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
+    }
+
+    internal static string RedactJsonForLog(JsonElement value, params string?[] identities)
+    {
+        var tokens = new IdentityTokens();
+        foreach (var identity in identities) tokens.Token(identity);
+        CollectLogIdentities(value, tokens);
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream)) WriteRedactedLogValue(writer, value, tokens);
+        return DiagnosticText.Protect(System.Text.Encoding.UTF8.GetString(stream.ToArray()));
+    }
+
+    internal static string RedactTextForLog(string? text, params string?[] identities)
+    {
+        if (text is null) return "";
+        var tokens = new IdentityTokens();
+        foreach (var identity in identities) tokens.Token(identity);
+        return SanitizeMessage(text, tokens) ?? "";
+    }
+
+    private static void CollectLogIdentities(JsonElement value, IdentityTokens tokens)
+    {
+        if (value.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var property in value.EnumerateObject())
+            {
+                if (property.Value.ValueKind == JsonValueKind.String
+                    && property.Name is "host" or "ip" or "address" or "local_address" or "receiver_id" or "device_id" or "peer" or "member")
+                    tokens.Token(property.Value.GetString());
+                CollectLogIdentities(property.Value, tokens);
+            }
+        }
+        else if (value.ValueKind == JsonValueKind.Array)
+            foreach (var item in value.EnumerateArray()) CollectLogIdentities(item, tokens);
+    }
+
+    private static void WriteRedactedLogValue(Utf8JsonWriter writer, JsonElement value, IdentityTokens tokens)
+    {
+        switch (value.ValueKind)
+        {
+            case JsonValueKind.Object:
+                writer.WriteStartObject();
+                foreach (var property in value.EnumerateObject())
+                {
+                    writer.WritePropertyName(property.Name);
+                    WriteRedactedLogValue(writer, property.Value, tokens);
+                }
+                writer.WriteEndObject();
+                break;
+            case JsonValueKind.Array:
+                writer.WriteStartArray();
+                foreach (var item in value.EnumerateArray()) WriteRedactedLogValue(writer, item, tokens);
+                writer.WriteEndArray();
+                break;
+            case JsonValueKind.String:
+                writer.WriteStringValue(SanitizeMessage(value.GetString(), tokens));
+                break;
+            default:
+                value.WriteTo(writer);
+                break;
+        }
     }
 
     public static async Task<string> ComposeAsync(string appVersion, string engineVersion, SessionController controller,
@@ -128,6 +203,7 @@ public static class DiagnosticExport
     {
         private readonly Dictionary<string, string> _tokens = new(StringComparer.OrdinalIgnoreCase);
         private readonly List<string> _order = [];
+        private (string Raw, string Token)[]? _ordered;
         private int _next;
 
         public string? Lookup(string? raw)
@@ -140,6 +216,7 @@ public static class DiagnosticExport
             var token = "receiver-" + (++_next).ToString(CultureInfo.InvariantCulture);
             _tokens[raw] = token;
             _order.Add(raw);
+            _ordered = null;
             return token;
         }
 
@@ -148,12 +225,14 @@ public static class DiagnosticExport
             if (string.IsNullOrWhiteSpace(raw) || _tokens.ContainsKey(raw)) return;
             _tokens[raw] = token;
             _order.Add(raw);
+            _ordered = null;
         }
 
-        public IEnumerable<(string Raw, string Token)> Ordered => _order
+        public IEnumerable<(string Raw, string Token)> Ordered => _ordered ??= _order
             .Select(raw => (Raw: raw, Token: _tokens[raw]))
             .OrderByDescending(pair => pair.Raw.Length)
-            .ThenBy(pair => pair.Raw, StringComparer.Ordinal);
+            .ThenBy(pair => pair.Raw, StringComparer.Ordinal)
+            .ToArray();
     }
 
     private static string? LinkIdentity(IdentityTokens tokens, string? host, string? receiverId)
@@ -236,6 +315,18 @@ public static class DiagnosticExport
         WriteSafeString(writer, "fault_code", notice.FaultCode, tokens);
         WriteSafeString(writer, "probe_error", notice.ProbeError, tokens);
         if (notice.ElapsedMs is { } elapsed) writer.WriteNumber("elapsed_ms", elapsed); else writer.WriteNull("elapsed_ms");
+        if (notice.Receivers is { } receivers) writer.WriteNumber("receivers", receivers); else writer.WriteNull("receivers");
+        if (notice.Probes is { } probes)
+        {
+            writer.WriteStartArray("probes");
+            foreach (var probe in probes) writer.WriteStringValue(SanitizeMessage(probe, tokens));
+            writer.WriteEndArray();
+        }
+        else writer.WriteNull("probes");
+        WriteSafeString(writer, "verdict", notice.Verdict, tokens);
+        WriteSafeString(writer, "gateway", notice.Gateway, tokens);
+        WriteNullableBool(writer, "gateway_probed", notice.GatewayProbed);
+        if (notice.AllFailedForMs is { } failedFor) writer.WriteNumber("all_failed_for_ms", failedFor); else writer.WriteNull("all_failed_for_ms");
         if (notice.Signals is { } signals)
         {
             writer.WriteStartArray("signals");
@@ -427,11 +518,12 @@ public static class DiagnosticExport
         foreach (var (raw, token) in tokens.Ordered)
             message = message.Replace(raw, token, StringComparison.OrdinalIgnoreCase);
         message = DiagnosticText.Protect(message);
-        message = Regex.Replace(message, @"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", "[redacted]");
-        message = Regex.Replace(message, @"\b[0-9A-Fa-f]{12}\b", "[redacted]");
-        message = Regex.Replace(message, @"(?<![0-9A-Fa-f:])(?:[0-9A-Fa-f]{1,4})?::(?:[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){0,5})?(?![0-9A-Fa-f:])", "[redacted]");
-        message = Regex.Replace(message, @"(?<![0-9A-Fa-f:])[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){3,7}(?![0-9A-Fa-f:])", "[redacted]");
-        message = Regex.Replace(message, @"\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b", "[redacted]");
+        message = MacPair.Replace(message, "[redacted]");
+        message = MacBare.Replace(message, "[redacted]");
+        message = Ipv4Mapped.Replace(message, "[redacted]");
+        message = Ipv4.Replace(message, "[redacted]");
+        message = Ipv6Compressed.Replace(message, "[redacted]");
+        message = Ipv6Expanded.Replace(message, "[redacted]");
         return message;
     }
 

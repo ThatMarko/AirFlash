@@ -3,8 +3,10 @@ namespace AirFlash.App.Services;
 
 // AdvertisementUpdate == true: Ttl is the PTR TTL; Ttl == 0 is a goodbye and
 // Record must be ignored. AdvertisementUpdate == false is valid only with
-// Ttl == 0, Record != null, and Name == Record.Instance; it never creates or
-// refreshes an advertisement.
+// Ttl == 0 and either Record != null with Name == Record.Instance, or
+// Record == null to invalidate a previously synthesized browse resolution
+// without removing the advertisement. It never creates or refreshes an
+// advertisement.
 internal sealed record DnsAnnouncement(
     string Name,
     uint Ttl,

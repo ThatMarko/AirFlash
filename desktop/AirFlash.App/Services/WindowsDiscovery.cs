@@ -407,8 +407,13 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                     if (string.IsNullOrEmpty(announcement.Name)) continue;
                     if (!announcement.AdvertisementUpdate)
                     {
-                        if (announcement.Ttl != 0 || announcement.Record is not { } resolution
-                            || !string.Equals(announcement.Name, resolution.Instance, StringComparison.Ordinal)) continue;
+                        if (announcement.Ttl != 0) continue;
+                        if (announcement.Record is not { } resolution)
+                        {
+                            InvalidateBrowseResolutionLocked(owner, announcement.Name, now, work);
+                            continue;
+                        }
+                        if (!string.Equals(announcement.Name, resolution.Instance, StringComparison.Ordinal)) continue;
                         ApplyBrowseResolutionLocked(owner, announcement.Name, resolution, now, work);
                         continue;
                     }
@@ -481,6 +486,17 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             }
         }
         Run(work);
+    }
+
+    private void InvalidateBrowseResolutionLocked(Owner browseOwner, string name, TimeSpan now, Work work)
+    {
+        if (_disposed || browseOwner.Retired || browseOwner.Epoch != _epoch) return;
+        if (!_advertised.TryGetValue(name, out var advertisement)
+            || !advertisement.Type.Equals(browseOwner.Type, StringComparison.OrdinalIgnoreCase)
+            || advertisement.Expires <= now) return;
+        advertisement.BrowseResolved = false;
+        advertisement.NextAttempt = now;
+        if (RemoveRecordLocked(name, DiscoveryTraceReason.ResolveFailed)) work.Publish = true;
     }
 
     private void ApplyBrowseResolutionLocked(Owner browseOwner, string name, ServiceRecord record, TimeSpan now, Work work)

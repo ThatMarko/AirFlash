@@ -1175,8 +1175,11 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     {
         var capture = await DiagnosticExport.CaptureAsync(Session).ConfigureAwait(false);
         var discovery = (_discovery as IDiscoveryDiagnostics)?.SnapshotDiagnostics();
-        var bundle = DiagnosticExport.Compose(AppPaths.DisplayVersion, EngineVersion, capture.Summary, capture.CounterHistory, discovery, capture.Diagnostics);
-        var path = DiagnosticExport.Write(AppPaths.LogDirectory, bundle);
+        var appVersion = AppPaths.DisplayVersion;
+        var engineVersion = EngineVersion;
+        var logDirectory = AppPaths.LogDirectory;
+        var path = await Task.Run(() => DiagnosticExport.Write(logDirectory,
+            DiagnosticExport.Compose(appVersion, engineVersion, capture.Summary, capture.CounterHistory, discovery, capture.Diagnostics))).ConfigureAwait(false);
         AppPaths.Log($"Diagnostics exported to {path}");
         return path;
     }

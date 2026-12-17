@@ -161,8 +161,12 @@ public sealed class AudioService : IAudioService, IMuteRecoveryService, IAsyncDi
                         try
                         {
                             if (_notifications is not null)
+                            {
                                 try { _notifications.Unregister(this); }
-                                finally { _notifications.Dispose(); }
+                                catch (Exception error) { LogOptionalNotificationFailure("unregister", error); }
+                                try { _notifications.Dispose(); }
+                                catch (Exception error) { LogOptionalNotificationFailure("dispose", error); }
+                            }
                         }
                         finally { _recovery.Changed -= PublishRecovery; _recovery.Dispose(); PublishRecovery(); }
                     }

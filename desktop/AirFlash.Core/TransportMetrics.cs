@@ -60,6 +60,12 @@ public sealed record EngineNotice(string Code, string Host, string Channel, stri
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? ProbeError { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? ElapsedMs { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? ProcessExitCode { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? Receivers { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<string>? Probes { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Verdict { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? Gateway { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? GatewayProbed { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public long? AllFailedForMs { get; init; }
 
     public static EngineNotice Parse(JsonElement item)
     {
@@ -68,6 +74,8 @@ public sealed record EngineNotice(string Code, string Host, string Channel, stri
         var faultCode = item.Text("fault_code");
         var statusFlagsState = item.Text("status_flags_state");
         var probeError = item.Text("probe_error");
+        var verdict = item.Text("verdict");
+        var gateway = item.Text("gateway");
         return new(item.Text("code", "engine_error"), item.Text("host"), item.Text("channel"), item.Text("message", L.Get("Audio engine error.")), item.Boolean("retryable"), string.IsNullOrEmpty(reason) ? null : reason)
         {
             Recovered = item.Boolean("recovered"),
@@ -81,7 +89,15 @@ public sealed record EngineNotice(string Code, string Host, string Channel, stri
                 : null,
             FaultCode = string.IsNullOrEmpty(faultCode) ? null : faultCode,
             ProbeError = string.IsNullOrEmpty(probeError) ? null : probeError,
-            ElapsedMs = item.Integer("elapsed_ms")
+            ElapsedMs = item.Integer("elapsed_ms"),
+            Receivers = item.Integer("receivers") is { } receivers ? checked((int)receivers) : null,
+            Probes = item.TryGetProperty("probes", out var probes) && probes.ValueKind == JsonValueKind.Array
+                ? probes.EnumerateArray().Where(probe => probe.ValueKind == JsonValueKind.String).Select(probe => probe.GetString()!).ToArray()
+                : null,
+            Verdict = string.IsNullOrEmpty(verdict) ? null : verdict,
+            Gateway = string.IsNullOrEmpty(gateway) ? null : gateway,
+            GatewayProbed = item.Boolean("gateway_probed"),
+            AllFailedForMs = item.Integer("all_failed_for_ms")
         };
     }
     public string Detail => string.Join(" · ", new[] { Message, Host, Channel, Code }.Where(s => !string.IsNullOrWhiteSpace(s)));

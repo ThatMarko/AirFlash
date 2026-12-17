@@ -158,6 +158,17 @@ public sealed class LocalizationTests
         finally { L.Initialize(["en-US"]); }
     }
 
+    [Fact]
+    public void TypeRangesIgnoreBracelessPositionalRecordBeforeNextType()
+    {
+        const string source = "public sealed record A(int X);\npublic static class B { public const string K = \"k\"; }";
+        var masked = MaskCommentsAndStrings(source);
+        var types = TypeRanges(masked);
+        var range = Assert.Single(types);
+        Assert.Equal("B", range.Name);
+        Assert.Equal("B", TypeAt(types, masked.IndexOf("const", StringComparison.Ordinal)));
+    }
+
     private static readonly string[] CatalogLanguages = ["zh", "zh-TW", "de", "es", "fr", "it", "ja", "ko", "pt", "ru"];
     private static readonly string[] DynamicLocalizationKeys = [
         "WeChat and Alipay payment QR codes", "PayPal payment QR code",
@@ -285,6 +296,16 @@ public sealed class LocalizationTests
         var call = Assert.Single(unresolved);
         Assert.Equal("missingKey", call.Argument);
         Assert.Equal(1, call.Line);
+    }
+
+    [Fact]
+    public void CSharpKeyExtractorFindsLocalizedCallsInInterpolatedRawStrings()
+    {
+        const string code = "var text = $\"\"\"prefix {L.Get(\"RawStringKey\")} suffix\"\"\";\n" +
+            "var json = $$\"\"\"{ value: {{L.Format(\"RawFormatKey\", 1)}} }\"\"\";";
+        var keys = ExtractCSharpKeys(code, new Dictionary<string, string>(StringComparer.Ordinal));
+        Assert.Contains("RawStringKey", keys);
+        Assert.Contains("RawFormatKey", keys);
     }
 
     [Fact]
@@ -525,8 +546,9 @@ public sealed class LocalizationTests
         {
             var name = match.Groups[1].Value;
             if (name is "where" or "new" or "class" or "struct" or "interface" or "record") continue;
-            var open = masked.IndexOf('{', match.Index + match.Length);
-            if (open < 0) continue;
+            var delimiter = masked.IndexOfAny(new[] { '{', ';' }, match.Index + match.Length);
+            if (delimiter < 0 || masked[delimiter] != '{') continue;
+            var open = delimiter;
             var depth = 1;
             var close = open + 1;
             while (close < masked.Length && depth > 0)
@@ -677,9 +699,23 @@ public sealed class LocalizationTests
         while (quoteIndex + quoteRun < end && source[quoteIndex + quoteRun] == '"') quoteRun++;
         if (quoteRun >= 3)
         {
+            var dollars = 0;
+            for (var back = quoteIndex - 1; back >= 0 && source[back] is '$' or '@'; back--)
+                if (source[back] == '$') dollars++;
             var cursor = quoteIndex + quoteRun;
             while (cursor < end)
             {
+                if (dollars > 0 && source[cursor] == '{')
+                {
+                    var braces = 1;
+                    while (cursor + braces < end && source[cursor + braces] == '{') braces++;
+                    if (braces >= dollars)
+                    {
+                        cursor = MaskCode(source, cursor + dollars, end, output, true);
+                        for (var skip = 1; skip < dollars && cursor < end && source[cursor] == '}'; skip++) cursor++;
+                        continue;
+                    }
+                }
                 if (source[cursor] != '"') { cursor++; continue; }
                 var run = 0;
                 while (cursor + run < end && source[cursor + run] == '"') run++;

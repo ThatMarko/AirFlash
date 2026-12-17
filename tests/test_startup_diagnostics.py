@@ -41,6 +41,31 @@ public static class Program
 }
 """
 
+SYNTHETIC_TASKKILL_SOURCE = r"""
+using System;
+using System.IO;
+using System.Threading;
+
+public static class Program
+{
+    public static int Main()
+    {
+        string marker = Environment.GetEnvironmentVariable("AIRFLASH_DIAGNOSTIC_TASKKILL_MARKER");
+        if (!string.IsNullOrEmpty(marker)) File.WriteAllText(marker, "ran");
+        int delay = 0;
+        string delayText = Environment.GetEnvironmentVariable(
+            "AIRFLASH_DIAGNOSTIC_TASKKILL_DELAY_MS");
+        int.TryParse(delayText, out delay);
+        if (delay > 0) Thread.Sleep(delay);
+        int code = 1;
+        string exitText = Environment.GetEnvironmentVariable(
+            "AIRFLASH_DIAGNOSTIC_TASKKILL_EXIT");
+        int.TryParse(exitText, out code);
+        return code;
+    }
+}
+"""
+
 COMPILE_SYNTHETIC_EXECUTABLE = r"""
 $ErrorActionPreference = 'Stop'
 $source = [IO.File]::ReadAllText($env:AIRFLASH_SYNTHETIC_SOURCE_PATH)
@@ -91,14 +116,6 @@ function global:Get-WinEvent {
         Id=1000; ProviderName='AirFlashFixture'
         Message=('AirFlash synthetic failure ' + $env:USERPROFILE) }
 }
-if ($env:AIRFLASH_DIAGNOSTIC_TASKKILL_MODE) {
-    function global:taskkill.exe {
-        if ($env:AIRFLASH_DIAGNOSTIC_TASKKILL_MODE -ceq 'slow-fail') {
-            Start-Sleep -Milliseconds ([int]$env:AIRFLASH_DIAGNOSTIC_TASKKILL_DELAY_MS)
-        }
-        $global:LASTEXITCODE = 1
-    }
-}
 $root = [IO.Path]::GetFullPath($env:AIRFLASH_DIAGNOSTIC_TEST_ROOT)
 $callsPath = Join-Path $root 'service-calls.json'
 if (-not [IO.Path]::IsPathRooted($env:AIRFLASH_DIAGNOSTIC_TEST_ROOT) -or
@@ -129,6 +146,9 @@ try {
         if ($env:AIRFLASH_DIAGNOSTIC_TIMEOUT_SECONDS) {
             $arguments.TimeoutSeconds = [int]$env:AIRFLASH_DIAGNOSTIC_TIMEOUT_SECONDS
         }
+        if ($env:AIRFLASH_DIAGNOSTIC_TASKKILL_PATH) {
+            $arguments.TaskKillPath = $env:AIRFLASH_DIAGNOSTIC_TASKKILL_PATH
+        }
         & $env:AIRFLASH_DIAGNOSTIC_TEST_SCRIPT @arguments
     }
 } finally {
@@ -158,10 +178,10 @@ def fixture_environment(tmp_path):
     }
 
 
-def _build_synthetic_diagnostic(tmp_path):
-    exe = tmp_path / "synthetic-diagnostic.exe"
-    source = tmp_path / "synthetic-diagnostic.cs"
-    source.write_text(SYNTHETIC_DIAGNOSTIC_SOURCE, encoding="utf-8")
+def _build_synthetic_executable(tmp_path, filename, source_text):
+    exe = tmp_path / filename
+    source = tmp_path / (exe.stem + ".cs")
+    source.write_text(source_text, encoding="utf-8")
     build = subprocess.run(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COMPILE_SYNTHETIC_EXECUTABLE],
         env={
@@ -175,6 +195,18 @@ def _build_synthetic_diagnostic(tmp_path):
     assert build.returncode == 0, build.stderr.decode(errors="replace")
     assert exe.exists()
     return exe
+
+
+def _build_synthetic_diagnostic(tmp_path):
+    return _build_synthetic_executable(
+        tmp_path, "synthetic-diagnostic.exe", SYNTHETIC_DIAGNOSTIC_SOURCE
+    )
+
+
+def _build_synthetic_taskkill(tmp_path):
+    return _build_synthetic_executable(
+        tmp_path, "synthetic-taskkill.exe", SYNTHETIC_TASKKILL_SOURCE
+    )
 
 
 def _process_is_alive(pid):
@@ -348,6 +380,7 @@ def test_timeout_terminates_owned_process_tree_and_writes_bounded_report(tmp_pat
 
 def test_timeout_taskkill_failure_reports_host_only_and_leaves_child(tmp_path):
     exe = _build_synthetic_diagnostic(tmp_path)
+    fake_taskkill = _build_synthetic_taskkill(tmp_path)
     pid_file = tmp_path / "synthetic-pids.txt"
     sentinel = subprocess.Popen(
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 60"],
@@ -356,25 +389,22 @@ def test_timeout_taskkill_failure_reports_host_only_and_leaves_child(tmp_path):
     )
     child_pid = None
     try:
-        stdout_path = tmp_path / "collector.stdout"
-        stderr_path = tmp_path / "collector.stderr"
-        # File-backed capture avoids waiting on pipes held by the surviving child.
-        with stdout_path.open("wb") as stdout_file, stderr_path.open("wb") as stderr_file:
-            run = subprocess.run(
-                [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COLLECTOR_HARNESS],
-                env={
-                    **fixture_environment(tmp_path),
-                    "AIRFLASH_DIAGNOSTIC_MODE": "collect",
-                    "AIRFLASH_DIAGNOSTIC_EXECUTABLE": str(exe),
-                    "AIRFLASH_DIAGNOSTIC_TIMEOUT_SECONDS": "5",
-                    "AIRFLASH_SYNTHETIC_PID_FILE": str(pid_file),
-                    "AIRFLASH_DIAGNOSTIC_TASKKILL_MODE": "fail",
-                },
-                stdout=stdout_file,
-                stderr=stderr_file,
-                timeout=30,
-            )
-        stderr_text = stderr_path.read_text(encoding="utf-8", errors="replace")
+        # Captured pipes prove the surviving child no longer inherits them.
+        run = subprocess.run(
+            [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COLLECTOR_HARNESS],
+            env={
+                **fixture_environment(tmp_path),
+                "AIRFLASH_DIAGNOSTIC_MODE": "collect",
+                "AIRFLASH_DIAGNOSTIC_EXECUTABLE": str(exe),
+                "AIRFLASH_DIAGNOSTIC_TIMEOUT_SECONDS": "5",
+                "AIRFLASH_SYNTHETIC_PID_FILE": str(pid_file),
+                "AIRFLASH_DIAGNOSTIC_TASKKILL_PATH": str(fake_taskkill),
+                "AIRFLASH_DIAGNOSTIC_TASKKILL_EXIT": "1",
+            },
+            capture_output=True,
+            timeout=30,
+        )
+        stderr_text = run.stderr.decode(errors="replace")
         assert run.returncode == 0, stderr_text
         assert sentinel.poll() is None, "Collector terminated an unrelated process."
         assert pid_file.exists(), stderr_text
@@ -418,11 +448,8 @@ Stop-OwnedDiagnosticProcessTree $unstarted
 
 
 def test_stop_helper_single_deadline_bounds_slow_taskkill_and_falls_back(tmp_path):
+    fake_taskkill = _build_synthetic_taskkill(tmp_path)
     harness = STOP_HELPER_PREAMBLE + r"""
-function global:taskkill.exe {
-    Start-Sleep -Milliseconds ([int]$env:AIRFLASH_DIAGNOSTIC_TASKKILL_DELAY_MS)
-    $global:LASTEXITCODE = 1
-}
 $startInfo = New-Object Diagnostics.ProcessStartInfo
 $startInfo.FileName = Join-Path $env:SystemRoot 'System32\ping.exe'
 $startInfo.Arguments = '-n 60 127.0.0.1'
@@ -432,7 +459,9 @@ $startInfo.RedirectStandardOutput = $true
 $process = [Diagnostics.Process]::Start($startInfo)
 try {
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $result = Stop-OwnedDiagnosticProcessTree -Process $process -WaitMilliseconds 2000
+    $taskKill = $env:AIRFLASH_DIAGNOSTIC_TASKKILL_PATH
+$result = Stop-OwnedDiagnosticProcessTree -Process $process -WaitMilliseconds 2000 `
+    -TaskKillPath $taskKill
     $clock.Stop()
     $exited = $process.HasExited
 } finally {
@@ -446,7 +475,9 @@ try {
         [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", harness],
         env={
             **fixture_environment(tmp_path),
-            "AIRFLASH_DIAGNOSTIC_TASKKILL_DELAY_MS": "1500",
+            "AIRFLASH_DIAGNOSTIC_TASKKILL_PATH": str(fake_taskkill),
+            "AIRFLASH_DIAGNOSTIC_TASKKILL_DELAY_MS": "6000",
+            "AIRFLASH_DIAGNOSTIC_TASKKILL_EXIT": "1",
         },
         capture_output=True,
         text=True,
@@ -457,3 +488,44 @@ try {
     assert result["result"] == "HostOnlyTerminated"
     assert result["exited"] is True
     assert result["elapsed_ms"] < 2800
+
+
+def test_stop_helper_uses_system_taskkill_not_path_shadow(tmp_path):
+    fake_taskkill = _build_synthetic_taskkill(tmp_path)
+    shadow = tmp_path / "taskkill.exe"
+    shutil.copyfile(fake_taskkill, shadow)
+    marker = tmp_path / "shadow-ran.txt"
+    harness = STOP_HELPER_PREAMBLE + r"""
+$startInfo = New-Object Diagnostics.ProcessStartInfo
+$startInfo.FileName = Join-Path $env:SystemRoot 'System32\ping.exe'
+$startInfo.Arguments = '-n 60 127.0.0.1'
+$startInfo.UseShellExecute = $false
+$startInfo.CreateNoWindow = $true
+$startInfo.RedirectStandardOutput = $true
+$process = [Diagnostics.Process]::Start($startInfo)
+try {
+    $result = Stop-OwnedDiagnosticProcessTree -Process $process -WaitMilliseconds 4000
+    $exited = $process.HasExited
+} finally {
+    if (-not $process.HasExited) { $process.Kill() }
+    $process.Dispose()
+}
+@{result=$result; exited=$exited} | ConvertTo-Json -Compress
+"""
+    run = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", harness],
+        env={
+            **fixture_environment(tmp_path),
+            "PATH": str(tmp_path) + os.pathsep + os.environ.get("PATH", ""),
+            "AIRFLASH_DIAGNOSTIC_TASKKILL_MARKER": str(marker),
+        },
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    result = json.loads(run.stdout.strip())
+    assert result["result"] == "TreeTerminated"
+    assert result["exited"] is True
+    assert not marker.exists(), "PATH-shadowed taskkill.exe must never execute"
