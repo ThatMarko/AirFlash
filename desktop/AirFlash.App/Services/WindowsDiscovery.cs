@@ -422,6 +422,10 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                         continue;
                     }
                     if (announcement.Ttl == 0) { RemoveAdvertisementLocked(announcement.Name, work, DiscoveryTraceReason.PtrGoodbye); continue; }
+                    // The maintenance tick may not have observed a lapsed PTR yet.
+                    // Its pending helper belongs to the previous advertisement.
+                    if (_advertised.TryGetValue(announcement.Name, out var previous) && previous.Expires <= now)
+                        RemoveAdvertisementLocked(announcement.Name, work, DiscoveryTraceReason.PtrExpired);
                     if (_advertised.TryGetValue(announcement.Name, out var advertised))
                         advertised.Expires = now + TimeSpan.FromSeconds(Math.Min(announcement.Ttl, 86400u));
                     else
@@ -439,7 +443,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                     }
                     if (announcement.Record is { } record)
                         ApplyBrowseResolutionLocked(owner, announcement.Name, record, announcement.RecordLifetime, now, work);
-                    else if (advertised.BrowseResolved)
+                    else if (advertised.LastBrowse is not null)
                         // A component can be withdrawn in the same frame as a renewed PTR.
                         InvalidateBrowseResolutionLocked(owner, announcement.Name, now, work);
                 }
@@ -496,6 +500,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         if (!_advertised.TryGetValue(name, out var advertisement)
             || !advertisement.Type.Equals(browseOwner.Type, StringComparison.OrdinalIgnoreCase)
             || advertisement.Expires <= now) return;
+        advertisement.LastBrowse = null;
         // A helper may have supplied a newer result since the last browse frame.
         if (!_records.TryGetValue(name, out var cached) || !cached.FromBrowse) return;
         advertisement.BrowseResolved = false;
@@ -515,8 +520,20 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             return;
         }
         var expires = lifetime is { } ttl && ttl < advertisement.Expires - now ? now + ttl : advertisement.Expires;
+        // PTR and component renewals repeat the last synthesized record. Compare
+        // with that evidence, since a helper may have found a newer endpoint.
+        if (advertisement.LastBrowse is { } last && advertisement.BrowseExpires > now
+            && Equal(last, record, StringComparison.OrdinalIgnoreCase))
+        {
+            advertisement.BrowseExpires = expires;
+            if (_records.TryGetValue(name, out var cached) && cached.FromBrowse)
+                _records[name] = cached with { Expires = expires };
+            return;
+        }
+        advertisement.LastBrowse = record;
+        advertisement.BrowseExpires = expires;
         advertisement.Failures = 0;
-        advertisement.NextAttempt = expires < now + _policy.RefreshInterval ? expires : now + _policy.RefreshInterval;
+        advertisement.NextAttempt = now + _policy.RefreshInterval;
         advertisement.BrowseResolved = true;
         if (_pending.TryGetValue(name, out var pending))
         {
@@ -568,7 +585,14 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
     private bool RemoveRecordLocked(string name, DiscoveryTraceReason reason)
     {
         if (!_records.Remove(name, out var cached)) return false;
-        if (_advertised.TryGetValue(name, out var advertisement)) advertisement.BrowseResolved = false;
+        if (_advertised.TryGetValue(name, out var advertisement))
+        {
+            // Expiry may bring a lookup forward. Keep the original refresh
+            // cadence across renewals and preserve failed-helper backoff.
+            if (cached.FromBrowse && advertisement.Failures == 0 && advertisement.NextAttempt > cached.Expires)
+                advertisement.NextAttempt = cached.Expires;
+            advertisement.BrowseResolved = false;
+        }
         TraceLocked(DiscoveryTraceEvent.RecordRemoved, reason, record: cached.Record);
         return true;
     }
@@ -913,8 +937,9 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         catch { } // A failing fallback sink must not abandon publication or native work.
     }
 
-    private static bool Equal(ServiceRecord left, ServiceRecord right) =>
-        left.Instance == right.Instance && left.ServiceType == right.ServiceType && left.Address == right.Address && left.Port == right.Port
+    private static bool Equal(ServiceRecord left, ServiceRecord right, StringComparison nameComparison = StringComparison.Ordinal) =>
+        string.Equals(left.Instance, right.Instance, nameComparison) && string.Equals(left.ServiceType, right.ServiceType, nameComparison)
+        && left.Address == right.Address && left.Port == right.Port
         && left.Txt.Count == right.Txt.Count && left.Txt.All(pair => right.Txt.TryGetValue(pair.Key, out var value) && pair.Value == value);
 
     private static string Describe(ServiceRecord record) => System.Text.Json.JsonSerializer.Serialize(new
@@ -960,6 +985,8 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         public TimeSpan NextAttempt { get; set; } = nextAttempt;
         public long LastResolveSequence { get; set; }
         public TimeSpan? ConcurrencyDeferredSince { get; set; }
+        public ServiceRecord? LastBrowse { get; set; }
+        public TimeSpan BrowseExpires { get; set; }
         public bool BrowseResolved { get; set; }
         public int Failures { get; set; }
     }

@@ -644,6 +644,8 @@ public sealed class WindowsDiscoveryTests
         var time = new ManualDeadlineClock();
         var api = new FakeDns();
         using var discovery = Create(api, time);
+        var resolutions = new List<DiscoveryResolveAttempt>();
+        discovery.ResolveSucceeded += resolutions.Add;
         IReadOnlyList<Receiver> last = [];
         discovery.Changed += items => last = items;
         discovery.Start();
@@ -660,6 +662,122 @@ public sealed class WindowsDiscoveryTests
         resolver.Resolve(0, RecordFor(Name, "192.0.2.20"));
         Assert.Equal("192.0.2.20", Assert.Single(last).Address);
         Assert.Equal(1, discovery.Snapshot.CachedRecords);
+
+        // Native browse reassembles its old record on a PTR-only refresh. A
+        // renewal of unchanged components also carries that same data.
+        var browser = api.Browsers[0];
+        time.Advance(1);
+        browser.Announce(0, new DnsAnnouncement(Name, 120, RecordFor(Name))
+            { RecordLifetime = TimeSpan.FromSeconds(99) });
+        Assert.Equal("192.0.2.20", Assert.Single(last).Address);
+        var recased = Name.ToUpperInvariant();
+        browser.Announce(0, new DnsAnnouncement(recased, 120, RecordFor(recased)));
+        Assert.Equal("192.0.2.20", Assert.Single(last).Address);
+        var renewed = new DnsAnnouncement(Name, 0, RecordFor(Name), AdvertisementUpdate: false)
+            { RecordLifetime = TimeSpan.FromSeconds(120) };
+        browser.Announce(0, renewed);
+        Assert.Equal("192.0.2.20", Assert.Single(last).Address);
+        Assert.Equal(2, resolutions.Count);
+        Assert.True(discovery.IsCurrent(resolutions[1]));
+
+        time.Advance(19);
+        discovery.Tick();
+        Assert.Equal(2, api.Resolvers.Count);
+        var refresh = api.Resolvers[1];
+        browser.Announce(0, renewed);
+        Assert.Equal(0, refresh.Stops);
+        Assert.Equal(1, discovery.Snapshot.PendingResolves);
+        Assert.Equal("192.0.2.20", Assert.Single(last).Address);
+
+        browser.Announce(0, renewed with { Record = RecordFor(Name, "192.0.2.30") });
+        Assert.Equal(1, refresh.Stops);
+        Assert.Equal(0, discovery.Snapshot.PendingResolves);
+        refresh.Resolve(0, RecordFor(Name, "192.0.2.40"));
+        Assert.Equal("192.0.2.30", Assert.Single(last).Address);
+        Assert.Equal(3, resolutions.Count);
+    }
+
+    [Fact]
+    public void UnchangedBrowseRenewalExtendsCacheWithoutMovingTheHelperRefresh()
+    {
+        var time = new ManualDeadlineClock();
+        var api = new FakeDns();
+        using var discovery = Create(api, time);
+        var successes = 0;
+        discovery.ResolveSucceeded += _ => successes++;
+        discovery.Start();
+        var browser = api.Browsers[0];
+        browser.Announce(0, new DnsAnnouncement(Name, 120, RecordFor(Name))
+            { RecordLifetime = TimeSpan.FromSeconds(3) });
+        time.Advance(2);
+        var renewal = new DnsAnnouncement(Name, 0, RecordFor(Name), AdvertisementUpdate: false)
+            { RecordLifetime = TimeSpan.FromSeconds(30) };
+        browser.Announce(0, renewal);
+        time.Advance(1);
+        discovery.Tick();
+        Assert.Equal(1, discovery.Snapshot.CachedRecords);
+        Assert.Empty(api.Resolvers);
+        time.Advance(17);
+        discovery.Tick();
+        var pending = Assert.Single(api.Resolvers);
+        browser.Announce(0, renewal);
+        Assert.Equal(0, pending.Stops);
+        Assert.Equal(1, discovery.Snapshot.PendingResolves);
+        Assert.Equal(1, successes);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WithdrawnOrExpiredBrowseEvidenceCanBeLearnedAgainAfterHelperSuccess(bool expires)
+    {
+        var time = new ManualDeadlineClock();
+        var api = new FakeDns();
+        using var discovery = Create(api, time);
+        IReadOnlyList<Receiver> last = [];
+        discovery.Changed += items => last = items;
+        discovery.Start();
+        var browser = api.Browsers[0];
+        browser.Announce(0, new DnsAnnouncement(Name, 120, RecordFor(Name))
+            { RecordLifetime = TimeSpan.FromSeconds(25) });
+        time.Advance(20);
+        discovery.Tick();
+        Assert.Single(api.Resolvers).Resolve(0, RecordFor(Name, "192.0.2.20"));
+        if (expires)
+        {
+            time.Advance(5);
+            discovery.Tick();
+        }
+        else browser.Announce(0, new DnsAnnouncement(Name, 0, null, AdvertisementUpdate: false));
+        Assert.Equal("192.0.2.20", Assert.Single(last).Address);
+        browser.Announce(0, new DnsAnnouncement(Name, 0, RecordFor(Name), AdvertisementUpdate: false)
+            { RecordLifetime = TimeSpan.FromSeconds(30) });
+        Assert.Equal("192.0.2.10", Assert.Single(last).Address);
+        Assert.Single(api.Resolvers);
+    }
+
+    [Fact]
+    public void PositivePtrAfterExpiryRetiresOldHelperEvenBeforeMaintenance()
+    {
+        var time = new ManualDeadlineClock();
+        var api = new FakeDns();
+        using var discovery = Create(api, time);
+        var publications = new List<string>();
+        discovery.Changed += items => publications.AddRange(items.Select(receiver => receiver.Address));
+        discovery.Start();
+        var browser = api.Browsers[0];
+        browser.Announce(0, new DnsAnnouncement(Name, 1));
+        var first = Assert.Single(api.Resolvers);
+        time.Advance(1);
+        browser.Announce(0, new DnsAnnouncement(Name, 120));
+        Assert.Equal(1, first.Stops);
+        Assert.Equal(2, api.Resolvers.Count);
+        first.Resolve(0, RecordFor(Name, "192.0.2.10"));
+        Assert.Empty(publications);
+        Assert.Equal(1, discovery.Snapshot.PendingResolves);
+        api.Resolvers[1].Resolve(0, RecordFor(Name, "192.0.2.20"));
+        first.Resolve(0, RecordFor(Name, "192.0.2.10"));
+        Assert.Equal("192.0.2.20", Assert.Single(publications));
     }
 
     private static WindowsDiscovery Create(FakeDns api, ManualDeadlineClock? time = null, Func<IReadOnlyList<DiscoveryAdapter>>? adapters = null, Func<bool>? dnsAvailable = null)
