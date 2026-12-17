@@ -402,6 +402,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         var next = _discoveredReceiver is { Online: true, Complete: true } discovered && discovered.Id == receiver.Id ? discovered : receiver;
         return next.IsSoftwareGroup ? SoftwareStereo.Resolve(next.Members.Concat(settings.ManualReceivers.Select(m => new Receiver(m.Id, m.Name, m.Host, m.Port) { IsManual = true })), settings).First(g => g.Id == next.Id) : next;
     }
+    private long BeginExplicitRequest() { lock (_sync) return ++_explicitIntent; }
     public async Task StartAsync(Receiver receiver, AppSettings settings, SessionStartIntent intent = SessionStartIntent.Manual)
     {
         if (intent == SessionStartIntent.Automatic)
@@ -409,10 +410,10 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             await TryStartAutomaticAsync(CaptureAutomaticRequest(), receiver, settings).ConfigureAwait(false);
             return;
         }
-        InvalidateAutomaticRequests();
+        var request = BeginExplicitRequest();
         ValidateStart(receiver, settings);
         await _serial.WaitAsync().ConfigureAwait(false);
-        try { await StartLockedAsync(receiver, settings, null, "user_play", intent: intent).ConfigureAwait(false); }
+        try { await StartLockedAsync(receiver, settings, null, "user_play", intent: intent, expectedIntent: request).ConfigureAwait(false); }
         finally { _serial.Release(); }
     }
 
@@ -452,14 +453,15 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     public async Task PairAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>> requestPin)
     {
-        InvalidateAutomaticRequests();
+        var request = BeginExplicitRequest();
         if (!receiver.Complete) throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Wait until all multi-room members are online before pairing.") : L.Get("Wait until both stereo pair members are online before pairing."));
         await _serial.WaitAsync().ConfigureAwait(false);
-        try { await StartLockedAsync(receiver, settings, requestPin, "user_pair", intent: SessionStartIntent.Manual).ConfigureAwait(false); }
+        try { await StartLockedAsync(receiver, settings, requestPin, "user_pair", intent: SessionStartIntent.Manual, expectedIntent: request).ConfigureAwait(false); }
         finally { _serial.Release(); }
     }
-    private async Task<bool> StartLockedAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>>? requestPin, string reason, string[]? changedFields = null, SessionStartIntent intent = SessionStartIntent.Automatic, Func<bool>? automaticRequest = null)
+    private async Task<bool> StartLockedAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>>? requestPin, string reason, string[]? changedFields = null, SessionStartIntent intent = SessionStartIntent.Automatic, Func<bool>? automaticRequest = null, long? expectedIntent = null)
     {
+        if (expectedIntent is { } requested && requested != CaptureAutomaticRequest().ExplicitIntent) return false;
         lock (_sync)
         {
             if (_manualRecoveryRequired && intent == SessionStartIntent.Automatic || automaticRequest?.Invoke() == false) return false;
@@ -467,13 +469,15 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         EnsureMuteReady(settings);
         log?.Invoke($"Session start reason={reason}; changed_fields={string.Join(",", changedFields ?? [])}");
         await StopLockedAsync().ConfigureAwait(false);
+        // Cleanup changes the generation itself. The user's intent still has to
+        // match when we commit the replacement under _sync.
+        if (expectedIntent is { } expected) automaticRequest = () => _explicitIntent == expected;
         if (!MuteRecoveryAvailable(settings))
         {
             _receiver = null;
             Publish(_generation, PlaybackState.Idle);
             EnsureMuteReady(settings);
         }
-        lock (_sync) { if (intent == SessionStartIntent.Manual) _manualRecoveryRequired = false; }
         long epoch;
         CancellationTokenSource? lifetime = null;
         lock (_sync)
@@ -486,6 +490,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             }
             else
             {
+                if (intent == SessionStartIntent.Manual) _manualRecoveryRequired = false;
                 _settings = settings.Clone(); _receiver = receiver;
                 epoch = ++_generation;
                 _diagnostics = new(); _warnings.Clear(); _snapshot = new(PlaybackState.Idle); _lastDiagnostic = null; _adaptive.Reset();
@@ -546,12 +551,17 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     public async Task UpdateSettingsAsync(AppSettings settings)
     {
+        var request = CaptureAutomaticRequest();
         await _serial.WaitAsync().ConfigureAwait(false);
         try
         {
             var old = _settings;
+            if (request != CaptureAutomaticRequest()) return;
             if (_receiver is { IsSoftwareGroup: true } group && settings.SoftwareGroups.All(g => g.Id != group.Id))
-            { await StopLockedAsync().ConfigureAwait(false); _receiver = null; _settings = settings.Clone(); Publish(_generation, PlaybackState.Idle); return; }
+            {
+                await StopGroupAsync().ConfigureAwait(false);
+                return;
+            }
             var previous = _receiver;
             var next = previous;
             if (previous is { IsSoftwareGroup: true } software)
@@ -560,13 +570,13 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 var resolved = SoftwareStereo.Resolve(catalog, settings).First(g => g.Id == software.Id);
                 if (!resolved.Complete || !resolved.Online)
                 {
-                    await StopLockedAsync().ConfigureAwait(false); _receiver = null; _settings = settings.Clone();
-                    Publish(_generation, PlaybackState.Error, L.Get("Stereo groups require two distinct independent receivers.")); return;
+                    await StopGroupAsync(L.Get("Stereo groups require two distinct independent receivers.")).ConfigureAwait(false);
+                    return;
                 }
                 next = resolved;
             }
             if (next is { } receiver && Snapshot.IsActive && Snapshot.State != PlaybackState.Pairing && ConnectionChanges(previous ?? receiver, old, receiver, settings) is { Length: > 0 } changes)
-                await StartLockedAsync(RestartReceiver(receiver, settings), settings, null, "settings_change", changes).ConfigureAwait(false);
+                await StartLockedAsync(RestartReceiver(receiver, settings), settings, null, "settings_change", changes, expectedIntent: request.ExplicitIntent).ConfigureAwait(false);
             else
             {
                 lock (_sync) { _receiver = next; _settings = settings.Clone(); ++_equalizerSequence; }
@@ -577,15 +587,34 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             }
         }
         finally { _serial.Release(); }
+
+        async Task StopGroupAsync(string? error = null)
+        {
+            await StopLockedAsync().ConfigureAwait(false);
+            lock (_sync)
+            {
+                _receiver = null;
+                if (_explicitIntent == request.ExplicitIntent) _settings = settings.Clone();
+                else error = null;
+            }
+            Publish(_generation, error is null ? PlaybackState.Idle : PlaybackState.Error, error ?? "");
+        }
     }
-    public async Task UpdateReceiverAsync(Receiver receiver, AppSettings settings)
+    public Task UpdateReceiverAsync(Receiver receiver, AppSettings settings)
+        => UpdateReceiverAsync(receiver, settings, CaptureAutomaticRequest());
+    private async Task UpdateReceiverAsync(Receiver receiver, AppSettings settings, AutomaticRequest request)
     {
         await _serial.WaitAsync().ConfigureAwait(false);
+        if (request != CaptureAutomaticRequest())
+        {
+            _serial.Release();
+            return;
+        }
         try
         {
             if (_receiver is not { } previous) return;
             if (Snapshot.IsActive && Snapshot.State != PlaybackState.Pairing && ConnectionChanges(previous, _settings, receiver, settings) is { Length: > 0 } changes)
-                await StartLockedAsync(receiver, settings, null, "settings_change", changes).ConfigureAwait(false);
+                await StartLockedAsync(receiver, settings, null, "settings_change", changes, expectedIntent: request.ExplicitIntent).ConfigureAwait(false);
             else
             {
                 lock (_sync)

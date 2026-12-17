@@ -1332,6 +1332,166 @@ public sealed class SessionTests
         Assert.Equal(PlaybackState.Connecting, controller.Snapshot.State);
         Assert.DoesNotContain(process.Commands, c => c.Command == "set_device_volume");
     }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvalidatedQueuedReplacementLeavesCurrentPlaybackAlone(bool pair)
+    {
+        var engine = new FakeConnection();
+        var factory = new FakeFactory(engine);
+        await using var controller = new SessionController(factory, new FakeAudio(), sessionRecords: _ => { });
+        var receiver = Pod();
+        await controller.StartAsync(receiver, Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        engine.GainGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.GainEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holding = controller.SetMutedAsync(true);
+        Task pending;
+        try
+        {
+            await engine.GainEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            pending = pair ? controller.PairAsync(Pod("other"), Settings(), (_, _) => Task.FromResult<string?>(null))
+                : controller.StartAsync(Pod("other"), Settings());
+            Assert.False(pending.IsCompleted);
+            // An explicit click can be rejected before it reaches the start gate.
+            controller.InvalidateAutomaticRequests();
+        }
+        finally { engine.GainGate.TrySetResult(); }
+        await Task.WhenAll(holding, pending).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(PlaybackState.Streaming, controller.Snapshot.State);
+        Assert.Equal(receiver, controller.Snapshot.Receiver);
+        Assert.False(engine.Disposed);
+        Assert.Equal(1, factory.OpenCount);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedGroupEditLeavesTheStoppedSessionIdle(bool removed)
+    {
+        var (receiver, settings) = SoftwareGroup();
+        var audio = new FakeAudio();
+        var engine = new FakeConnection();
+        var factory = new FakeFactory(engine);
+        await using var controller = new SessionController(factory, audio, sessionRecords: _ => { });
+        await controller.StartAsync(receiver, settings);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        audio.RestoreEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        audio.RestoreGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (removed) settings.SoftwareGroups.Clear();
+        else settings.SoftwareGroups[0].RightId = "unavailable";
+        var update = controller.UpdateSettingsAsync(settings);
+        try
+        {
+            await audio.RestoreEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            controller.InvalidateAutomaticRequests();
+        }
+        finally { audio.RestoreGate.TrySetResult(); }
+        await update.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        Assert.Null(controller.Snapshot.Receiver);
+        Assert.True(engine.Disposed);
+        Assert.Equal(1, factory.OpenCount);
+    }
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QueuedEditCannotReplaceANewerPlaybackOwner(bool retarget)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var audio = new FakeAudio { RestoreEntered = entered, RestoreGate = release };
+        var selected = new FakeConnection();
+        var factory = new FakeFactory(selected, new FakeConnection());
+        await using var controller = new SessionController(factory, audio, sessionRecords: _ => { });
+        var play = controller.StartAsync(Pod(), Settings());
+        Task update;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var obsolete = Settings();
+            obsolete.Options("a").SampleRate = "48000";
+            update = retarget ? controller.UpdateReceiverAsync(Pod() with { Address = "192.0.2.30" }, obsolete)
+                : controller.UpdateSettingsAsync(obsolete);
+            Assert.False(update.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+        await Task.WhenAll(play, update).WaitAsync(TimeSpan.FromSeconds(5));
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.False(selected.Disposed);
+        Assert.Equal(44100, controller.Snapshot.StreamRate);
+        Assert.Equal(1, factory.OpenCount);
+    }
+    [Theory]
+    [InlineData("play", "stop", true)]
+    [InlineData("play", "pair", true)]
+    [InlineData("pair", "play", true)]
+    [InlineData("pair", "stop", true)]
+    [InlineData("play", "stop", false)]
+    [InlineData("play", "pair", false)]
+    [InlineData("pair", "play", false)]
+    [InlineData("pair", "stop", false)]
+    [InlineData("settings", "stop", false)]
+    [InlineData("settings", "pair", false)]
+    [InlineData("receiver", "stop", false)]
+    [InlineData("receiver", "play", false)]
+    public async Task NewerCommandPreventsAnObsoletePlaybackStart(string earlier, string later, bool queued)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var audio = new FakeAudio();
+        var selected = new FakeConnection();
+        var factory = queued ? new FakeFactory(selected) : new FakeFactory(new FakeConnection(), selected);
+        await using var controller = new SessionController(factory, audio, sessionRecords: _ => { });
+        if (!queued)
+        {
+            var streaming = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            controller.Changed += snapshot => { if (snapshot.State == PlaybackState.Streaming) streaming.TrySetResult(); };
+            await controller.StartAsync(Pod(), Settings());
+            await streaming.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        var publications = new ConcurrentQueue<SessionSnapshot>();
+        controller.Changed += publications.Enqueue;
+        var pin = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task Command(string action, Receiver receiver)
+        {
+            var settings = Settings();
+            settings.Options(receiver.Id).SampleRate = "48000";
+            return action switch
+            {
+                "play" => controller.StartAsync(receiver, settings),
+                "pair" => controller.PairAsync(receiver, settings, (_, token) => pin.Task.WaitAsync(token)),
+                "settings" => controller.UpdateSettingsAsync(settings),
+                "receiver" => controller.UpdateReceiverAsync(receiver, settings),
+                "stop" => controller.StopAsync(),
+                _ => throw new ArgumentOutOfRangeException(nameof(action))
+            };
+        }
+        var obsolete = Pod() with { Address = "192.0.2.10" };
+        var current = Pod() with { Address = "192.0.2.20" };
+        audio.RestoreEntered = entered;
+        audio.RestoreGate = release;
+        var limit = TimeSpan.FromSeconds(5);
+        Task pending, command;
+        var holding = queued ? controller.UpdateSettingsAsync(Settings()) : Task.CompletedTask;
+        try
+        {
+            if (queued) await entered.Task.WaitAsync(limit);
+            pending = Command(earlier, obsolete);
+            await entered.Task.WaitAsync(limit);
+            Assert.False(pending.IsCompleted);
+            command = Command(later, current);
+            Assert.False(command.IsCompleted);
+        }
+        finally { release.TrySetResult(); }
+        await Task.WhenAll(holding, pending, command).WaitAsync(limit);
+        Assert.DoesNotContain(publications.Where(item => item.IsActive).Select(item => item.Receiver?.Address),
+            address => address != current.Address);
+        if (later == "play") await selected.Started.Task.WaitAsync(limit);
+        if (later == "pair") await selected.PairSent.Task.WaitAsync(limit);
+        Assert.Equal((queued ? 0 : 1) + (later == "stop" ? 0 : 1), factory.OpenCount);
+        Assert.Equal(later == "stop" ? null : current, controller.Snapshot.Receiver);
+        if (later == "stop") Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+    }
     [Fact]
     public async Task ChangingStreamRateRestartsSessionWithNewRate()
     {
