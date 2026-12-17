@@ -821,6 +821,53 @@ fn feedback_rejection_retries_with_backoff_and_recovers_on_200() {
 }
 
 #[test]
+fn a_rejected_feedback_probe_does_not_mask_a_later_disconnect() {
+    let (conn, peer) = pair();
+    let health = Health::default();
+    let mut server = Connection::from_stream(peer, Cancellation::default()).unwrap();
+    let worker = FeedbackWorker::start(
+        Arc::new(Mutex::new(conn)),
+        "test".into(),
+        health.clone(),
+        fast(),
+    )
+    .unwrap();
+    let first = server.read().unwrap();
+    let seq = &first.headers["cseq"];
+    server
+        .write(
+            format!("RTSP/1.0 403 Rejected\r\nCSeq: {seq}\r\nContent-Length: 0\r\n\r\n").as_bytes(),
+        )
+        .unwrap();
+    let retry = server.read().unwrap();
+    assert!(retry.first.starts_with("POST /feedback"));
+    assert_eq!(health.control_degraded().unwrap().code, "feedback_rejected");
+    assert!(!health.ownership_uncertain());
+    assert!(health.preemption_signals().is_empty());
+    drop(server);
+    until(|| {
+        health
+            .control_degraded()
+            .is_some_and(|fault| fault.code != "feedback_rejected")
+    });
+    drop(worker);
+    assert!(health.ownership_uncertain());
+    assert_eq!(
+        health.take_preemption_signals(),
+        vec![airflash_engine::preemption::Signal::FeedbackLost]
+    );
+    assert_eq!(
+        health
+            .notices()
+            .iter()
+            .filter(|n| n["code"] == "feedback_lost")
+            .count(),
+        1
+    );
+    assert!(health.check_control(true).is_ok());
+}
+
+#[test]
 fn feedback_terminal_peer_close_does_not_spin() {
     let (conn, peer) = pair();
     let health = Health::default();

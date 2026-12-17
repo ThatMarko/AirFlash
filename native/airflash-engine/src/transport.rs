@@ -253,7 +253,13 @@ impl Health {
     /// Record a control-plane fault without stopping the media stream.
     fn degrade(&self, fault: Fault) {
         let mut state = self.0.lock().unwrap();
-        state.degraded.entry(fault.channel.clone()).or_insert(fault);
+        // A live receiver rejecting feedback is weaker evidence than losing
+        // the channel on a later attempt. Keep the first actual loss.
+        if state.degraded.get(&fault.channel).is_none_or(|prior| {
+            prior.code == "feedback_rejected" && fault.code != "feedback_rejected"
+        }) {
+            state.degraded.insert(fault.channel.clone(), fault);
+        }
     }
     /// Control-plane verdict: a degraded control channel only ends the session when
     /// the media side is unhealthy too, or when the receiver rejected our session
@@ -507,7 +513,8 @@ impl FeedbackWorker {
                         break;
                     }
                     let fault = Fault::from_error(&host, "feedback", &error);
-                    let episode_start = health.degraded_channel("feedback").is_none();
+                    let previous = health.degraded_channel("feedback");
+                    let episode_start = previous.is_none();
                     if episode_start {
                         backoff = base;
                     }
@@ -536,7 +543,7 @@ impl FeedbackWorker {
                     } else {
                         // Feedback is a health probe, not the audio path: keep
                         // sending and let `check_control` decide when to give up.
-                        if episode_start {
+                        if previous.is_none_or(|prior| prior.code == "feedback_rejected") {
                             health.preemption_signal(Signal::FeedbackLost);
                             health.notice(
                                 &fault.host,
