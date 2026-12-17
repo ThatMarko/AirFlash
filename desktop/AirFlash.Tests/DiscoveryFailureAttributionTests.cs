@@ -31,6 +31,13 @@ public sealed class DiscoveryFailureAttributionTests
     }
 
     [Fact]
+    public void DeviceIdResemblingAGroupKeyCannotHideANoticeOrThrow()
+    {
+        var malformed = Context(Other with { DeviceId = "stereo:unexpected" });
+        Assert.False(IsOther(malformed, Active, Active, Other));
+    }
+
+    [Fact]
     public void ConflictingRaopIdentityAndUnrecognizedDeviceIdsRemainVisible()
     {
         var raop = Context(Other) with { Instance = "001122334455@name._raop._tcp.local", ServiceType = "_raop._tcp.local" };

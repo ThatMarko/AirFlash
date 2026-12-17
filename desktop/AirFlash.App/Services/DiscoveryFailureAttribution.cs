@@ -9,8 +9,9 @@ internal static class DiscoveryFailureAttribution
     {
         if (active.IsManual) return false;
         // Use the same identity, aliases and group fields as the catalog.
-        var source = ReceiverAggregator.Build([record]).Single().Peers.Single();
-        if (!HasDeviceIdentity(source)) return false;
+        // A malformed device ID can look like a group key with no physical member.
+        if (ReceiverAggregator.Build([record]).SelectMany(row => row.Peers).Take(2).ToArray() is not [var source]
+            || !HasDeviceIdentity(source)) return false;
         var separator = record.Instance.IndexOf('@');
         if (record.ServiceType.StartsWith("_raop.", StringComparison.OrdinalIgnoreCase) && separator > 0
             && ReceiverIdentity.Normalize(record.Instance[..separator]) != ReceiverIdentity.Normalize(source.DeviceId))
