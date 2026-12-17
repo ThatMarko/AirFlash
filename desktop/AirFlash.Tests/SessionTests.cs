@@ -1269,6 +1269,37 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public async Task DefaultEndpointObservationCannotTransferRestartAuthorityAcrossPair()
+    {
+        var first = new FakeConnection();
+        var pair = new FakeConnection();
+        var playback = new FakeConnection();
+        var factory = new FakeFactory(first, pair, playback);
+        await using var controller = new SessionController(factory, new FakeAudio());
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var old = controller.CaptureAutomaticRequest();
+        var input = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            await controller.PairAsync(Pod("selected"), Settings(), (_, token) => input.Task.WaitAsync(token));
+            await pair.PairSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var selected = controller.CaptureAutomaticRequest();
+            Assert.False(await controller.TryHandleDefaultEndpointAsync(old, true));
+            Assert.True(await controller.TryHandleDefaultEndpointAsync(selected, true));
+            Assert.Equal(PlaybackState.Pairing, controller.Snapshot.State);
+            Assert.False(pair.Disposed);
+            pair.Emit("paired");
+            await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            Assert.False(await controller.TryHandleDefaultEndpointAsync(old, true));
+            Assert.Equal(selected, controller.CaptureAutomaticRequest());
+            Assert.Equal("selected", controller.Snapshot.Receiver!.Id);
+            Assert.False(playback.Disposed);
+            Assert.Equal(3, factory.OpenCount);
+        }
+        finally { input.TrySetResult(null); }
+    }
+    [Fact]
     public async Task DefaultEndpointRestartUsesTheLatestCompleteTransportForTheCurrentOwner()
     {
         var first = new FakeConnection();
