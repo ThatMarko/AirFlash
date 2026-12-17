@@ -49,10 +49,17 @@ public static class DiagnosticExport
     {
         var tokens = new IdentityTokens();
         foreach (var identity in identities) tokens.Token(identity);
-        CollectLogIdentities(value, tokens);
-        using var stream = new MemoryStream();
-        using (var writer = new Utf8JsonWriter(stream)) WriteRedactedLogValue(writer, value, tokens);
-        return DiagnosticText.Protect(System.Text.Encoding.UTF8.GetString(stream.ToArray()));
+        try
+        {
+            CollectLogIdentities(value, tokens);
+            return DiagnosticText.ProtectJson(value, text => SanitizeMessage(text, tokens)!);
+        }
+        catch (InvalidOperationException)
+        {
+            // JsonElement decodes property names and string values lazily.
+            // A malformed surrogate must not abort the playback reader.
+            return "\"[redacted]\"";
+        }
     }
 
     internal static string RedactTextForLog(string? text, params string?[] identities)
@@ -77,33 +84,6 @@ public static class DiagnosticExport
         }
         else if (value.ValueKind == JsonValueKind.Array)
             foreach (var item in value.EnumerateArray()) CollectLogIdentities(item, tokens);
-    }
-
-    private static void WriteRedactedLogValue(Utf8JsonWriter writer, JsonElement value, IdentityTokens tokens)
-    {
-        switch (value.ValueKind)
-        {
-            case JsonValueKind.Object:
-                writer.WriteStartObject();
-                foreach (var property in value.EnumerateObject())
-                {
-                    writer.WritePropertyName(property.Name);
-                    WriteRedactedLogValue(writer, property.Value, tokens);
-                }
-                writer.WriteEndObject();
-                break;
-            case JsonValueKind.Array:
-                writer.WriteStartArray();
-                foreach (var item in value.EnumerateArray()) WriteRedactedLogValue(writer, item, tokens);
-                writer.WriteEndArray();
-                break;
-            case JsonValueKind.String:
-                writer.WriteStringValue(SanitizeMessage(value.GetString(), tokens));
-                break;
-            default:
-                value.WriteTo(writer);
-                break;
-        }
     }
 
     public static async Task<string> ComposeAsync(string appVersion, string engineVersion, SessionController controller,
@@ -515,9 +495,9 @@ public static class DiagnosticExport
     private static string? SanitizeMessage(string? message, IdentityTokens tokens)
     {
         if (message is null) return null;
+        message = DiagnosticText.Protect(message);
         foreach (var (raw, token) in tokens.Ordered)
             message = message.Replace(raw, token, StringComparison.OrdinalIgnoreCase);
-        message = DiagnosticText.Protect(message);
         message = MacPair.Replace(message, "[redacted]");
         message = MacBare.Replace(message, "[redacted]");
         message = Ipv4Mapped.Replace(message, "[redacted]");
