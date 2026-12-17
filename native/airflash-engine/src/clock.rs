@@ -401,15 +401,30 @@ impl PeerState {
     fn stale_for(&self, now: Instant) -> Option<Duration> {
         self.last.map(|last| now.duration_since(last))
     }
-    fn map_offset(&mut self, now: Instant, grace: Duration) -> Option<(f64, bool)> {
+    fn usable_offset(&self, now: Instant, grace: Duration) -> Option<(f64, bool)> {
         if self.ready(now) {
-            let offset = self.effective_offset(now)?;
-            self.last_mapping = Some((offset, self.last?));
-            Some((offset, false))
+            self.effective_offset(now).map(|offset| (offset, false))
         } else if !grace.is_zero() {
             self.frozen_offset(now, grace).map(|offset| (offset, true))
         } else {
             None
+        }
+    }
+    fn map_offset(&mut self, now: Instant, grace: Duration) -> Option<(f64, bool)> {
+        let (offset, frozen) = self.usable_offset(now, grace)?;
+        if !frozen {
+            self.last_mapping = Some((offset, self.last?));
+        }
+        Some((offset, frozen))
+    }
+    fn playback_timing_available(&self, now: Instant, grace: Duration) -> bool {
+        if self.follow {
+            // A recent exchange can reset readiness. Only a mapping already
+            // published for this association can bridge the gap.
+            self.clock_id.is_some() && self.usable_offset(now, grace).is_some()
+        } else {
+            // Our own clock always maps. The receiver still has to follow it.
+            self.stale_for(now).is_some_and(|age| age <= grace)
         }
     }
     /// Prefer a fresh delay measurement, then follow the ongoing Sync estimates
@@ -1126,21 +1141,42 @@ impl PtpMaster {
         local_ns: u64,
         grace: Duration,
     ) -> Result<(u64, u64, bool)> {
+        self.try_timeline_frozen(host, local_ns, grace)?
+            .context("receiver clock is not ready")
+    }
+    /// A missing offset can recover. Invalid peers and mappings remain errors.
+    pub(crate) fn try_timeline_frozen(
+        &self,
+        host: IpAddr,
+        local_ns: u64,
+        grace: Duration,
+    ) -> Result<Option<(u64, u64, bool)>> {
         let mut states = self.states.lock().unwrap();
         let s = states.get_mut(&host).context("unknown timing peer")?;
         if !s.follow {
-            return Ok((self.clock_id, local_ns, false));
+            return Ok(Some((self.clock_id, local_ns, false)));
         }
-        let now = Instant::now();
-        let (offset, frozen) = s
-            .map_offset(now, grace)
-            .context("receiver clock is not ready")?;
+        let Some((offset, frozen)) = s.map_offset(Instant::now(), grace) else {
+            return Ok(None);
+        };
         let mapped = local_ns as i128 + offset.round() as i128;
-        Ok((
+        Ok(Some((
             s.clock_id.context("missing receiver clock identity")?,
             u64::try_from(mapped)?,
             frozen,
-        ))
+        )))
+    }
+    pub(crate) fn playback_timing_available(
+        &self,
+        host: IpAddr,
+        now: Instant,
+        grace: Duration,
+    ) -> bool {
+        self.states
+            .lock()
+            .unwrap()
+            .get(&host)
+            .is_some_and(|s| s.playback_timing_available(now, grace))
     }
     /// How long the peer has been silent, or `None` when it never answered.
     pub fn stale_for(&self, host: IpAddr, now: Instant) -> Option<Duration> {
@@ -1578,6 +1614,51 @@ mod tests {
         bad[4] = 1;
         assert!(!valid_packet(&bad));
         assert!(read_timestamp(&[255; 10]).is_none());
+    }
+    #[test]
+    fn playback_checks_neither_publish_nor_extend_a_receiver_mapping() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(10);
+        let mut peer = PeerState {
+            follow: true,
+            ..Default::default()
+        };
+        followed_packet(&mut peer, &announce(8, 0, 0), 0, start, 7);
+        for seq in 0..3u16 {
+            let at = start + Duration::from_millis(u64::from(seq) * 125);
+            let local = 1_000_000_000 + u64::from(seq) * 125_000_000;
+            let (sync, follow) = sync_pair(8, seq, local + 1_000_000);
+            followed_packet(&mut peer, &sync, local, at, 7);
+            followed_packet(&mut peer, &follow, local + 10_000, at, 7);
+        }
+        let last = start + Duration::from_millis(250);
+        assert!(peer.playback_timing_available(last, grace));
+        assert!(peer.last_mapping.is_none());
+        let (offset, _) = peer.map_offset(last, grace).unwrap();
+        let deadline = last + grace;
+        // A new exchange starts a fresh readiness streak. It cannot renew
+        // the mapping that was actually used to sync the receiver.
+        peer.exchanged(deadline);
+        assert!(!peer.ready(deadline));
+        assert!(peer.playback_timing_available(deadline, grace));
+        assert_eq!(peer.map_offset(deadline, grace), Some((offset, true)));
+        assert!(!peer.playback_timing_available(deadline + Duration::from_nanos(1), grace));
+
+        let mut changed = announce(8, 1, 0);
+        changed[29] ^= 1;
+        followed_packet(&mut peer, &changed, 0, deadline, 7);
+        assert!(!peer.playback_timing_available(deadline, grace));
+        assert!(peer.last_mapping.is_none());
+    }
+    #[test]
+    fn sender_playback_still_requires_a_recent_receiver_exchange() {
+        let start = Instant::now();
+        let grace = Duration::from_secs(10);
+        let mut peer = PeerState::default();
+        assert!(!peer.playback_timing_available(start, grace));
+        peer.exchanged(start);
+        assert!(peer.playback_timing_available(start + grace, grace));
+        assert!(!peer.playback_timing_available(start + grace + Duration::from_nanos(1), grace));
     }
     #[test]
     fn offset_jump_preserves_last_exchange_and_recovers_within_grace() {
