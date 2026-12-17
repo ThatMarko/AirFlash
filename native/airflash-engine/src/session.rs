@@ -1084,6 +1084,7 @@ impl Member {
         clock: &Clock,
         ntp_port: u16,
         initial_rtp: u32,
+        cancel: &Cancellation,
         emit: &dyn Fn(Json),
     ) -> Result<Self> {
         let MemberProbe {
@@ -1219,10 +1220,11 @@ impl Member {
         member.session_started = true;
         let event_port = get_port(&response, "eventPort")?;
         member.event_addr = Some(SocketAddr::new(peer.host, event_port));
-        member.events = Some(EventWorker::connect(
+        member.events = Some(EventWorker::connect_with_stop(
             SocketAddr::new(peer.host, event_port),
             &secret,
             member.health.clone(),
+            cancel.child(),
         )?);
         member.record()?;
         if let Some(id) = clock_id {
@@ -1329,7 +1331,7 @@ impl Member {
         if member.compat.uses_buffered_stream() {
             member
                 .media
-                .connect_buffered(SocketAddr::new(peer.host, data_port))?;
+                .connect_buffered_with_cancel(SocketAddr::new(peer.host, data_port), cancel)?;
         } else {
             member
                 .media
@@ -2732,6 +2734,7 @@ fn run_stream(
                 &clock,
                 ntp.port,
                 initial_rtp,
+                cancel,
                 &emit,
             ) {
                 Ok(member) => break member,

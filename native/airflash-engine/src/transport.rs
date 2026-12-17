@@ -927,7 +927,15 @@ impl MediaTransport {
         Ok(())
     }
     pub fn connect_buffered(&mut self, address: SocketAddr) -> Result<()> {
-        self.buffered = Some(crate::buffered::Sender::connect(address)?);
+        self.connect_buffered_with_cancel(address, &Cancellation::default())
+    }
+    pub(crate) fn connect_buffered_with_cancel(
+        &mut self,
+        address: SocketAddr,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        let socket = crate::rtsp::connect_socket(address, crate::rtsp::CONNECT_TIMEOUT, cancel)?;
+        self.buffered = Some(crate::buffered::Sender::from_stream(socket)?);
         self.packetizer.enable_buffered();
         Ok(())
     }
@@ -1513,6 +1521,36 @@ mod schedule_tests {
         let health = Health::default();
         assert!(health.check_control(false).is_ok());
         assert!(health.control_degraded().is_none());
+    }
+    #[test]
+    fn cancelled_setup_opens_neither_event_nor_buffered_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut media = MediaTransport::new(
+            Packetizer::new([1; 32], 7, 1000, 42),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            addr,
+        )
+        .unwrap();
+        let stop = Cancellation::default();
+        let event_stop = stop.child();
+        stop.cancel();
+        let event = EventWorker::connect_with_stop(addr, &[0; 32], Health::default(), event_stop);
+        assert!(
+            matches!(event, Err(error) if matches!(error.downcast_ref::<WireError>(), Some(WireError::Cancelled)))
+        );
+        let error = media.connect_buffered_with_cancel(addr, &stop).unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<WireError>(),
+            Some(WireError::Cancelled)
+        ));
+        assert!(media.supports_timeline_shift());
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
     #[test]
     fn only_completed_buffered_frames_refresh_media_health() {

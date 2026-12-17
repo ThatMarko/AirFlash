@@ -169,16 +169,7 @@ impl Connection {
         timeout: Duration,
         cancel: Cancellation,
     ) -> Result<Self> {
-        cancel.check()?;
-        let (sender, receiver) = mpsc::sync_channel(1);
-        thread::Builder::new()
-            .name("airplay-connect".into())
-            .spawn(move || {
-                let _ = sender.send(TcpStream::connect_timeout(&addr, timeout));
-            })
-            .context("connect helper")?;
-        let result = await_connect(&receiver, &cancel)?;
-        let socket = result.with_context(|| format!("connect {addr}"))?;
+        let socket = connect_socket(addr, timeout, &cancel)?;
         Self::from_stream(socket, cancel)
     }
     pub fn from_stream(socket: TcpStream, cancel: Cancellation) -> Result<Self> {
@@ -614,6 +605,25 @@ impl Drop for Connection {
     fn drop(&mut self) {
         let _ = self.socket.shutdown(Shutdown::Both);
     }
+}
+
+/// Share cancellation and connect deadlines with the type-103 media socket.
+pub(crate) fn connect_socket(
+    addr: SocketAddr,
+    timeout: Duration,
+    cancel: &Cancellation,
+) -> Result<TcpStream> {
+    cancel.check()?;
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("airplay-connect".into())
+        .spawn(move || {
+            let _ = sender.send(TcpStream::connect_timeout(&addr, timeout));
+        })
+        .context("connect helper")?;
+    let result = await_connect(&receiver, cancel)?;
+    cancel.check()?;
+    result.with_context(|| format!("connect {addr}"))
 }
 
 fn await_connect<T>(
