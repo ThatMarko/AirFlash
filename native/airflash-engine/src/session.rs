@@ -2210,6 +2210,34 @@ fn rtp_queue_state(members: &[Member]) -> (usize, u64) {
         })
 }
 
+fn group_ownership_uncertain(members: &[Member]) -> bool {
+    members.iter().any(|m| {
+        m.preempted
+            || m.ownership_uncertain
+            || m.preemption.session_ended()
+            || m.health.ownership_uncertain()
+    })
+}
+
+// A later worker can fail to start after the first one has reported a loss.
+// Close the group together on those exits as well as after a normal stop.
+struct GroupCleanup<'a>(&'a mut [Member]);
+
+impl Drop for GroupCleanup<'_> {
+    fn drop(&mut self) {
+        // A feedback worker can report a loss during the fade or summary.
+        // Join all of them before deciding whether the first member may close.
+        for member in self.0.iter_mut() {
+            member.feedback.take();
+        }
+        let uncertain = group_ownership_uncertain(self.0);
+        for member in self.0.iter_mut() {
+            member.preempted |= uncertain;
+            member.close();
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_packets(
     options: &ProbeOptions,
@@ -2287,6 +2315,8 @@ fn send_packets(
         telemetry.record_timeline_reset(reason);
     }
     let mut capture_baseline: Option<crate::live::CaptureMetricsReport> = None;
+    let cleanup = GroupCleanup(members);
+    let members = &mut *cleanup.0;
     for member in members.iter_mut() {
         member.start_feedback(start)?;
     }
@@ -2863,18 +2893,6 @@ fn send_packets(
         }
         Ok(StreamEnd::Finished)
     })();
-    // A single uncertain member makes group-wide cleanup unsafe. Never send an
-    // old association's TEARDOWN to the other half of a taken-over stereo pair.
-    if members.iter().any(|m| {
-        m.preempted
-            || m.ownership_uncertain
-            || m.preemption.session_ended()
-            || m.health.ownership_uncertain()
-    }) {
-        for member in members.iter_mut() {
-            member.preempted = true;
-        }
-    }
     // A stall in the last 250 ms of the session never reaches its own deadline.
     // Report what the window saw rather than dropping the stall from the summary.
     if let Some(window) = stall_drain.take() {
@@ -2887,18 +2905,24 @@ fn send_packets(
     // The drain is fallible (the final packet still goes through the packetizer),
     // but its error must not skip the end-of-session record below. Keep it and
     // return it after the summary has been emitted.
-    let drained = if outcome.is_ok() {
+    // Stop can win before the sender polls a new ownership signal. Keep the
+    // shared parsed-TEARDOWN latch authoritative even after a probe settles.
+    let can_drain = |members: &[Member]| {
+        !group_ownership_uncertain(members) && !receiver_ended.load(Ordering::Acquire)
+    };
+    let drained = if outcome.is_ok() && pending_clock_fault.is_none() {
         (|| -> Result<()> {
             if let Some(source) = &live
-                && !receiver_ended.load(Ordering::Acquire)
+                && can_drain(members)
             {
                 let render = offset_deadline(schedule.playout_deadline(), common_latency, 0)?;
                 let (fade, _) = source.silence_packet(0.0)?;
                 let mut sent = true;
-                for member in members.iter_mut() {
-                    if receiver_ended.load(Ordering::Acquire) {
+                for index in 0..members.len() {
+                    if !can_drain(members) {
                         return Ok(());
                     }
+                    let member = &mut members[index];
                     sent &= member
                         .media
                         .send(
@@ -2924,12 +2948,14 @@ fn send_packets(
                                 .max()
                                 .unwrap_or(0),
                         );
-                    while Instant::now() < until && !receiver_ended.load(Ordering::Acquire) {
-                        if members
-                            .iter_mut()
-                            .any(|m| m.media.service_buffered(Instant::now()).is_err())
-                        {
-                            break;
+                    'drain: while Instant::now() < until {
+                        for index in 0..members.len() {
+                            if !can_drain(members) {
+                                return Ok(());
+                            }
+                            if members[index].media.service_buffered(Instant::now()).is_err() {
+                                break 'drain;
+                            }
                         }
                         thread::sleep(Duration::from_millis(2));
                     }
@@ -2938,7 +2964,7 @@ fn send_packets(
                 // is a deliberate end of the timeline, not a `flush` reset: the
                 // receiver is never asked to discard queued audio, so a normal
                 // stop keeps every reset bucket at zero.
-                if !receiver_ended.load(Ordering::Acquire) {
+                if can_drain(members) {
                     emit(json!({"event":"timeline_drained","faded":sent}));
                 }
             }
@@ -3008,9 +3034,7 @@ fn send_packets(
     drop(metadata_worker);
     drop(glow_worker);
     drop(volume_workers);
-    for m in members.iter_mut() {
-        m.close();
-    }
+    drop(cleanup);
     drained?;
     outcome
 }
@@ -4269,11 +4293,45 @@ mod tests {
         verify_group_shutdown("/test-peer-end", "transport_metrics", true, false);
     }
 
+    #[test]
+    fn group_stop_skips_final_media_while_ownership_is_unsettled() {
+        use preemption::Signal;
+        for signal in [Signal::FeedbackLost, Signal::ClockLost] {
+            verify_group_stop_with("streaming", false, false, |_, health| {
+                health.preemption_signal(signal);
+            });
+        }
+    }
+
+    #[test]
+    fn group_stop_rechecks_ownership_after_final_media() {
+        verify_group_stop_with("session_summary", true, false, |_, health| {
+            health.preemption_signal(preemption::Signal::FeedbackLost);
+        });
+    }
+
     fn verify_group_shutdown(
         path: &str,
         inject_at: &str,
         expect_fade: bool,
         expect_teardown: bool,
+    ) {
+        verify_group_stop_with(inject_at, expect_fade, expect_teardown, |control, _| {
+            let mut connection = control.lock().unwrap();
+            connection.request("GET", path, &[], &[]).unwrap();
+            if path == "/test-advisory-close" {
+                // Isolate the advisory header from a separately failed
+                // feedback worker, which has its own ownership policy.
+                assert!(connection.take_close_requested());
+            }
+        });
+    }
+
+    fn verify_group_stop_with(
+        inject_at: &str,
+        expect_fade: bool,
+        expect_teardown: bool,
+        inject: impl Fn(&std::sync::Mutex<Connection>, &Health),
     ) {
         let (mut members, receivers): (Vec<_>, Vec<_>) = (0..2)
             .map(|_| {
@@ -4288,6 +4346,7 @@ mod tests {
         // Use the second association. A per-connection shutdown guard alone
         // would still send the first member a stale TEARDOWN.
         let control = members[1].conn.clone();
+        let health = members[1].health.clone();
         let cancel = Cancellation::default();
         let source = crate::live::tests::source();
         let events = std::sync::Mutex::new(Vec::new());
@@ -4307,13 +4366,7 @@ mod tests {
             None,
             &|event| {
                 if event["event"] == inject_at {
-                    let mut connection = control.lock().unwrap();
-                    connection.request("GET", path, &[], &[]).unwrap();
-                    if path == "/test-advisory-close" {
-                        // Isolate the advisory header from a separately failed
-                        // feedback worker, which has its own ownership policy.
-                        assert!(connection.take_close_requested());
-                    }
+                    inject(&control, &health);
                 }
                 if event["event"] == "streaming" {
                     cancel.cancel();
@@ -4919,7 +4972,7 @@ mod tests {
             &Cancellation::default(),
             &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits())),
             crate::volume::Control::default(),
-            None,
+            Some(&crate::live::tests::source()),
             &crate::standby::Control::default(),
             &clock,
             None,
@@ -4935,6 +4988,9 @@ mod tests {
         assert!(!members[0].ownership_uncertain);
         assert!(!members[0].health.ownership_uncertain());
         let events = events.lock().unwrap();
+        // Ownership was confirmed, but timing never recovered. The live
+        // source must not be drained on a timeline that is still paused.
+        assert!(!events.iter().any(|e| e["event"] == "timeline_drained"));
         assert!(
             events
                 .iter()
