@@ -1136,31 +1136,14 @@ impl Redactor {
         if text.is_empty() {
             return String::new();
         }
-        let trimmed = text.trim();
-        if let Ok(addr) = trimmed.parse::<std::net::SocketAddr>()
-            && let Some(key) = canonical_ip(&addr.ip().to_string())
-        {
-            return format!("{}:{}", self.pseudonym(key), addr.port());
-        }
-        let (host, port) = split_host_port(trimmed);
-        if !port.is_empty()
-            && let Some(key) = canonical_ip(host).or_else(|| canonical_hostname(host))
+        // Keep the interface scope when matching socket and bare addresses.
+        // SocketAddr::ip() would drop the scope of a link-local IPv6 address.
+        let (host, port) = split_host_port(text.trim());
+        if let Some(key) = canonical_ip(host)
+            .or_else(|| canonical_mac(host))
+            .or_else(|| canonical_hostname(host.strip_suffix('.').unwrap_or(host)))
         {
             return format!("{}{}", self.pseudonym(key), port);
-        }
-        if let Some(inner) = trimmed
-            .strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            && let Some(key) = canonical_ip(inner)
-        {
-            return self.pseudonym(key);
-        }
-        let host_text = trimmed.strip_suffix('.').unwrap_or(trimmed);
-        if let Some(key) = canonical_ip(trimmed)
-            .or_else(|| canonical_mac(trimmed))
-            .or_else(|| canonical_hostname(host_text))
-        {
-            return self.pseudonym(key);
         }
         self.pseudonym(format!("value:{text}"))
     }
@@ -1500,6 +1483,12 @@ fn split_host_port(text: &str) -> (&str, &str) {
         && !port.is_empty()
         && port.bytes().all(|byte| byte.is_ascii_digit())
     {
+        // A numeric final component of a bare IPv6 or MAC address is private.
+        if host.contains(':')
+            && (text.parse::<std::net::Ipv6Addr>().is_ok() || canonical_mac(text).is_some())
+        {
+            return (text, "");
+        }
         return (host, &text[host.len()..]);
     }
     (text, "")
@@ -2230,6 +2219,33 @@ mod tests {
             "{detail}"
         );
         assert!(detail.contains(" peer "), "{detail}");
+    }
+
+    #[test]
+    fn redaction_keeps_numeric_ipv6_tails_private_and_socket_scopes_distinct() {
+        let raw = json!({
+            "host": "2001:db8::a:1234",
+            "ip": "[2001:db8::a:1234]",
+            "message": "connect 2001:db8::a:1234 failed",
+            "members": [
+                {"host":"fe80::1%12", "address":"[fe80::1%12]:7000"},
+                {"host":"fe80::1%13", "address":"[fe80::1%13]:7000"}
+            ]
+        });
+        let safe = redact(&raw);
+        let host = safe["host"].as_str().unwrap();
+        assert!(!host.contains(':'));
+        assert_eq!(safe["ip"], host);
+        assert_eq!(safe["message"], format!("connect {host} failed"));
+        let members = safe["members"].as_array().unwrap();
+        assert_ne!(members[0]["address"], members[1]["address"]);
+        for member in members {
+            let host = member["host"].as_str().unwrap();
+            assert_eq!(member["address"], format!("{host}:7000"));
+        }
+        for private in ["2001:db8", ":1234", "fe80", "%12", "%13"] {
+            assert!(!safe.to_string().contains(private));
+        }
     }
 
     #[test]
