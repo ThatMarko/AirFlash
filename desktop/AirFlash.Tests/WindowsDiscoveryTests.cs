@@ -266,6 +266,30 @@ public sealed class WindowsDiscoveryTests
         time.Advance(TimeSpan.FromSeconds(30)); discovery.Tick(); Assert.Empty(last); Assert.Equal(1, api.Resolvers[1].Stops);
     }
     [Fact]
+    public void InterfaceChangeHidesOldQueriesBeforeNativeRetirement()
+    {
+        var api = new FakeDns();
+        using var discovery = Create(api);
+        discovery.Start();
+        api.Browsers[0].Announce(0, new DnsAnnouncement(Name, 120));
+        var active = discovery.SnapshotDiagnostics();
+        Assert.True(active.Running);
+        Assert.Equal(1, active.PendingResolves);
+        Assert.Equal(1, active.AdvertisedNames);
+        DiscoveryDiagnosticsSnapshot? duringChange = null;
+        discovery.Changed += _ => duringChange ??= discovery.SnapshotDiagnostics();
+        discovery.SetInterface("unavailable");
+
+        Assert.NotNull(duringChange);
+        Assert.True(duringChange.Epoch > active.Epoch);
+        Assert.False(duringChange.Running);
+        Assert.Null(duringChange.InterfaceAvailable);
+        Assert.Equal(0, duringChange.AdvertisedNames);
+        Assert.Equal(0, duringChange.PendingResolves);
+        Assert.Equal(active.NativeOwners, duringChange.NativeOwners);
+    }
+
+    [Fact]
     public void InterfaceAvailabilityDescribesOnlyTheCurrentLookupWhileScanning()
     {
         var api = new FakeDns(); var time = new ManualTime();

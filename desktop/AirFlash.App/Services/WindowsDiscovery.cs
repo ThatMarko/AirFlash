@@ -83,10 +83,17 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryDiag
 
     public DiscoveryDiagnosticsSnapshot SnapshotDiagnostics()
     {
-        lock (_sync) return new(_epoch, _demand, _started && !_disposed, _running is true && !_disposed,
-            _started && !_disposed ? _observedInterfaceAvailability : null,
-            _advertised.Count, _records.Count, _pending.Values.Count(owner => !owner.HasResult), _owners.Count,
-            _history.Recorded, _history.Overwritten, _history.Snapshot()) { Disposed = _disposed };
+        lock (_sync)
+        {
+            // SetInterface publishes the empty catalog before retiring the old queries.
+            // Their native owners still count, but they no longer belong to this epoch.
+            var started = _started && !_disposed;
+            var current = started && _interfaceIndex.HasValue;
+            return new(_epoch, _demand, started, IsRunningLocked(), started ? _observedInterfaceAvailability : null,
+                current ? _advertised.Count : 0, _records.Count,
+                current ? _pending.Values.Count(owner => owner.Epoch == _epoch && !owner.HasResult) : 0, _owners.Count,
+                _history.Recorded, _history.Overwritten, _history.Snapshot()) { Disposed = _disposed };
+        }
     }
 
     private void TraceLocked(DiscoveryTraceEvent kind, DiscoveryTraceReason reason = DiscoveryTraceReason.None,
@@ -586,6 +593,9 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryDiag
             ThreadPool.UnsafeQueueUserWorkItem(_ => RunNative(work), (object?)null);
     }
 
+    private bool IsRunningLocked() => !_disposed && _started && _interfaceIndex is not null
+        && _browsers.Values.Any(browser => browser.Owner is { Retired: false, StartAccepted: true } owner && owner.Epoch == _epoch);
+
     private void PublishRunning()
     {
         try
@@ -596,8 +606,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryDiag
                 lock (_sync)
                 {
                     if (_disposed && _running is not true) return;
-                    running = !_disposed && _started && _interfaceIndex is not null
-                        && _browsers.Values.Any(browser => browser.Owner is { Retired: false, StartAccepted: true });
+                    running = IsRunningLocked();
                     if (running == _running) return;
                     _running = running;
                 }
