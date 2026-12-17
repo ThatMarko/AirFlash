@@ -767,6 +767,7 @@ struct GroupPreemption {
     gateway_task: Option<GatewayProbeTask>,
     episode: AllFailedEpisode,
     launcher: GatewayLauncher,
+    actions: Vec<GroupAction>,
 }
 
 impl GroupPreemption {
@@ -787,7 +788,13 @@ impl GroupPreemption {
             gateway_task: None,
             episode: AllFailedEpisode::new(),
             launcher,
+            actions: Vec::with_capacity(receivers),
         }
+    }
+
+    fn recycle_actions(&mut self, mut actions: Vec<GroupAction>) {
+        actions.clear();
+        self.actions = actions;
     }
 
     fn is_holding(&self, index: usize) -> bool {
@@ -808,33 +815,36 @@ impl GroupPreemption {
         self.held_since = None;
     }
 
-    fn hold_actions(&self) -> Vec<GroupAction> {
-        (0..self.receivers)
-            .map(|index| {
-                if self.held[index].is_some() {
-                    GroupAction::Hold
-                } else {
-                    GroupAction::Empty {
-                        local_suspected: self.episode.suppressing,
-                    }
+    fn hold_actions(&mut self) -> Vec<GroupAction> {
+        let mut actions = std::mem::take(&mut self.actions);
+        actions.clear();
+        actions.reserve(self.receivers);
+        for index in 0..self.receivers {
+            actions.push(if self.held[index].is_some() {
+                GroupAction::Hold
+            } else {
+                GroupAction::Empty {
+                    local_suspected: self.episode.suppressing,
                 }
-            })
-            .collect()
+            });
+        }
+        actions
     }
 
     fn flush_held(&mut self, local_suspected: bool) -> Vec<GroupAction> {
         let no_round_suppressed = self.episode.suppressing;
         let held_suspected = local_suspected || no_round_suppressed;
-        let actions = self
-            .held
-            .iter_mut()
-            .map(|slot| match slot.take() {
+        let mut actions = std::mem::take(&mut self.actions);
+        actions.clear();
+        actions.reserve(self.receivers);
+        for slot in &mut self.held {
+            actions.push(match slot.take() {
                 Some(round) => GroupAction::Apply(round, held_suspected),
                 None => GroupAction::Empty {
                     local_suspected: no_round_suppressed,
                 },
-            })
-            .collect();
+            });
+        }
         self.held_since = None;
         actions
     }
@@ -3173,13 +3183,17 @@ fn send_packets(
                     prepared_rounds.push(Some(round));
                 }
             }
-            let decision = preemption_group.decide(now, &in_flight, cancel, emit);
+            let mut decision = preemption_group.decide(now, &in_flight, cancel, emit);
             if decision.suppression_ended {
                 for member in members.iter_mut() {
                     member.reset_ownership_check_deadline(now);
                 }
             }
-            for (index, (member, action)) in members.iter_mut().zip(decision.actions).enumerate() {
+            for (index, (member, action)) in members
+                .iter_mut()
+                .zip(decision.actions.drain(..))
+                .enumerate()
+            {
                 for notice in member.health.notices() {
                     emit(notice);
                 }
@@ -3242,6 +3256,7 @@ fn send_packets(
                 // the channel will refuse it forever.
                 member.poll_event_rebuild(Instant::now(), emit);
             }
+            preemption_group.recycle_actions(decision.actions);
             if let Some(timer) = ptp {
                 let now = Instant::now();
                 if clock_may_resume(timer, members, pending_clock_fault.is_some()) {
@@ -7764,6 +7779,38 @@ mod tests {
             group.episode.suppressing,
             "the ongoing episode stays active for the next full wave"
         );
+    }
+    #[test]
+    fn steady_state_decisions_reuse_the_action_buffer() {
+        let cancel = Cancellation::default();
+        let events = std::cell::RefCell::new(Vec::new());
+        let emit = |event: Json| events.borrow_mut().push(event);
+        let mut group = GroupPreemption::new(2);
+        let decision = group.decide(Instant::now(), &[false, false], &cancel, &emit);
+        assert_eq!(decision.actions.len(), 2);
+        assert!(decision.actions.iter().all(|action| matches!(
+            action,
+            GroupAction::Empty {
+                local_suspected: false
+            }
+        )));
+        let pointer = decision.actions.as_ptr();
+        let capacity = decision.actions.capacity();
+        group.recycle_actions(decision.actions);
+        let second = group.decide(Instant::now(), &[false, false], &cancel, &emit);
+        assert_eq!(second.actions.as_ptr(), pointer);
+        assert_eq!(second.actions.capacity(), capacity);
+        assert!(matches!(
+            second.actions.as_slice(),
+            [
+                GroupAction::Empty {
+                    local_suspected: false
+                },
+                GroupAction::Empty {
+                    local_suspected: false
+                }
+            ]
+        ));
     }
     #[test]
     fn a_slow_wave_flushes_partially_when_the_window_expires() {
