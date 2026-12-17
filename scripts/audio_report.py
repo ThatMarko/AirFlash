@@ -70,8 +70,14 @@ def _read_raw_codes(path: Path, sidecar: Path) -> tuple[np.ndarray, int]:
     if bits not in (16, 32):
         raise ValueError(f"only 16-bit and 32-bit taps are supported, got {bits}")
     data = path.read_bytes()
-    if len(data) % (channels * (bits // 8)):
+    frames, remainder = divmod(len(data), channels * (bits // 8))
+    if remainder:
         raise ValueError("incomplete PCM frame in raw tap")
+    # DumpWriter starts at zero and publishes its final count on drop.
+    # Older sidecars have no count. Neither can certify completeness.
+    declared = spec.get("frames", 0)
+    if type(declared) is not int or declared not in (0, frames):
+        raise ValueError(f"raw PCM frame count {frames} does not match sidecar {declared!r}")
     codes = np.frombuffer(data, dtype="<i2" if bits == 16 else "<i4")
     return codes.reshape(-1, channels), rate
 

@@ -56,6 +56,27 @@ def test_wrap_rejects_partial_stereo_frame_before_creating_wav(tmp_path):
     assert not target.exists()
 
 
+@pytest.mark.parametrize("declared", [2, 4, -1, 3.5, True])
+def test_wrap_rejects_a_mismatched_or_invalid_final_frame_count(tmp_path, declared):
+    raw = tmp_path / "tap.raw"
+    raw.write_bytes(bytes(12))
+    raw.with_suffix(".json").write_text(
+        json.dumps({"channels": 2, "rate": 44100, "bits": 16, "frames": declared})
+    )
+    with pytest.raises(ValueError, match="frame count"):
+        wrap(raw, tmp_path / "tap.wav")
+
+
+@pytest.mark.parametrize("extra", [{}, {"frames": 0}, {"frames": 3}])
+def test_wrap_accepts_legacy_in_progress_and_complete_taps(tmp_path, extra):
+    raw = tmp_path / "tap.raw"
+    raw.write_bytes(bytes(12))
+    raw.with_suffix(".json").write_text(
+        json.dumps({"channels": 2, "rate": 44100, "bits": 16, **extra})
+    )
+    assert wrap(raw, tmp_path / "tap.wav")["frames"] == 3
+
+
 def test_wrap_reproduces_the_raw_tap(tmp_path):
     rate, frames = 44100, 1024
     codes = ((np.arange(frames * 2) * 37) % 40000 - 20000).astype("<i2")
