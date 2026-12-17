@@ -393,12 +393,17 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         await _settingsGate.WaitAsync();
         try
         {
-            if (_closing || _resetting || IsStopping || request != Session.CaptureAutomaticRequest()) return;
+            if (_closing || _resetting || IsStopping) return;
+            if (request != Session.CaptureAutomaticRequest() && Session.Snapshot.State != PlaybackState.Pairing) return;
             string? next;
             try { next = await _audio.GetDefaultEndpointIdAsync(); }
             catch when (_closing || _resetting || request != Session.CaptureAutomaticRequest()) { return; }
-            if (_closing || _resetting || IsStopping) return;
-            if (await Session.TryHandleDefaultEndpointAsync(request, next != _defaultEndpoint))
+            if (_closing || _resetting || IsStopping || Session.NeedsCleanup) return;
+            // Pair has not opened loopback capture yet. An observation finishing now
+            // establishes its initial default, even if the lookup began before Pair.
+            // Once capture starts, only the current owner can consume a change.
+            if (Session.Snapshot.State == PlaybackState.Pairing
+                || await Session.TryHandleDefaultEndpointAsync(request, next != _defaultEndpoint))
                 _defaultEndpoint = next;
         }
         catch (Exception error) { ShowError(error); }
