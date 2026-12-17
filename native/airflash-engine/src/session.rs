@@ -4269,11 +4269,45 @@ mod tests {
         verify_group_shutdown("/test-peer-end", "transport_metrics", true, false);
     }
 
+    #[test]
+    fn group_stop_skips_final_media_while_ownership_is_unsettled() {
+        use preemption::Signal;
+        for signal in [Signal::FeedbackLost, Signal::ClockLost] {
+            verify_group_stop_with("streaming", false, false, |_, health| {
+                health.preemption_signal(signal);
+            });
+        }
+    }
+
+    #[test]
+    fn group_stop_rechecks_ownership_after_final_media() {
+        verify_group_stop_with("session_summary", true, false, |_, health| {
+            health.preemption_signal(preemption::Signal::FeedbackLost);
+        });
+    }
+
     fn verify_group_shutdown(
         path: &str,
         inject_at: &str,
         expect_fade: bool,
         expect_teardown: bool,
+    ) {
+        verify_group_stop_with(inject_at, expect_fade, expect_teardown, |control, _| {
+            let mut connection = control.lock().unwrap();
+            connection.request("GET", path, &[], &[]).unwrap();
+            if path == "/test-advisory-close" {
+                // Isolate the advisory header from a separately failed
+                // feedback worker, which has its own ownership policy.
+                assert!(connection.take_close_requested());
+            }
+        });
+    }
+
+    fn verify_group_stop_with(
+        inject_at: &str,
+        expect_fade: bool,
+        expect_teardown: bool,
+        inject: impl Fn(&std::sync::Mutex<Connection>, &Health),
     ) {
         let (mut members, receivers): (Vec<_>, Vec<_>) = (0..2)
             .map(|_| {
@@ -4288,6 +4322,7 @@ mod tests {
         // Use the second association. A per-connection shutdown guard alone
         // would still send the first member a stale TEARDOWN.
         let control = members[1].conn.clone();
+        let health = members[1].health.clone();
         let cancel = Cancellation::default();
         let source = crate::live::tests::source();
         let events = std::sync::Mutex::new(Vec::new());
@@ -4307,13 +4342,7 @@ mod tests {
             None,
             &|event| {
                 if event["event"] == inject_at {
-                    let mut connection = control.lock().unwrap();
-                    connection.request("GET", path, &[], &[]).unwrap();
-                    if path == "/test-advisory-close" {
-                        // Isolate the advisory header from a separately failed
-                        // feedback worker, which has its own ownership policy.
-                        assert!(connection.take_close_requested());
-                    }
+                    inject(&control, &health);
                 }
                 if event["event"] == "streaming" {
                     cancel.cancel();
@@ -4919,7 +4948,7 @@ mod tests {
             &Cancellation::default(),
             &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits())),
             crate::volume::Control::default(),
-            None,
+            Some(&crate::live::tests::source()),
             &crate::standby::Control::default(),
             &clock,
             None,
@@ -4935,6 +4964,9 @@ mod tests {
         assert!(!members[0].ownership_uncertain);
         assert!(!members[0].health.ownership_uncertain());
         let events = events.lock().unwrap();
+        // Ownership was confirmed, but timing never recovered. The live
+        // source must not be drained on a timeline that is still paused.
+        assert!(!events.iter().any(|e| e["event"] == "timeline_drained"));
         assert!(
             events
                 .iter()
