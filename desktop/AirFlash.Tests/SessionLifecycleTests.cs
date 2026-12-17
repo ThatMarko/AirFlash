@@ -1205,6 +1205,117 @@ public sealed class SessionLifecycleTests
         else Assert.Equal("synthetic-capture-endpoint", start.Text("capture_endpoint"));
     }
 
+    private sealed class VolumeReplyClock : ManualDeadlineClock
+    {
+        private readonly Channel<bool> _armed = Channel.CreateUnbounded<bool>();
+        public Task WaitForReplyTimerAsync() => _armed.Reader.ReadAsync().AsTask().WaitAsync(Deadline);
+        public void SendEdit() => WakeAfter(TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(200), allowOtherTimers: true);
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == TimeSpan.FromSeconds(3)) _armed.Writer.TryWrite(true);
+            return timer;
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MemberVolumeFollowsTheSameTransportAcrossAnIdentityChange(bool beforeSend)
+    {
+        var (receiver, settings) = SoftwareGroup();
+        var connection = new Connection();
+        var clock = new VolumeReplyClock();
+        await using var controller = TestSessionController.Create(new Factory(connection), new Audio(), timing: Timing, clock: clock);
+        await StartStreamingAsync(controller, connection, receiver, settings);
+        const string host = "192.0.2.10";
+        connection.Emit(new { @event = "device_volume", host, volume = 40, sequence = 0, status = "confirmed", available = true });
+        await SnapshotAsync(controller, s => s.MemberVolumes?.GetValueOrDefault("a")?.Actual == 40);
+        var edit = controller.SetDeviceVolumeAsync("a", 55);
+        async Task SendAsync()
+        {
+            clock.SendEdit();
+            await clock.WaitForReplyTimerAsync();
+        }
+        if (!beforeSend) await SendAsync();
+        var renamed = receiver with { Members = [receiver.Members[0] with { Id = "new-a" }, receiver.Members[1]] };
+        await controller.RefreshReceiverAsync(renamed, controller.Snapshot, new Dictionary<string, string> { ["a"] = "new-a" });
+        Assert.False(controller.Snapshot.MemberVolumes!.ContainsKey("a"));
+        Assert.Equal(55, controller.Snapshot.MemberVolumes["new-a"].Target);
+        if (beforeSend) await SendAsync();
+        var command = Assert.Single(connection.Commands, c => c.Name == "set_device_volume");
+        Assert.Equal(host, command.Parameters.Text("host"));
+        var sequence = command.Parameters.Integer("sequence");
+        connection.Emit(new { @event = "device_volume", host, volume = 55, sequence, status = "confirmed", available = true });
+        await edit.WaitAsync(Deadline);
+        Assert.Equal(55, controller.Snapshot.MemberVolumes!["new-a"].Actual);
+        Assert.True(controller.Snapshot.MemberVolumes["new-a"].Available);
+        Assert.Null(controller.Snapshot.MemberVolumes["new-a"].Target);
+    }
+
+    [Theory]
+    [InlineData("confirmed")]
+    [InlineData("timeout")]
+    [InlineData("stop")]
+    [InlineData("superseded")]
+    public async Task MemberVolumeWaitsForItsOwnTerminalReplyOrDeadline(string outcome)
+    {
+        var (receiver, settings) = SoftwareGroup();
+        var connection = new Connection();
+        var clock = new VolumeReplyClock();
+        await using var controller = TestSessionController.Create(new Factory(connection), new Audio(), timing: Timing, clock: clock);
+        await StartStreamingAsync(controller, connection, receiver, settings);
+        void Emit(string host, int volume, long sequence, string status) =>
+            connection.Emit(new { @event = "device_volume", host, volume, sequence, status, available = true });
+        const string left = "192.0.2.10", right = "192.0.2.11";
+        Emit(left, 40, 0, "confirmed");
+        await SnapshotAsync(controller, snapshot => snapshot.MemberVolumes?.GetValueOrDefault("a")?.Actual == 40);
+        var edit = controller.SetDeviceVolumeAsync("a", 55);
+        clock.SendEdit();
+        await connection.VolumeSent.Task.WaitAsync(Deadline);
+        var command = connection.Commands.Single(c => c.Name == "set_device_volume");
+        var sequence = command.Parameters.Integer("sequence")!.Value;
+        await clock.WaitForReplyTimerAsync();
+        Emit(left, 12, sequence - 1, "confirmed");
+        Emit(right, 85, 0, "confirmed");
+        Emit(left, 44, sequence, "pending");
+        var pending = await SnapshotAsync(controller, s => s.MemberVolumes?.GetValueOrDefault("a")?.Actual == 44);
+        Assert.Equal(85, pending.MemberVolumes!["b"].Actual);
+        Assert.Equal(55, pending.MemberVolumes["a"].Target);
+        Assert.False(edit.IsCompleted);
+
+        if (outcome == "superseded")
+        {
+            var newer = controller.SetDeviceVolumeAsync("a", 66);
+            await edit.WaitAsync(Deadline);
+            clock.SendEdit();
+            await clock.WaitForReplyTimerAsync();
+            var next = connection.Commands.Last(c => c.Name == "set_device_volume").Parameters.Integer("sequence")!.Value;
+            Assert.True(next > sequence);
+            Emit(left, 55, sequence, "confirmed");
+            Emit(right, 86, 0, "confirmed");
+            await SnapshotAsync(controller, s => s.MemberVolumes?.GetValueOrDefault("b")?.Actual == 86);
+            Assert.Equal(66, controller.Snapshot.MemberVolumes!["a"].Target);
+            Assert.False(newer.IsCompleted);
+            Emit(left, 66, next, "confirmed");
+            await newer.WaitAsync(Deadline);
+            Assert.Equal(66, controller.Snapshot.MemberVolumes!["a"].Actual);
+            return;
+        }
+        if (outcome == "stop") await controller.StopAsync().WaitAsync(Deadline);
+        else if (outcome == "timeout") clock.WakeAfter(TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(3), allowOtherTimers: true);
+        else Emit(left, 55, sequence, "confirmed");
+        await edit.WaitAsync(Deadline);
+        if (outcome == "stop") Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        else
+        {
+            var state = controller.Snapshot.MemberVolumes!["a"];
+            Assert.Null(state.Target);
+            Assert.Equal(outcome == "confirmed" ? "confirmed" : "unconfirmed", state.Status);
+            Assert.Equal(outcome == "confirmed" ? 55 : 44, state.Actual);
+        }
+    }
+
     [Fact]
     public async Task AutomaticSoftwareSessionRetainsProfilesAndMemberControlsAcrossPassiveMigrationAndRetry()
     {

@@ -2862,7 +2862,8 @@ public sealed class SessionTests
         var factory = new FakeFactory(connection);
         var (receiver, settings) = SoftwareGroup();
         // This quiet fake stays connected until the group is removed.
-        await using var controller = TestSessionController.Create(factory, new FakeAudio(), clock: new ManualDeadlineClock());
+        var clock = new ManualDeadlineClock();
+        await using var controller = TestSessionController.Create(factory, new FakeAudio(), clock: clock);
         var volumeSent = new TaskCompletionSource<EngineCommand>(TaskCreationOptions.RunContinuationsAsynchronously);
         connection.CommandSent = command => { if (command.Command == "set_device_volume") volumeSent.TrySetResult(command); };
         var edit = Task.CompletedTask;
@@ -2878,6 +2879,7 @@ public sealed class SessionTests
             Assert.False(initial.DeviceVolume!.Available);
 
             edit = controller.SetDeviceVolumeAsync("b", 55);
+            clock.WakeAfter(TimeSpan.FromMilliseconds(200), TimeSpan.FromMilliseconds(200), allowOtherTimers: true);
             var command = await volumeSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.Equal("127.0.0.2", command.Parameters.Text("host"));
             Assert.Equal(55, command.Parameters.Number("volume"));

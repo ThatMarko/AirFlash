@@ -320,6 +320,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private DeviceVolumeState _deviceVolume = new();
     private readonly Dictionary<string, DeviceVolumeState> _memberVolumes = [];
     private readonly Dictionary<string, string> _memberHosts = [];
+    // Keys are live transport scopes. Catalog IDs can change during a write.
+    private readonly Dictionary<string, TaskCompletionSource> _memberVolumeReplies = [];
     private long _volumeSequence;
     private CancellationTokenSource? _volumeEdit;
     public async Task SetDeviceVolumeAsync(string receiverId, int value)
@@ -415,28 +417,53 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private async Task SetMemberVolumeAsync(string memberId, int value)
     {
         long epoch, sequence; string host, session; IEngineConnection connection; CancellationToken token;
+        var reply = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_sync)
         {
             if (_passiveDisposed || _lifetime is null || _receiver?.IsSoftwareGroup != true || _snapshot.State is not (PlaybackState.Streaming or PlaybackState.Standby) || !_memberVolumes.TryGetValue(memberId, out var state) || !state.Available || !_memberHosts.TryGetValue(memberId, out host!) || _connection is null || _sessionId is null) return;
             epoch = _generation; sequence = ++_volumeSequence; connection = _connection; session = _sessionId; token = _lifetime.Token;
+            if (_memberVolumeReplies.Remove(host, out var previous)) previous.TrySetResult();
+            _memberVolumeReplies.Add(host, reply);
             _memberVolumes[memberId] = state.Begin(Math.Clamp(value, 0, 100), sequence);
         }
-        PublishCurrent(epoch);
+        // Called under _sync. A retry can reuse the desktop generation.
+        string? CurrentMember()
+        {
+            if (epoch != _generation || !ReferenceEquals(_connection, connection) || _sessionId != session
+                || _memberVolumeReplies.GetValueOrDefault(host) != reply) return null;
+            var id = _memberHosts.FirstOrDefault(p => p.Value == host).Key;
+            return id is not null && _memberVolumes.GetValueOrDefault(id)?.Sequence == sequence ? id : null;
+        }
         try
         {
-            await Task.Delay(200, token).ConfigureAwait(false);
-            lock (_sync) { if (epoch != _generation || _memberVolumes.GetValueOrDefault(memberId)?.Sequence != sequence) return; }
+            PublishCurrent(epoch);
+            await Task.Delay(TimeSpan.FromMilliseconds(200), _clock, token).ConfigureAwait(false);
+            lock (_sync) { if (CurrentMember() is null) return; }
             await connection.SendAsync(session, "set_device_volume", new { host, volume = Math.Clamp(value, 0, 100), sequence }, token).ConfigureAwait(false);
-            await Task.Delay(TimeSpan.FromSeconds(3), token).ConfigureAwait(false);
-            lock (_sync) { if (epoch != _generation || _memberVolumes.GetValueOrDefault(memberId)?.Sequence != sequence || _memberVolumes[memberId].Target is null) return; _memberVolumes[memberId] = _memberVolumes[memberId].Timeout(); }
+            try { await reply.Task.WaitAsync(TimeSpan.FromSeconds(3), _clock, token).ConfigureAwait(false); return; }
+            catch (TimeoutException) { }
+            lock (_sync)
+            {
+                if (CurrentMember() is not { } id || _memberVolumes[id].Target is null) return;
+                _memberVolumes[id] = _memberVolumes[id].Timeout();
+            }
             PublishCurrent(epoch);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException)
         {
             log?.Invoke($"Member volume command failed: {error.Message}");
-            lock (_sync) { if (epoch != _generation || !_memberVolumes.TryGetValue(memberId, out var state) || state.Sequence != sequence) return; _memberVolumes[memberId] = state.Timeout() with { Available = false }; }
+            lock (_sync)
+            {
+                if (CurrentMember() is not { } id) return;
+                _memberVolumes[id] = _memberVolumes[id].Timeout() with { Available = false };
+            }
             PublishCurrent(epoch);
+        }
+        finally
+        {
+            lock (_sync)
+                if (_memberVolumeReplies.GetValueOrDefault(host) == reply) _memberVolumeReplies.Remove(host);
         }
     }
     private readonly Dictionary<string, EngineNotice> _warnings = [];
@@ -915,7 +942,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             var old = previous.Peers.FirstOrDefault(m => m.Address == member.Address && m.Port == member.Port);
             if (old is null || old.Id == member.Id) continue;
             if (_memberHosts.Remove(old.Id, out var host)) _memberHosts[member.Id] = host;
-            if (_memberVolumes.Remove(old.Id, out var state)) _memberVolumes[member.Id] = state.Target is null ? state : state.Timeout();
+            if (_memberVolumes.Remove(old.Id, out var state)) _memberVolumes[member.Id] = state;
         }
     }
     // Browsing describes a future connection. It cannot reconfigure a working transport.
@@ -1622,8 +1649,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         {
                             var scope = item.Text("volume_scope");
                             if (string.IsNullOrEmpty(scope)) scope = item.Text("host");
-                            lock (_sync) { if (epoch != _generation) continue; var id = _memberHosts.FirstOrDefault(p => p.Value == scope).Key; if (id is not null) _memberVolumes[id] = (_memberVolumes.GetValueOrDefault(id) ?? new()).Receive(item); }
-                            PublishCurrent(epoch);
+                            TaskCompletionSource? reply = null;
+                            lock (_sync)
+                            {
+                                if (epoch != _generation || _sessionId != session) continue;
+                                var id = _memberHosts.FirstOrDefault(p => p.Value == scope).Key;
+                                if (id is null) continue;
+                                var previous = _memberVolumes.GetValueOrDefault(id) ?? new();
+                                var current = _memberVolumes[id] = previous.Receive(item);
+                                if (previous.Target is not null && current.Target is null)
+                                    _memberVolumeReplies.Remove(scope, out reply);
+                            }
+                            try { PublishCurrent(epoch); }
+                            finally { reply?.TrySetResult(); }
                         }
                         else if (kind == "device_volume" && AcceptsVolumeReads() && item.Text("host") == volumeHost)
                         {
@@ -1986,6 +2024,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         lock (_sync)
         {
             if (!ReferenceEquals(_connection, connection)) return;
+            foreach (var reply in _memberVolumeReplies.Values) reply.TrySetResult();
+            _memberVolumeReplies.Clear();
             _connection = null;
             _sessionId = null;
             _startSent = false;

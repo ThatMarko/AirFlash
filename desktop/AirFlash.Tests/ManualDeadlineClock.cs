@@ -24,14 +24,14 @@ internal class ManualDeadlineClock : TimeProvider
             _timers.Add(timer); timer.Change(dueTime, period); return timer;
         }
     }
-    public void WakeAfter(TimeSpan elapsed, TimeSpan? expectedDue = null)
+    public void WakeAfter(TimeSpan elapsed, TimeSpan? expectedDue = null, bool allowOtherTimers = false)
     {
         ManualTimer timer;
         lock (_gate)
         {
             Interlocked.Add(ref _ticks, elapsed.Ticks);
             _utc += elapsed;
-            timer = Assert.Single(_timers, t => t.Armed);
+            timer = Assert.Single(_timers, t => t.Armed && (!allowOtherTimers || t.DueTime == expectedDue));
             if (expectedDue is { } due) Assert.Equal(due, timer.DueTime);
             timer.Armed = false;
         }
