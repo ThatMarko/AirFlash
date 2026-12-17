@@ -77,8 +77,8 @@ function Stop-OwnedDiagnosticProcessTree([Diagnostics.Process]$Process, [int]$Wa
             $killer = New-Object Diagnostics.Process
             $killer.StartInfo = $startInfo
             if ($killer.Start()) {
-                $null = $killer.StandardOutput.ReadToEndAsync()
-                $null = $killer.StandardError.ReadToEndAsync()
+                $null = $killer.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+                $null = $killer.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
                 $taskKillBudget = [int][Math]::Max([long]0, [long]$WaitMilliseconds - $fallbackReserve - $clock.ElapsedMilliseconds)
                 if ($taskKillBudget -gt 0 -and $killer.WaitForExit($taskKillBudget)) {
                     try { $taskKillExitCode = $killer.ExitCode } catch { $taskKillExitCode = $null }
@@ -126,39 +126,106 @@ $report = [ordered]@{
 }
 $rawOutput = Join-Path $directory 'compat.raw'
 $rawTrace = Join-Path $directory 'host.raw'
-$process = New-Object Diagnostics.Process
-$process.StartInfo = New-Object Diagnostics.ProcessStartInfo
-$process.StartInfo.FileName = $exe
-$process.StartInfo.Arguments = '--compat-check --output "' + $rawOutput + '"'
-$process.StartInfo.UseShellExecute = $false
-$process.StartInfo.CreateNoWindow = $true
-$process.StartInfo.RedirectStandardOutput = $true
-$process.StartInfo.RedirectStandardError = $true
-# Some launchers inherit both Path and PATH. Framework's lazy StringDictionary
-# initialization throws on these Windows-equivalent names, leaving it partial.
-try { $childEnvironment = $process.StartInfo.get_EnvironmentVariables() }
-catch {
-    if ($_.Exception.InnerException -isnot [ArgumentException]) { throw }
-    $childEnvironment = $process.StartInfo.get_EnvironmentVariables()
-    $childEnvironment.Clear()
-    foreach ($entry in [Environment]::GetEnvironmentVariables().GetEnumerator()) {
-        $childEnvironment[$entry.Key] = $entry.Value
+# Process.Start in Windows PowerShell passes inheritable handles even when
+# stdout and stderr are redirected. A surviving grandchild can then hold the
+# caller's pipes open past the timeout. The compatibility host uses files only.
+function Start-DiagnosticHost {
+    if (-not ('AirFlash.DiagnosticHost' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+namespace AirFlash {
+    public sealed class DiagnosticHost : IDisposable {
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfo {
+            public int Size;
+            public IntPtr Reserved, Desktop, Title;
+            public int X, Y, Width, Height, Columns, Rows, Fill, Flags;
+            public short ShowWindow, ReservedLength;
+            public IntPtr ReservedData, Input, Output, Error;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInfo {
+            public IntPtr Process, Thread;
+            public int Id, ThreadId;
+        }
+        [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+        private static extern bool CreateProcess(string application, StringBuilder command,
+            IntPtr processSecurity, IntPtr threadSecurity, bool inheritHandles, uint flags,
+            string environment, string directory, ref StartupInfo startup, out ProcessInfo result);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern uint WaitForSingleObject(SafeWaitHandle process, uint milliseconds);
+        [DllImport("kernel32.dll", SetLastError=true)]
+        private static extern bool GetExitCodeProcess(SafeWaitHandle process, out int code);
+        [DllImport("kernel32.dll")]
+        private static extern bool CloseHandle(IntPtr handle);
+
+        private readonly SafeWaitHandle handle;
+        public readonly int Id;
+        public DiagnosticHost(string exe, string output, string trace) {
+            var variables = new SortedDictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            foreach (DictionaryEntry item in Environment.GetEnvironmentVariables())
+                variables[(string)item.Key] = (string)item.Value;
+            foreach (var prefix in new[] { "DOTNET_HOST_TRACE", "COREHOST_TRACE" }) {
+                variables[prefix] = "1";
+                variables[prefix + "FILE"] = trace;
+                variables[prefix + "_VERBOSITY"] = "4";
+            }
+            var block = new StringBuilder();
+            foreach (var item in variables)
+                block.Append(item.Key).Append('=').Append(item.Value).Append('\0');
+            var startup = new StartupInfo { Size = Marshal.SizeOf(typeof(StartupInfo)) };
+            var command = new StringBuilder("\"" + exe + "\" --compat-check --output \"" + output + "\"");
+            ProcessInfo info;
+            const uint NoWindow = 0x08000000, UnicodeEnvironment = 0x400;
+            if (!CreateProcess(exe, command, IntPtr.Zero, IntPtr.Zero, false,
+                    NoWindow | UnicodeEnvironment, block.Append('\0').ToString(), null, ref startup, out info))
+                throw new Win32Exception(Marshal.GetLastWin32Error());
+            CloseHandle(info.Thread);
+            handle = new SafeWaitHandle(info.Process, true);
+            Id = info.Id;
+        }
+        public bool WaitForExit(uint milliseconds) {
+            switch (WaitForSingleObject(handle, milliseconds)) {
+                case 0: return true;
+                case 258: return false;
+                default: throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
+        }
+        public int ExitCode {
+            get {
+                int code;
+                if (!GetExitCodeProcess(handle, out code)) throw new Win32Exception(Marshal.GetLastWin32Error());
+                return code;
+            }
+        }
+        public void Dispose() { handle.Dispose(); }
     }
 }
-$childEnvironment['DOTNET_HOST_TRACE'] = '1'
-$childEnvironment['DOTNET_HOST_TRACEFILE'] = $rawTrace
-$childEnvironment['DOTNET_HOST_TRACE_VERBOSITY'] = '4'
-$childEnvironment['COREHOST_TRACE'] = '1'
-$childEnvironment['COREHOST_TRACEFILE'] = $rawTrace
-$childEnvironment['COREHOST_TRACE_VERBOSITY'] = '4'
+'@
+    }
+    return [AirFlash.DiagnosticHost]::new($exe, $rawOutput, $rawTrace)
+}
+$process = $null
 try {
-    if (-not $process.Start()) { throw 'Process.Start returned false.' }
-    $null = $process.StandardOutput.ReadToEndAsync()
-    $null = $process.StandardError.ReadToEndAsync()
+    $process = Start-DiagnosticHost
     if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
         $report.launch = @{ timed_out = $true; timeout_seconds = $TimeoutSeconds }
         # Only this owned diagnostic process and its owned engine may be terminated.
-        $termination = Stop-OwnedDiagnosticProcessTree -Process $process -TaskKillPath $TaskKillPath
+        try {
+            # Keep the original handle open throughout cleanup to prevent PID reuse.
+            $target = [Diagnostics.Process]::GetProcessById($process.Id)
+            try { $termination = Stop-OwnedDiagnosticProcessTree -Process $target -TaskKillPath $TaskKillPath }
+            finally { $target.Dispose() }
+        } catch {
+            $termination = if ($process.WaitForExit(0)) { 'HostOnlyTerminated' } else { 'Failed' }
+        }
         if ($termination -eq 'TreeTerminated') {
             $report.launch['terminated'] = $true
             $report.launch['termination'] = 'tree'
@@ -178,7 +245,7 @@ try {
     while ($launchError.InnerException) { $launchError = $launchError.InnerException }
     $report.launch = @{ error = (Protect-Text $launchError.Message); hresult = ('0x{0:X8}' -f $launchError.HResult) }
     if ($launchError -is [ComponentModel.Win32Exception]) { $report.launch.win32_error = $launchError.NativeErrorCode }
-} finally { $process.Dispose() }
+} finally { if ($process) { $process.Dispose() } }
 try {
     if (Test-Path -LiteralPath $rawOutput) {
         $text = Read-Bounded $rawOutput

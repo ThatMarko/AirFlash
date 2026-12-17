@@ -22,12 +22,27 @@ using System.Threading;
 
 public static class Program
 {
-    public static int Main()
+    public static int Main(string[] args)
     {
         string pidFile = Environment.GetEnvironmentVariable("AIRFLASH_SYNTHETIC_PID_FILE");
+        if (String.IsNullOrEmpty(pidFile))
+        {
+            if (args.Length != 3 || args[0] != "--compat-check" || args[1] != "--output") return 11;
+            string trace = Environment.GetEnvironmentVariable("DOTNET_HOST_TRACEFILE");
+            if (trace != Environment.GetEnvironmentVariable("COREHOST_TRACEFILE")) return 12;
+            if (Environment.GetEnvironmentVariable("AIRFLASH_FIXTURE_VALUE") != "café") return 13;
+            File.WriteAllText(trace, "synthetic trace");
+            File.WriteAllText(args[2], "{\"ok\":true}");
+            return 17;
+        }
+        if (args.Length == 1 && args[0] == "--child")
+        {
+            Thread.Sleep(60000);
+            return 0;
+        }
         ProcessStartInfo startInfo = new ProcessStartInfo();
-        startInfo.FileName = "cmd.exe";
-        startInfo.Arguments = "/c ping -n 60 127.0.0.1 > nul";
+        startInfo.FileName = typeof(Program).Assembly.Location;
+        startInfo.Arguments = "--child";
         startInfo.UseShellExecute = false;
         startInfo.CreateNoWindow = true;
         using (Process child = Process.Start(startInfo))
@@ -328,6 +343,29 @@ def test_redaction_preserves_json_and_removes_sensitive_labels(tmp_path):
     assert result["pin"] == result["private_key"] == result["password"] == "[redacted]"
     assert result["path"] == "[user-path]"
     assert result["clean"] == "startup failed"
+
+
+def test_quick_host_preserves_exit_code_unicode_environment_and_quoted_paths(tmp_path):
+    root = tmp_path / "fixture with spaces"
+    root.mkdir()
+    exe = _build_synthetic_diagnostic(root)
+    run = subprocess.run(
+        [POWERSHELL, "-NoProfile", "-NonInteractive", "-Command", COLLECTOR_HARNESS],
+        env={
+            **fixture_environment(root),
+            "AIRFLASH_DIAGNOSTIC_MODE": "collect",
+            "AIRFLASH_DIAGNOSTIC_EXECUTABLE": str(exe),
+            "AIRFLASH_SYNTHETIC_PID_FILE": "",
+            "AIRFLASH_FIXTURE_VALUE": "café",
+        },
+        capture_output=True,
+        timeout=20,
+    )
+    assert run.returncode == 0, run.stderr.decode(errors="replace")
+    with zipfile.ZipFile(next(root.glob("AirFlash-diagnostics-*.zip"))) as archive:
+        assert json.loads(archive.read("report.json"))["launch"]["exit_code"] == 17
+        assert json.loads(archive.read("compatibility.json")) == {"ok": True}
+        assert archive.read("host-trace.txt") == b"synthetic trace"
 
 
 def test_timeout_terminates_owned_process_tree_and_writes_bounded_report(tmp_path):
