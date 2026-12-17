@@ -29,7 +29,10 @@ internal static class UiDiscoveryNotices
         void Tick(int seconds) { clock.Advance(seconds); discovery.Tick(); }
         Task Drain() => dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle).Task;
         static ServiceRecord Record(string name) => new(name, Type,
-            name == First ? "192.0.2.1" : "192.0.2.2", 7000, new Dictionary<string, string>());
+            name == First ? "192.0.2.1" : "192.0.2.2", 7000, new Dictionary<string, string>
+            {
+                ["deviceid"] = name == First ? "001122334455" : "66778899aabb"
+            });
 
         discovery.Start();
         dns.Browse(0, [new(First, 300), new(Other, 300)]);
@@ -87,6 +90,26 @@ internal static class UiDiscoveryNotices
         await Drain();
         if (app.HasNotice || app.Notice.Length != 0) throw new InvalidOperationException("A fresh lookup did not retire the earlier retry.");
         checks.Add("a fresh lookup after restart can clear the warning while an older queued success cannot");
+
+        dns.Browse(0, [new(Other, 300)]);
+        dns.Resolve[Other](0, Record(Other));
+        await Drain();
+        var active = app.AllReceivers.Single(r => r.DeviceId == "001122334455");
+        await app.Session.StartAsync(active, app.Settings);
+        await Until(() => app.Snapshot.State == PlaybackState.Streaming);
+        var previous = failures.Count;
+        Tick(20);
+        dns.Resolve[Other](5, null);
+        await Drain();
+        if (failures.Count != previous + 1 || app.HasNotice || app.ErrorDetails.Length != 0)
+            throw new InvalidOperationException("An unrelated retry changed playback details or lost its text event.");
+        checks.Add("an unrelated lookup failure during playback still reaches text observers without replacing playback details");
+
+        Tick(5);
+        await Drain();
+        if (!app.HasNotice || app.Notice != failures.Last() || !app.Notice.Contains(First))
+            throw new InvalidOperationException("The active receiver timeout was hidden.");
+        checks.Add("the active receiver timeout remains visible while streaming");
     }
 
     private sealed class Clock : TimeProvider

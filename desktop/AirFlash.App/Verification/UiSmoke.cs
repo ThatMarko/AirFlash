@@ -660,7 +660,7 @@ internal static class UiSmoke
     }
 
     private static async Task Pump() { await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); await Task.Delay(70); }
-    private static async Task Until(Func<bool> predicate)
+    internal static async Task Until(Func<bool> predicate)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
         while (!predicate()) await Task.Delay(20, limit.Token);

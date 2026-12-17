@@ -63,6 +63,19 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
             && _advertised.TryGetValue(lookup.Name, out var ad) && ad.Expires > Now && ad.LastToken == lookup.Token;
     }
 
+    internal ServiceRecord? CurrentRecord(Lookup lookup)
+    {
+        lock (_sync)
+        {
+            // A cached row can survive a browse restart. It cannot identify
+            // the failing service until this browse has resolved it too.
+            return IsCurrent(lookup) && _records.TryGetValue(lookup.Name, out var cached)
+                && cached.Epoch == lookup.Epoch && cached.Expires > Now
+                && cached.Record.ServiceType.Equals(lookup.Type, StringComparison.OrdinalIgnoreCase)
+                ? cached.Record : null;
+        }
+    }
+
     internal WindowsDiscovery(IDnsServiceApi dns, TimeProvider clock,
         Func<IReadOnlyList<DiscoveryAdapter>> adapters, Action<string> log,
         bool enableInfrastructure = false, DiscoveryPolicy? policy = null, Func<bool>? dnsAvailable = null, bool queueNative = false)
@@ -414,7 +427,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
                     work.Logs.Add("Discovery resolved: " + Describe(record));
                     work.Publish = true;
                 }
-                _records[owner.Name] = new(record, advertisement.Expires);
+                _records[owner.Name] = new(record, advertisement.Expires, owner.Epoch);
                 work.Resolution = owner.Attempt;
             }
         }
@@ -762,7 +775,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService
         public int Failures { get; set; }
         public long LastToken { get; set; }
     }
-    private sealed record CachedRecord(ServiceRecord Record, TimeSpan Expires);
+    private sealed record CachedRecord(ServiceRecord Record, TimeSpan Expires, long Epoch);
     private sealed class Browser(string type)
     {
         public string Type { get; } = type;
