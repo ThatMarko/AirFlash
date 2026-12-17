@@ -16,7 +16,7 @@ internal interface INativeDnsCalls
     void FreeRecords(IntPtr records);
 }
 
-internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsServiceApi
+internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null, TimeProvider? clock = null) : IDnsServiceApi
 {
     internal const int OwnerLimit = 128;
     private const uint RequestPending = 9506, Cancelled = 1223;
@@ -66,7 +66,7 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
             var token = DnsServiceOwnership.Acquire();
             try
             {
-                var operation = new Operation(token, name, type, index, _calls, browse, resolve);
+                var operation = new Operation(token, name, type, index, _calls, clock ?? TimeProvider.System, browse, resolve);
                 Owners[operation.Token] = operation;
                 return operation;
             }
@@ -110,6 +110,8 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
         private readonly object _gate = new();
         private readonly INativeDnsCalls _calls;
         private readonly string _type;
+        private readonly TimeProvider _clock;
+        private readonly long _origin;
         private Action<uint, IReadOnlyList<DnsAnnouncement>>? _browse;
         private Action<uint, ServiceRecord?>? _resolve;
         private IntPtr _name, _request, _cancel;
@@ -131,9 +133,10 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
         public event Action<string>? CancellationFailed;
         public event Action<string>? CallbackFailed;
 
-        public Operation(long token, string name, string type, uint index, INativeDnsCalls calls,
+        public Operation(long token, string name, string type, uint index, INativeDnsCalls calls, TimeProvider clock,
             Action<uint, IReadOnlyList<DnsAnnouncement>>? browse, Action<uint, ServiceRecord?>? resolve)
         {
+            _clock = clock; _origin = clock.GetTimestamp();
             Token = token; Name = name; _type = type; _calls = calls; _browse = browse; _resolve = resolve; IsResolve = resolve is not null;
             try
             {
@@ -397,12 +400,12 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
                         if (owner is null) continue;
                         if (ttl == 0)
                         {
-                            frame.Addresses.Add(new(owner.Canonical, null));
+                            frame.Addresses.Add(new(owner.Canonical, null, ttl));
                             continue;
                         }
                         var bytes = new byte[4];
                         Marshal.Copy(IntPtr.Add(item, 32), bytes, 0, bytes.Length);
-                        frame.Addresses.Add(new(owner.Canonical, new IPAddress(bytes).ToString()));
+                        frame.Addresses.Add(new(owner.Canonical, new IPAddress(bytes).ToString(), ttl));
                         continue;
                     }
                     case 12:
@@ -420,7 +423,7 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
                         var owner = ReadName(Marshal.ReadIntPtr(item, 8));
                         if (owner is null) continue;
                         if (!TryReadTxt(item, dataLength, out var txt)) continue;
-                        frame.Txts.Add(new(owner.Canonical, ttl == 0 ? null : txt));
+                        frame.Txts.Add(new(owner.Canonical, ttl == 0 ? null : txt, ttl));
                         continue;
                     }
                     case 33:
@@ -434,7 +437,7 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
                         var weight = unchecked((ushort)Marshal.ReadInt16(item, 42));
                         var port = unchecked((ushort)Marshal.ReadInt16(item, 44));
                         if (port == 0) continue;
-                        frame.Srvs.Add(new(owner.Canonical, target.Canonical, priority, weight, port, ttl == 0));
+                        frame.Srvs.Add(new(owner.Canonical, target.Canonical, priority, weight, port, ttl));
                         continue;
                     }
                 }
@@ -516,25 +519,49 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
             return true;
         }
 
+        private void ExpireBrowseComponents(TimeSpan now)
+        {
+            // The coordinator also expires published records on its maintenance
+            // tick. Prune before every merge so a later PTR cannot resurrect
+            // expired components or let abandoned names exhaust the cache.
+            foreach (var (name, state) in _browseInstances)
+            {
+                if (state.AdvertisementExpires <= now)
+                {
+                    state.AdvertisedName = null;
+                    state.LastResolved = null;
+                }
+                if (state.Srv is { } srv && srv.Expires <= now) SetInstanceSrv(name, state, null);
+                if (state.TxtExpires <= now) state.Txt = null;
+                if (state.AdvertisedName is null && state.Srv is null && state.Txt is null)
+                    _browseInstances.Remove(name);
+            }
+            foreach (var (target, address) in _browseAddresses)
+                if (address.Expires <= now) _browseAddresses.Remove(target);
+        }
+
         private IReadOnlyList<DnsAnnouncement> MergeBrowseFrame(DnsBrowseFrame frame)
         {
+            var now = _clock.GetElapsedTime(_origin);
+            TimeSpan Expires(uint ttl) => now + TimeSpan.FromSeconds(Math.Min(ttl, 86400u));
+            ExpireBrowseComponents(now);
             var affected = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var group in frame.Srvs.GroupBy(entry => entry.Owner, StringComparer.OrdinalIgnoreCase))
             {
                 DnsSrvEntry? best = null;
                 foreach (var entry in group)
                 {
-                    if (entry.Delete) continue;
+                    if (entry.Ttl == 0) continue;
                     if (best is null || RankSrv(entry, best) < 0) best = entry;
                 }
                 if (best is not null)
                 {
                     var state = GetOrAddInstance(group.Key, null);
                     if (state is null) continue;
-                    SetInstanceSrv(group.Key, state, new BrowseSrv(best.CanonicalTarget, best.Port));
+                    SetInstanceSrv(group.Key, state, new BrowseSrv(best.CanonicalTarget, best.Port, Expires(best.Ttl)));
                     affected.Add(group.Key);
                 }
-                else if (group.Any(entry => entry.Delete) && _browseInstances.TryGetValue(group.Key, out var cleared))
+                else if (group.Any(entry => entry.Ttl == 0) && _browseInstances.TryGetValue(group.Key, out var cleared))
                 {
                     SetInstanceSrv(group.Key, cleared, null);
                     affected.Add(group.Key);
@@ -552,21 +579,15 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
                 var state = GetOrAddInstance(entry.Owner, null);
                 if (state is null) continue;
                 state.Txt = entry.Txt;
+                state.TxtExpires = Expires(entry.Ttl);
                 affected.Add(entry.Owner);
             }
             foreach (var group in frame.Addresses.GroupBy(entry => entry.Owner, StringComparer.OrdinalIgnoreCase))
             {
-                string? address = null;
-                foreach (var entry in group)
-                {
-                    if (entry.Address is null) continue;
-                    address = entry.Address;
-                    break;
-                }
-                if (address is not null)
+                if (group.FirstOrDefault(entry => entry.Address is not null) is { Address: { } address } selected)
                 {
                     if (_browseAddresses.ContainsKey(group.Key) || _browseAddresses.Count < DnsBrowseLimits.MaximumBrowseAddresses)
-                        _browseAddresses[group.Key] = new BrowseAddress(address);
+                        _browseAddresses[group.Key] = new BrowseAddress(address, Expires(selected.Ttl));
                 }
                 else _browseAddresses.Remove(group.Key);
                 if (_targetInstances.TryGetValue(group.Key, out var owners))
@@ -589,16 +610,25 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
                     continue;
                 }
                 var state = GetOrAddInstance(canonical, ptr.Name);
-                if (state is not null) state.AdvertisedName = ptr.Name;
-                var record = state is null ? null : TrySynthesize(state, ptr.Name);
-                if (state is not null) state.LastResolved = record;
-                results.Add(new DnsAnnouncement(ptr.Name, ptr.Ttl, record));
+                if (state is null)
+                {
+                    results.Add(new DnsAnnouncement(ptr.Name, ptr.Ttl));
+                    continue;
+                }
+                state.AdvertisedName = ptr.Name;
+                state.AdvertisementExpires = Expires(ptr.Ttl);
+                state.LastResolved = TrySynthesize(state, ptr.Name, out var expires);
+                state.LastExpires = expires;
+                results.Add(new DnsAnnouncement(ptr.Name, ptr.Ttl, state.LastResolved)
+                {
+                    RecordLifetime = state.LastResolved is null ? null : expires - now
+                });
             }
             foreach (var owner in affected.OrderBy(key => key, StringComparer.Ordinal))
             {
                 if (ptrInstances.Contains(owner)) continue;
                 if (!_browseInstances.TryGetValue(owner, out var state) || state.AdvertisedName is null) continue;
-                var record = TrySynthesize(state, state.AdvertisedName);
+                var record = TrySynthesize(state, state.AdvertisedName, out var expires);
                 if (record is null)
                 {
                     if (state.LastResolved is null) continue;
@@ -606,9 +636,13 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
                     results.Add(new DnsAnnouncement(state.AdvertisedName, 0, null, AdvertisementUpdate: false));
                     continue;
                 }
-                if (RecordsEqual(record, state.LastResolved)) continue;
+                if (state.LastExpires == expires && RecordsEqual(record, state.LastResolved)) continue;
                 state.LastResolved = record;
-                results.Add(new DnsAnnouncement(state.AdvertisedName, 0, record, AdvertisementUpdate: false));
+                state.LastExpires = expires;
+                results.Add(new DnsAnnouncement(state.AdvertisedName, 0, record, AdvertisementUpdate: false)
+                {
+                    RecordLifetime = expires - now
+                });
             }
             return results;
         }
@@ -659,10 +693,13 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
             _browseAddresses.Clear();
         }
 
-        private ServiceRecord? TrySynthesize(BrowseInstanceState state, string instanceName)
+        private ServiceRecord? TrySynthesize(BrowseInstanceState state, string instanceName, out TimeSpan expires)
         {
+            expires = default;
             if (state.Srv is not { } srv || state.Txt is not { } txt) return null;
             if (!_browseAddresses.TryGetValue(srv.CanonicalTarget, out var address)) return null;
+            expires = srv.Expires < state.TxtExpires ? srv.Expires : state.TxtExpires;
+            if (address.Expires < expires) expires = address.Expires;
             return new ServiceRecord(instanceName, _type, address.Address, srv.Port, txt);
         }
 
@@ -678,9 +715,9 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
 
         private sealed record DnsName(string Original, string Canonical);
         private sealed record DnsPtrEntry(string Name, uint Ttl);
-        private sealed record DnsSrvEntry(string Owner, string CanonicalTarget, ushort Priority, ushort Weight, ushort Port, bool Delete);
-        private sealed record DnsTxtEntry(string Owner, IReadOnlyDictionary<string, string>? Txt);
-        private sealed record DnsAddressEntry(string Owner, string? Address);
+        private sealed record DnsSrvEntry(string Owner, string CanonicalTarget, ushort Priority, ushort Weight, ushort Port, uint Ttl);
+        private sealed record DnsTxtEntry(string Owner, IReadOnlyDictionary<string, string>? Txt, uint Ttl);
+        private sealed record DnsAddressEntry(string Owner, string? Address, uint Ttl);
         private sealed class DnsBrowseFrame
         {
             public List<DnsPtrEntry> Ptrs { get; } = [];
@@ -691,12 +728,15 @@ internal sealed class NativeDnsServiceApi(INativeDnsCalls? calls = null) : IDnsS
         private sealed class BrowseInstanceState(string? advertisedName)
         {
             public string? AdvertisedName { get; set; } = advertisedName;
+            public TimeSpan AdvertisementExpires { get; set; }
+            public TimeSpan TxtExpires { get; set; }
+            public TimeSpan LastExpires { get; set; }
             public BrowseSrv? Srv { get; set; }
             public IReadOnlyDictionary<string, string>? Txt { get; set; }
             public ServiceRecord? LastResolved { get; set; }
         }
-        private sealed record BrowseSrv(string CanonicalTarget, ushort Port);
-        private sealed record BrowseAddress(string Address);
+        private sealed record BrowseSrv(string CanonicalTarget, ushort Port, TimeSpan Expires);
+        private sealed record BrowseAddress(string Address, TimeSpan Expires);
 
         private void ExitCallback()
         {

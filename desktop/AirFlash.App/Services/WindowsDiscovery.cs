@@ -216,8 +216,13 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             _observedInterfaceAvailability = error is null ? index.HasValue : null;
             RetireQueriesLocked(work);
             // Cached entries remain visible on resume until advertised again.
+            var grace = Now + TimeSpan.FromSeconds(10);
             foreach (var name in _records.Keys.ToArray())
-                _records[name] = _records[name] with { Expires = Now + TimeSpan.FromSeconds(10), ResumeGrace = true };
+            {
+                var cached = _records[name];
+                var expiry = cached.FromBrowse && cached.Expires < grace ? cached.Expires : grace;
+                _records[name] = cached with { Expires = expiry, ResumeGrace = true };
+            }
             TraceLocked(DiscoveryTraceEvent.Restarted, reason);
             foreach (var browser in _browsers.Values)
             {
@@ -334,7 +339,6 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                     Deadline = now + _policy.ResolveTimeout,
                     ResolveSequence = ++_resolveSequence
                 };
-                advertisement.LastToken = operation.Token;
                 advertisement.LastResolveSequence = owner.ResolveSequence;
                 RegisterLocked(owner); _pending[advertisement.Name] = owner; work.Starts.Add(owner); _capacityReported = false;
                 advertisement.ConcurrencyDeferredSince = null; _concurrencyReported = false;
@@ -414,7 +418,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                             continue;
                         }
                         if (!string.Equals(announcement.Name, resolution.Instance, StringComparison.Ordinal)) continue;
-                        ApplyBrowseResolutionLocked(owner, announcement.Name, resolution, now, work);
+                        ApplyBrowseResolutionLocked(owner, announcement.Name, resolution, announcement.RecordLifetime, now, work);
                         continue;
                     }
                     if (announcement.Ttl == 0) { RemoveAdvertisementLocked(announcement.Name, work, DiscoveryTraceReason.PtrGoodbye); continue; }
@@ -426,7 +430,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                         _advertised[announcement.Name] = advertised;
                         TraceLocked(DiscoveryTraceEvent.AdvertisementAdded, name: announcement.Name, type: owner.Type, ttl: Math.Min(announcement.Ttl, 86400u));
                     }
-                    if (_records.TryGetValue(announcement.Name, out var cached))
+                    if (_records.TryGetValue(announcement.Name, out var cached) && !cached.FromBrowse)
                     {
                         _records[announcement.Name] = cached with { Expires = advertised.Expires, ResumeGrace = false };
                         if (cached.ResumeGrace)
@@ -434,12 +438,10 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                                 type: owner.Type, ttl: Math.Min(announcement.Ttl, 86400u));
                     }
                     if (announcement.Record is { } record)
-                    {
-                        if (IsUsableResolvedRecord(announcement.Name, owner.Type, record))
-                            ApplyBrowseResolutionLocked(owner, announcement.Name, record, now, work);
-                        else advertised.BrowseResolved = false;
-                    }
-                    else advertised.BrowseResolved = false;
+                        ApplyBrowseResolutionLocked(owner, announcement.Name, record, announcement.RecordLifetime, now, work);
+                    else if (advertised.BrowseResolved)
+                        // A component can be withdrawn in the same frame as a renewed PTR.
+                        InvalidateBrowseResolutionLocked(owner, announcement.Name, now, work);
                 }
                 ScheduleLocked(now, work);
             }
@@ -494,20 +496,27 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         if (!_advertised.TryGetValue(name, out var advertisement)
             || !advertisement.Type.Equals(browseOwner.Type, StringComparison.OrdinalIgnoreCase)
             || advertisement.Expires <= now) return;
+        // A helper may have supplied a newer result since the last browse frame.
+        if (!_records.TryGetValue(name, out var cached) || !cached.FromBrowse) return;
         advertisement.BrowseResolved = false;
         advertisement.NextAttempt = now;
         if (RemoveRecordLocked(name, DiscoveryTraceReason.ResolveFailed)) work.Publish = true;
     }
 
-    private void ApplyBrowseResolutionLocked(Owner browseOwner, string name, ServiceRecord record, TimeSpan now, Work work)
+    private void ApplyBrowseResolutionLocked(Owner browseOwner, string name, ServiceRecord record, TimeSpan? lifetime, TimeSpan now, Work work)
     {
         if (_disposed || browseOwner.Retired || browseOwner.Epoch != _epoch) return;
         if (!_advertised.TryGetValue(name, out var advertisement)
             || !advertisement.Type.Equals(browseOwner.Type, StringComparison.OrdinalIgnoreCase)
             || advertisement.Expires <= now) return;
-        if (!IsUsableResolvedRecord(name, advertisement.Type, record)) return;
+        if (!IsUsableResolvedRecord(name, advertisement.Type, record) || lifetime <= TimeSpan.Zero)
+        {
+            InvalidateBrowseResolutionLocked(browseOwner, name, now, work);
+            return;
+        }
+        var expires = lifetime is { } ttl && ttl < advertisement.Expires - now ? now + ttl : advertisement.Expires;
         advertisement.Failures = 0;
-        advertisement.NextAttempt = now + _policy.RefreshInterval;
+        advertisement.NextAttempt = expires < now + _policy.RefreshInterval ? expires : now + _policy.RefreshInterval;
         advertisement.BrowseResolved = true;
         if (_pending.TryGetValue(name, out var pending))
         {
@@ -521,7 +530,7 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
             work.Logs.Add("Discovery resolved: " + Describe(record));
             work.Publish = true;
         }
-        _records[name] = new CachedRecord(record, advertisement.Expires, sequence);
+        _records[name] = new CachedRecord(record, expires, sequence, FromBrowse: true);
         TraceLocked(DiscoveryTraceEvent.ResolveSucceeded, record: record);
         work.Resolutions.Add(new DiscoveryResolveAttempt(name, advertisement.Type, _epoch, sequence));
     }
@@ -816,7 +825,8 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
                         if (_disposed || (owner?.Epoch ?? adapterEpoch) is { } epoch && epoch != _epoch) return false;
                         if (owner is null) return true;
                         return owner.Resolve
-                            ? _advertised.TryGetValue(owner.Name, out var ad) && ad.Expires > Now && ad.LastToken == owner.Operation.Token
+                            // Browse data can supersede a failed helper without creating another helper token.
+                            ? IsCurrentLocked(ResolveAttempt(owner))
                             : _browsers[owner.Type].LastToken == owner.Operation.Token;
                     }
                 }
@@ -948,13 +958,12 @@ public sealed partial class WindowsDiscovery : IDiscoveryService, IDiscoveryNoti
         public string Type { get; } = type;
         public TimeSpan Expires { get; set; } = expires;
         public TimeSpan NextAttempt { get; set; } = nextAttempt;
-        public long LastToken { get; set; }
         public long LastResolveSequence { get; set; }
         public TimeSpan? ConcurrencyDeferredSince { get; set; }
         public bool BrowseResolved { get; set; }
         public int Failures { get; set; }
     }
-    private sealed record CachedRecord(ServiceRecord Record, TimeSpan Expires, long ResolveSequence, bool ResumeGrace = false);
+    private sealed record CachedRecord(ServiceRecord Record, TimeSpan Expires, long ResolveSequence, bool ResumeGrace = false, bool FromBrowse = false);
     private sealed class Browser(string type)
     {
         public long LastToken { get; set; }

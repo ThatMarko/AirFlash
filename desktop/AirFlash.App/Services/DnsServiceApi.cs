@@ -11,7 +11,12 @@ internal sealed record DnsAnnouncement(
     string Name,
     uint Ttl,
     ServiceRecord? Record = null,
-    bool AdvertisementUpdate = true);
+    bool AdvertisementUpdate = true)
+{
+    // Remaining lifetime of the shortest SRV, TXT or A record at synthesis.
+    // This bounds only the resolved data and never extends the PTR.
+    public TimeSpan? RecordLifetime { get; init; }
+}
 internal static class DnsBrowseLimits
 {
     internal const int MaximumNameCodeUnits = 1024;

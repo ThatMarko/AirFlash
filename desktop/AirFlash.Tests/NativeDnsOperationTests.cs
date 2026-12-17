@@ -1348,6 +1348,105 @@ public sealed class NativeDnsOperationTests
         before.AssertRestored(released: 1);
     }
 
+    [Theory]
+    [InlineData("srv")]
+    [InlineData("txt")]
+    [InlineData("address")]
+    public void PtrRefreshCannotExtendComponentLifetimeOrSuppressHelperAfterExpiry(string component)
+    {
+        const string instance = "Гостиная._airplay._tcp.local";
+        using var calls = new FakeNativeCalls();
+        var clock = new ManualDeadlineClock();
+        var api = new TrackingDnsApi(new NativeDnsServiceApi(calls, clock));
+        using var discovery = new WindowsDiscovery(api, clock, () => [], _ => { });
+        IReadOnlyList<Receiver> last = [];
+        discovery.Changed += receivers => last = receivers;
+        discovery.Start();
+        var browser = api.Operations.Single(query => query.Name == Type);
+        void Publish(Action<FakeNativeCalls.RecordList> build) =>
+            NativeDnsServiceApi.DispatchBrowse(0, new(browser.Token), calls.Records(build), calls);
+
+        Publish(list => list.Ptr(instance, 120)
+            .Srv(instance, "speaker.local.", 7000, ttl: component == "srv" ? 3u : 120u)
+            .Txt(instance, ["deviceid=synthetic-device"], ttl: component == "txt" ? 3u : 120u)
+            .A("speaker.local.", [192, 0, 2, 10], ttl: component == "address" ? 3u : 120u));
+        Assert.Single(last);
+        clock.Advance(2);
+        clock.ShiftUtc(TimeSpan.FromDays(1));
+        Publish(list => list.Ptr(instance, 120));
+        discovery.Tick();
+        Assert.Single(last);
+        Assert.Equal(0, discovery.Snapshot.PendingResolves);
+
+        clock.Advance(1);
+        discovery.Tick();
+        Assert.Empty(last);
+        Assert.Equal(1, discovery.Snapshot.AdvertisedNames);
+        Assert.Equal(1, discovery.Snapshot.PendingResolves);
+        Publish(list => list.Ptr(instance, 120));
+        Assert.Empty(last);
+        Assert.Equal(1, discovery.Snapshot.PendingResolves);
+        Assert.Equal(instance, Assert.Single(api.Operations, query => query.IsResolve).Name);
+        Assert.Equal(3, calls.FreeRecordCalls);
+    }
+
+    [Fact]
+    public void RenewingUnchangedAddressUpdatesLifetimeWithoutExtendingPtr()
+    {
+        using var calls = new FakeNativeCalls();
+        var clock = new ManualDeadlineClock();
+        var events = new List<DnsAnnouncement>();
+        var operation = new NativeDnsServiceApi(calls, clock).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.Start();
+        void Publish(Action<FakeNativeCalls.RecordList> build) =>
+            NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), calls.Records(build), calls);
+        Publish(list => list.Ptr(Name, 5)
+            .Srv(Name, "speaker.local.", 7000, ttl: 10)
+            .Txt(Name, ["deviceid=synthetic-device"])
+            .A("speaker.local.", [192, 0, 2, 10], ttl: 3));
+        Assert.Equal(TimeSpan.FromSeconds(3), Assert.Single(events).RecordLifetime);
+        events.Clear();
+
+        clock.Advance(2);
+        Publish(list => list.A("speaker.local.", [192, 0, 2, 10], ttl: 120));
+        var renewal = Assert.Single(events);
+        Assert.False(renewal.AdvertisementUpdate);
+        Assert.Equal(0u, renewal.Ttl);
+        Assert.Equal(TimeSpan.FromSeconds(8), renewal.RecordLifetime);
+        events.Clear();
+        clock.Advance(3);
+        Publish(list => list.A("speaker.local.", [192, 0, 2, 11]));
+        Assert.Empty(events);
+        Assert.Equal(3, calls.FreeRecordCalls);
+    }
+
+    [Fact]
+    public void ExpiredUnadvertisedMetadataReleasesSpaceForNewInstancesAndTargets()
+    {
+        using var calls = new FakeNativeCalls();
+        var clock = new ManualDeadlineClock();
+        var events = new List<DnsAnnouncement>();
+        var operation = new NativeDnsServiceApi(calls, clock).CreateBrowse(Type, 17, (_, records) => events.AddRange(records));
+        operation.Start();
+        void Publish(Action<FakeNativeCalls.RecordList> build) =>
+            NativeDnsServiceApi.DispatchBrowse(0, new(operation.Token), calls.Records(build), calls);
+        Publish(list =>
+        {
+            for (var i = 0; i < DnsBrowseLimits.MaximumBrowseInstances; i++)
+                list.Srv($"old-{i}.{Type}", $"old-{i}.local.", 7000, ttl: 1);
+            for (var i = 0; i < DnsBrowseLimits.MaximumBrowseAddresses; i++)
+                list.A($"old-{i}.local.", [192, 0, 2, 10], ttl: 1);
+        });
+        Assert.Empty(events);
+        clock.Advance(1);
+        Publish(list => list.Ptr(Name, 120)
+            .Srv(Name, "new.local.", 7000)
+            .Txt(Name, ["deviceid=synthetic-device"])
+            .A("new.local.", [192, 0, 2, 11]));
+        Assert.Equal("192.0.2.11", Assert.Single(events).Record?.Address);
+        Assert.Equal(2, calls.FreeRecordCalls);
+    }
+
     [Fact]
     public void BrowseMetadataOnlyWithdrawalEmitsResolutionInvalidationWithoutPtr()
     {

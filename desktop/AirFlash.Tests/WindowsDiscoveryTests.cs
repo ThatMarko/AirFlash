@@ -462,6 +462,54 @@ public sealed class WindowsDiscoveryTests
     }
 
     [Fact]
+    public void PtrRefreshWithoutWithdrawnDataStartsHelperAndLateInvalidationPreservesNewerHelperResult()
+    {
+        var api = new FakeDns();
+        using var discovery = Create(api);
+        IReadOnlyList<Receiver> last = [];
+        discovery.Changed += items => last = items;
+        discovery.Start();
+        var browser = api.Browsers[0];
+        browser.Announce(0, new DnsAnnouncement(UnicodeName, 120, RecordFor(UnicodeName)));
+        Assert.Single(last);
+        browser.Announce(0, new DnsAnnouncement(UnicodeName, 120));
+        Assert.Empty(last);
+        Assert.Equal(1, discovery.Snapshot.AdvertisedNames);
+        var resolver = Assert.Single(api.Resolvers);
+        resolver.Resolve(0, RecordFor(UnicodeName, "192.0.2.20"));
+        Assert.Equal("192.0.2.20", Assert.Single(last).Address);
+        browser.Announce(0, new DnsAnnouncement(UnicodeName, 0, null, AdvertisementUpdate: false));
+        Assert.Equal("192.0.2.20", Assert.Single(last).Address);
+        Assert.Single(api.Resolvers);
+    }
+
+    [Fact]
+    public void ReentrantBrowseResolutionSupersedesFailedHelperForRemainingObservers()
+    {
+        var api = new FakeDns();
+        using var discovery = Create(api);
+        var initialFailures = 0;
+        var obsoleteFailures = 0;
+        var recovered = 0;
+        discovery.Failed += _ =>
+        {
+            initialFailures++;
+            api.Browsers[0].Announce(0, new DnsAnnouncement(UnicodeName, 0,
+                RecordFor(UnicodeName), AdvertisementUpdate: false));
+        };
+        discovery.Failed += _ => obsoleteFailures++;
+        discovery.FailureReported += _ => obsoleteFailures++;
+        discovery.ResolveSucceeded += _ => recovered++;
+        discovery.Start();
+        api.Browsers[0].Announce(0, new DnsAnnouncement(UnicodeName, 120));
+        Assert.Single(api.Resolvers).Resolve(5, null);
+        Assert.Equal(1, initialFailures);
+        Assert.Equal(1, recovered);
+        Assert.Equal(1, discovery.Snapshot.CachedRecords);
+        Assert.Equal(0, obsoleteFailures);
+    }
+
+    [Fact]
     public void BrowseRecordRetiresPendingHelperAndRejectsLateResult()
     {
         var time = new ManualDeadlineClock();
