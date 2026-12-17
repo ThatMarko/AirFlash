@@ -401,6 +401,36 @@ mod tests {
     }
 
     #[test]
+    fn progress_stops_at_the_known_duration() {
+        let mut now = sample();
+        now.duration_ms = 1_000;
+        now.position_ms = 950;
+        assert_eq!(
+            now.progress_body(100_000, 44_100, 100),
+            "progress: 55900/100000/100000\r\n"
+        );
+
+        now.playing = false;
+        now.position_ms = 1_500;
+        let start = 10u32.wrapping_sub(48_000);
+        assert_eq!(
+            now.progress_body(10, 48_000, 0),
+            format!("progress: {start}/10/10\r\n")
+        );
+    }
+
+    #[test]
+    fn unknown_duration_keeps_the_elapsed_position() {
+        let mut now = sample();
+        now.duration_ms = 0;
+        now.position_ms = 1_000;
+        assert_eq!(
+            now.progress_body(72_000, 48_000, 500),
+            "progress: 0/72000/72000\r\n"
+        );
+    }
+
+    #[test]
     fn control_keeps_the_newest_sequence() {
         let control = Control::default();
         control.set(2, sample());
@@ -408,7 +438,9 @@ mod tests {
         assert_eq!(control.latest().unwrap().0, 2);
         assert_eq!(control.latest().unwrap().1.title, "Title");
         control.set(3, NowPlaying::default());
+        control.set(1, sample());
         assert_eq!(control.latest().unwrap().0, 3);
+        assert!(control.latest().unwrap().1.is_empty());
     }
 
     #[test]
@@ -579,14 +611,18 @@ mod tests {
     }
 
     fn metadata_peer() -> (Worker, Arc<Mutex<Connection>>, Connection) {
+        let control = Control::default();
+        control.set(1, sample());
+        metadata_peer_with(control)
+    }
+
+    fn metadata_peer_with(control: Control) -> (Worker, Arc<Mutex<Connection>>, Connection) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let connection = Arc::new(Mutex::new(
             Connection::connect(listener.local_addr().unwrap(), Cancellation::default()).unwrap(),
         ));
         let (socket, _) = listener.accept().unwrap();
         let receiver = Connection::from_stream(socket, Cancellation::default()).unwrap();
-        let control = Control::default();
-        control.set(1, sample());
         let worker = Worker::start(
             vec![Peer {
                 host: "127.0.0.1".into(),
@@ -614,6 +650,39 @@ mod tests {
         let seq = &request.headers["cseq"];
         let response = format!("RTSP/1.0 {status}\r\nCSeq: {seq}\r\nContent-Length: 0\r\n\r\n");
         receiver.write(response.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn empty_updates_send_nothing_and_the_same_track_can_resume() {
+        let control = Control::default();
+        control.set(1, sample());
+        let (worker, _connection, mut receiver) = metadata_peer_with(control.clone());
+        let progress = read_request(&mut receiver);
+        assert!(progress.body.starts_with(b"progress: "));
+        reply(&mut receiver, &progress, "200 OK");
+        let tags = read_request(&mut receiver);
+        assert_eq!(tags.body, dmap_tags(&sample()));
+        reply(&mut receiver, &tags, "200 OK");
+        let event = worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(event["tags_updated"], true);
+
+        for sequence in [2, 3] {
+            control.set(sequence, NowPlaying::default());
+            assert!(
+                receiver
+                    .read_for(Duration::from_millis(250), None)
+                    .unwrap()
+                    .is_none(),
+                "an empty update must leave the receiver display alone"
+            );
+            assert!(worker.events.try_recv().is_err());
+        }
+        control.set(4, sample());
+        let resumed = read_request(&mut receiver);
+        assert!(resumed.body.starts_with(b"progress: "));
+        reply(&mut receiver, &resumed, "200 OK");
+        let event = worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(event["tags_updated"], false);
     }
 
     #[test]
