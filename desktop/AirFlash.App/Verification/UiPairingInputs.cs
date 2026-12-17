@@ -98,7 +98,7 @@ internal static class UiPairingInputs
         InputMode input = InputMode.Assigned, string? inserted = null, bool password = false)
     {
         var factory = new PairingFactory();
-        await using var controller = new SessionController(factory, new UiSmoke.MockAudio());
+        await using var controller = new SessionController(factory, new UiSmoke.MockAudio(), sessionRecords: _ => { });
         var owner = Owner();
         owner.Show();
         var handled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
