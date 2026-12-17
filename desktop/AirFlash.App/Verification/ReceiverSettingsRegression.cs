@@ -341,14 +341,17 @@ internal static class ReceiverSettingsRegression
         try
         {
             vm.Draft.MasterVolume = 77;
+            vm.Draft.LatencyMode = "custom";
             vm.SelectedPage = SettingsViewModel.StreamingPage;
             await Drain();
             var latency = Descendants(window.PageContainer).OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == L.Get("Custom latency"));
             Check(!latency.IsLoaded, "freshly added page control is validated before Loaded", checks);
             var latencyBinding = BindingOperations.GetBindingExpression(latency, TextBox.TextProperty);
-            Check(latencyBinding?.Status == BindingStatus.Active && ReferenceEquals(latencyBinding.DataItem, vm)
+            Check(latency.IsEnabled && latencyBinding?.Status == BindingStatus.Active && ReferenceEquals(latencyBinding.DataItem, vm)
                 && latency.Text == vm.Draft.CustomBufferMs.ToString(),
                 "the production latency binding has transferred its initial value before Loaded", checks);
+            Check(vm.OkCommand.CanExecute(null) && vm.ApplyCommand.CanExecute(null),
+                "valid custom latency allows both commands before the edit", checks);
             var logicalHost = new LogicalOnlyHost();
             var logicalTarget = new TextBox();
             logicalHost.AddLogical(logicalTarget);
