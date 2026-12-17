@@ -474,12 +474,15 @@ impl Loopback {
             if frame.left.abs().max(frame.right.abs()) > 0.004 {
                 marker.get_or_insert(frame.qpc);
             }
-            let age = now.saturating_sub(frame.qpc) as f64 / 1e6;
-            s.metrics.max_queue_age_ms = s.metrics.max_queue_age_ms.max(age);
-            if s.ages.len() == 4000 {
-                s.ages.pop_front();
+            // Only frames taken from the queue have a capture timestamp.
+            if !missing {
+                let age = now.saturating_sub(frame.qpc) as f64 / 1e6;
+                s.metrics.max_queue_age_ms = s.metrics.max_queue_age_ms.max(age);
+                if s.ages.len() == 4000 {
+                    s.ages.pop_front();
+                }
+                s.ages.push_back(age);
             }
-            s.ages.push_back(age);
             // A 16-bit capture that was neither resampled, re-gained nor
             // equalised is already on the 16-bit grid: dithering it again only
             // adds noise, so the codes go through untouched.
@@ -523,13 +526,17 @@ impl Loopback {
         s.boundary_pending = true;
         s.metrics.last_discontinuity = Some("scheduler_recovery".into());
     }
-    /// Age of the oldest queued capture frame: how stale the audio about to be
-    /// sent already is. Feeds the `capture_age` telemetry histogram.
+    /// Age of the oldest queued capture frame in milliseconds, or zero for an
+    /// empty queue.
     pub fn sample_age_ms(&self) -> f64 {
+        self.queued_capture_age_ms().unwrap_or(0.0)
+    }
+
+    /// An empty queue has no observation for the sender's capture age histogram.
+    pub(crate) fn queued_capture_age_ms(&self) -> Option<f64> {
         let s = self.state.lock().unwrap();
-        s.frames
-            .front()
-            .map_or(0.0, |f| qpc_ns().saturating_sub(f.qpc) as f64 / 1e6)
+        let frame = s.frames.front()?;
+        Some(qpc_ns().saturating_sub(frame.qpc) as f64 / 1e6)
     }
     /// `(queued, capacity)` in source frames.
     pub fn depth(&self) -> (usize, usize) {
@@ -2189,6 +2196,53 @@ pub(crate) mod tests {
             assert_eq!(state.ages.iter().copied().collect::<Vec<_>>(), ages);
             assert_eq!(serde_json::to_value(&state.metrics).unwrap(), stored);
         }
+    }
+    #[test]
+    fn capture_age_ignores_padding_and_scheduled_silence() {
+        for rate in [44100, 48000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            source.packet(0.1).unwrap();
+            assert_eq!(source.metrics().capture_to_send_p95_ms, None);
+
+            // Genuine captured digital silence still has a capture timestamp.
+            enqueue(&source, 3, 0.0);
+            source.silence_packet(0.1).unwrap();
+            assert_eq!(source.depth().0, 3);
+            assert_eq!(source.metrics().capture_to_send_p95_ms, None);
+
+            source.packet(0.1).unwrap();
+            assert_eq!(source.state.lock().unwrap().ages.len(), 3);
+            let captured = source.capture_metrics_report();
+            assert!(captured.metrics.capture_to_send_p95_ms.is_some());
+            assert_eq!(captured.padding.padded_frames, (2 * FRAMES - 3) as u64);
+            assert_eq!(captured.padding.fully_padded_packets, 1);
+
+            // More than 4,000 synthetic frames must not evict real observations.
+            for _ in 0..12 {
+                source.silence_packet(0.1).unwrap();
+            }
+            assert_eq!(source.state.lock().unwrap().ages.len(), 3);
+            assert_eq!(
+                source.metrics().capture_to_send_p95_ms,
+                captured.metrics.capture_to_send_p95_ms
+            );
+        }
+    }
+    #[test]
+    fn sender_deadline_sample_distinguishes_an_empty_queue_from_zero_age() {
+        let source = source();
+        assert_eq!(source.queued_capture_age_ms(), None);
+        assert_eq!(source.sample_age_ms(), 0.0);
+
+        // A future timestamp gives an exact zero after saturating subtraction.
+        enqueue(&source, 1, 0.0);
+        source.state.lock().unwrap().frames[0].qpc = u64::MAX;
+        assert_eq!(source.queued_capture_age_ms(), Some(0.0));
+        assert_eq!(source.sample_age_ms(), 0.0);
+        source.packet(0.1).unwrap();
+        assert_eq!(source.metrics().capture_to_send_p95_ms, Some(0.0));
+        assert_eq!(source.queued_capture_age_ms(), None);
+        assert_eq!(source.sample_age_ms(), 0.0);
     }
     #[test]
     fn lateness_samples_reach_the_servo_without_touching_the_audio_path() {
