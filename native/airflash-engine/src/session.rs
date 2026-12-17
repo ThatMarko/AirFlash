@@ -4491,6 +4491,107 @@ mod tests {
         }
         assert!(hosts.iter().all(|host| timer.ready(*host)));
     }
+
+    #[test]
+    fn a_recent_exchange_without_a_mapping_pauses_the_group_before_sync() {
+        verify_missing_receiver_mapping(false);
+    }
+
+    #[test]
+    fn losing_a_mapping_during_group_sync_starts_the_same_ownership_check() {
+        verify_missing_receiver_mapping(true);
+    }
+
+    fn verify_missing_receiver_mapping(during_sync: bool) {
+        let hosts = ["127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap()];
+        let timer = followed_test_clock(&hosts);
+        let (mut members, peers): (Vec<_>, Vec<_>) = hosts
+            .iter()
+            .map(|&host| {
+                let (mut member, receiver, server) = local_member();
+                member.peer.host = host;
+                member.compat = crate::profile::CompatProfile::derive(
+                    &dictionary(vec![]),
+                    &Profile {
+                        timing: Timing::Ptp,
+                        ..Default::default()
+                    },
+                    &[],
+                    44100,
+                    true,
+                )
+                .unwrap();
+                member
+                    .media
+                    .connect_audio(receiver.local_addr().unwrap())
+                    .unwrap();
+                (member, (receiver, server))
+            })
+            .unzip();
+        let cancel = Cancellation::default();
+        let events = std::sync::Mutex::new(Vec::new());
+        let jump = |host| {
+            timer.replay_exchange(host, 3, 11_000_000, Instant::now());
+            assert!(!timer.ready(host));
+        };
+        let result = send_packets(
+            &summary_options("", "native_stereo", 2000),
+            &cancel,
+            &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            crate::volume::Control::default(),
+            None,
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            Some(&timer),
+            &mut preemption::TakeoverCounters::default(),
+            &[],
+            None,
+            &|event| {
+                if event["event"] == "streaming" {
+                    replay_ready_clock(&timer, &hosts, 0, 1_000_000);
+                    // Only the first member has published a mapping it can freeze.
+                    timer.timeline(hosts[0], 1_000_000_000).unwrap();
+                    jump(hosts[0]);
+                    if !during_sync {
+                        jump(hosts[1]);
+                    }
+                } else if during_sync && event["code"] == "clock_frozen" {
+                    // The first sync has passed the group availability check.
+                    jump(hosts[1]);
+                } else if event["code"] == "recovery_original_fault" {
+                    cancel.cancel();
+                }
+                events.lock().unwrap().push(event);
+            },
+        );
+        assert!(matches!(result, Ok(StreamEnd::Finished)), "{result:?}");
+        assert!(cancel.is_cancelled());
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            events.iter().any(|e| e["code"] == "clock_frozen"),
+            during_sync
+        );
+        let loss = events
+            .iter()
+            .find(|e| e["code"] == "recovery_original_fault")
+            .unwrap();
+        assert_eq!(loss["fault_code"], "clock_lost");
+        assert_eq!(loss["host"], hosts[1].to_string());
+        for member in &members {
+            assert_eq!(member.media.metrics.packets_sent, 0);
+            assert_eq!(
+                member.health.take_preemption_signals(),
+                vec![preemption::Signal::ClockLost]
+            );
+        }
+        drop(members);
+        for (_receiver, server) in peers {
+            server.join().unwrap();
+        }
+    }
+
     #[test]
     fn offset_jump_within_grace_keeps_media_and_does_not_probe_ownership() {
         let (mut member, receiver, server) = local_member();
