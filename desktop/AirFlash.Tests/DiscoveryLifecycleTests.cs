@@ -364,8 +364,16 @@ public sealed class DiscoveryLifecycleTests
         if (!tickFirst) fixture.Discovery.Tick();
         Assert.Empty(fixture.Catalog);
         Assert.Equal(0, fixture.Discovery.Snapshot.PendingResolves);
+        var report = fixture.Discovery.SnapshotDiagnostics();
+        var failure = Assert.Single(report.History, entry => entry.Event == DiscoveryTraceEvent.ResolveFailed);
+        Assert.Equal(DiscoveryTraceReason.ResolveTimeout, failure.Reason);
+        Assert.DoesNotContain(report.History, entry => entry.Event == DiscoveryTraceEvent.ResolveSucceeded);
+        Assert.Equal(0, report.PendingResolves);
+        Assert.True(report.NativeOwners > 2);
         fixture.TickAfter(TimeSpan.FromSeconds(1));
         Assert.Equal(2, fixture.Dns.Resolves.Count);
+        Assert.Equal(failure, Assert.Single(fixture.Discovery.SnapshotDiagnostics().History,
+            entry => entry.Event == DiscoveryTraceEvent.ResolveFailed));
     }
 
     [Fact]

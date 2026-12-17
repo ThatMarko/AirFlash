@@ -321,7 +321,12 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private void UpdateDiscoveryDemand()
     {
         if (!_started || _closing || _resetting) return;
-        var requested = _panelVisible || _receiversPageVisible || _startupDiscovery || _snapshot.IsActive && _snapshot.Receiver?.IsSoftwareGroup == true;
+        var demand = (_panelVisible ? DiscoveryDemand.Panel : DiscoveryDemand.None)
+            | (_receiversPageVisible ? DiscoveryDemand.Receivers : DiscoveryDemand.None)
+            | (_startupDiscovery ? DiscoveryDemand.Startup : DiscoveryDemand.None)
+            | (_snapshot.IsActive && _snapshot.Receiver?.IsSoftwareGroup == true ? DiscoveryDemand.SoftwareStereo : DiscoveryDemand.None);
+        if (_discovery is IDiscoveryDiagnostics diagnostics) diagnostics.RecordDemand(demand);
+        var requested = demand != DiscoveryDemand.None;
         if (requested == _discoveryRequested) return;
         _discoveryRequested = requested;
         if (requested)
@@ -911,7 +916,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public async Task<string> ExportDiagnosticsAsync()
     {
         var snapshot = await DiagnosticExport.SnapshotAsync(Session).ConfigureAwait(false);
-        var bundle = DiagnosticExport.Compose(AppPaths.DisplayVersion, EngineVersion, snapshot);
+        var discovery = (_discovery as IDiscoveryDiagnostics)?.SnapshotDiagnostics();
+        var bundle = DiagnosticExport.Compose(AppPaths.DisplayVersion, EngineVersion, snapshot, discovery);
         var path = DiagnosticExport.Write(AppPaths.LogDirectory, bundle);
         AppPaths.Log($"Diagnostics exported to {path}");
         return path;
