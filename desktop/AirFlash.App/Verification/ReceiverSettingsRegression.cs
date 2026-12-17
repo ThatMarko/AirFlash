@@ -333,17 +333,22 @@ internal static class ReceiverSettingsRegression
         var discovery = new MockDiscovery { Items = [new("a", "A", "127.0.0.1")] };
         await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), new MockFactory(), Application.Current.Dispatcher, isolatedVerification: true);
         app.SetPanelVisible(true); app.Start(); await app.Startup; await Pump();
-        var window = new SettingsWindow(app); window.ViewModel.SelectedPage = 0; window.Show(); await Pump();
+        // Let inherited DataContext and the template's initial transfer settle
+        // while the window is still detached from a presentation source.
+        // Otherwise that transfer can overwrite the simulated edit.
+        var window = new SettingsWindow(app);
         var vm = window.ViewModel;
         try
         {
             vm.Draft.MasterVolume = 77;
             vm.SelectedPage = SettingsViewModel.StreamingPage;
+            await Drain();
             var latency = Descendants(window.PageContainer).OfType<TextBox>().Single(box => AutomationProperties.GetName(box) == L.Get("Custom latency"));
             Check(!latency.IsLoaded, "freshly added page control is validated before Loaded", checks);
             var latencyBinding = BindingOperations.GetBindingExpression(latency, TextBox.TextProperty);
-            Check(latencyBinding is not null, "pre-loaded latency control carries the production XAML validation binding", checks);
-            latencyBinding?.UpdateTarget();
+            Check(latencyBinding?.Status == BindingStatus.Active && ReferenceEquals(latencyBinding.DataItem, vm)
+                && latency.Text == vm.Draft.CustomBufferMs.ToString(),
+                "the production latency binding has transferred its initial value before Loaded", checks);
             var logicalHost = new LogicalOnlyHost();
             var logicalTarget = new TextBox();
             logicalHost.AddLogical(logicalTarget);
@@ -356,14 +361,19 @@ internal static class ReceiverSettingsRegression
                     "logical-tree attachment retains a validation target before visual attachment", checks);
             }
             finally { window.PageContainer.Children.Remove(logicalHost); }
+            var initial = vm.Draft.CustomBufferMs;
             latency.Text = "invalid"; await Drain();
             var okEnabled = vm.OkCommand.CanExecute(null);
-            Check(!okEnabled && vm.Error == L.Get("Correct the highlighted fields before applying."),
+            Check(!latency.IsLoaded && Validation.GetHasError(latency) && vm.Draft.CustomBufferMs == initial
+                && !okEnabled && !vm.ApplyCommand.CanExecute(null) && vm.Error == L.Get("Correct the highlighted fields before applying."),
                 $"validation errors raised before Loaded remain tracked and block OK (ok={okEnabled}, error={vm.Error}, text={latency.Text})", checks);
-            Check(!vm.ApplyCommand.CanExecute(null) && !vm.OkCommand.CanExecute(null) && latency.Text == "invalid",
+            window.Show(); await Drain();
+            Check(latency.IsLoaded && Validation.GetHasError(latency) && !vm.ApplyCommand.CanExecute(null)
+                && !vm.OkCommand.CanExecute(null) && latency.Text == "invalid",
                 "pre-loaded validation errors still block Apply and OK after layout", checks);
             latency.Text = "5"; await Drain();
-            Check(vm.OkCommand.CanExecute(null) && vm.ApplyCommand.CanExecute(null) && vm.Error.Length == 0,
+            Check(!Validation.GetHasError(latency) && vm.Draft.CustomBufferMs == 5
+                && vm.OkCommand.CanExecute(null) && vm.ApplyCommand.CanExecute(null) && vm.Error.Length == 0,
                 "correcting a pre-loaded validation error clears its tracking after Loaded", checks);
         }
         finally { window.Close(); }
