@@ -1892,6 +1892,54 @@ public sealed class SessionTests
         settings.Options("a").Codec = "alac"; settings.Options("a").Transport = "buffered"; settings.Options("b").Codec = "pcm"; settings.Options("b").Timing = "ntp";
         return (SoftwareStereo.Resolve([Pod("a"), Pod("b") with { Address = "127.0.0.2" }], settings).Single(), settings);
     }
+    [Theory]
+    [InlineData("play")]
+    [InlineData("automatic")]
+    [InlineData("pair")]
+    [InlineData("replace")]
+    public async Task ConflictingSoftwareMemberHostsCannotStartOrReplacePlayback(string operation)
+    {
+        var (group, settings) = SoftwareGroup();
+        var left = group.Members[0] with { DeviceId = "first" };
+        var right = group.Members[1] with { DeviceId = "second", Address = left.Address, Port = left.Port + 1 };
+        var invalid = group with { Members = [left, right] };
+        var process = new FakeConnection();
+        var factory = new FakeFactory(process);
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast);
+        if (operation == "replace")
+        {
+            await controller.StartAsync(group, settings);
+            await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        }
+        var before = controller.Snapshot;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => operation switch
+        {
+            "play" => controller.StartAsync(invalid, settings),
+            "automatic" => controller.TryStartAutomaticAsync(controller.CaptureAutomaticRequest(), invalid, settings),
+            "pair" => controller.PairAsync(invalid, settings, (_, _) => throw new InvalidOperationException("Unexpected PIN")),
+            _ => controller.UpdateReceiverAsync(invalid, settings)
+        });
+        Assert.Same(before, controller.Snapshot);
+        Assert.Equal(operation == "replace" ? 1 : 0, factory.OpenCount);
+        Assert.False(process.Disposed);
+    }
+    [Fact]
+    public async Task MultiRoomPairingChecksPhysicalIdentitiesAcrossRooms()
+    {
+        var left = Pod("a") with { StereoId = "pair", DeviceId = "aa:bb:cc:dd:ee:01" };
+        var right = Pod("b") with { StereoId = "pair", Address = "127.0.0.2", DeviceId = "aa:bb:cc:dd:ee:02" };
+        var pair = left with { Id = "stereo:pair", Members = [left, right] };
+        var other = Pod("c") with { Address = "127.0.0.3", DeviceId = "AABBCCDDEE02" };
+        var settings = Settings();
+        settings.SoftwareGroups.Add(new() { GroupMode = "multi_room", Members = [new() { ReceiverId = pair.Id }, new() { ReceiverId = other.Id }] });
+        var group = Assert.Single(SoftwareStereo.Resolve([pair, other], settings));
+        Assert.False(group.Online);
+        var factory = new FakeFactory();
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => controller.PairAsync(group, settings, (_, _) => throw new InvalidOperationException("Unexpected PIN")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => controller.PairAsync(group with { Online = true }, settings, (_, _) => throw new InvalidOperationException("Unexpected PIN")));
+        Assert.Equal(0, factory.OpenCount);
+    }
     [Fact]
     public async Task ApplicationStandbyKeepsSoftwareGroupProfilesAndMemberVolumeRouting()
     {

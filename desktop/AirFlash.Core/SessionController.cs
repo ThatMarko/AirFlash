@@ -442,18 +442,18 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         if (!receiver.Complete) throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("All multi-room members must be online.") : L.Get("Both stereo pair members must be online."));
         if (settings.Validate() is { } validation) throw new ArgumentException(validation, nameof(settings));
         if (LatencyPolicy.ForceConflict(settings, receiver) is { } conflict) throw new InvalidOperationException(conflict);
-        if (receiver.IsSoftwareGroup)
-        {
-            var distinctCount = receiver.Peers.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count();
-            var expectedCount = receiver.GroupMode == "multi_room" ? receiver.Peers.Count() : 2;
-            if (!receiver.Online || distinctCount != expectedCount || (receiver.GroupMode == "multi_room" && expectedCount < 2))
-                throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Multi-room groups require distinct independent receivers.") : L.Get("Stereo groups require two distinct independent receivers."));
-        }
+        ValidateSoftwareGroup(receiver);
+    }
+    private static void ValidateSoftwareGroup(Receiver receiver)
+    {
+        if (receiver.IsSoftwareGroup && (!receiver.Online || !receiver.Complete || !receiver.HasDistinctSoftwareMembers))
+            throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Multi-room groups require distinct independent receivers.") : L.Get("Stereo groups require two distinct independent receivers."));
     }
     public async Task PairAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>> requestPin)
     {
         InvalidateAutomaticRequests();
         if (!receiver.Complete) throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Wait until all multi-room members are online before pairing.") : L.Get("Wait until both stereo pair members are online before pairing."));
+        ValidateSoftwareGroup(receiver);
         await _serial.WaitAsync().ConfigureAwait(false);
         try { await StartLockedAsync(receiver, settings, requestPin, "user_pair", intent: SessionStartIntent.Manual).ConfigureAwait(false); }
         finally { _serial.Release(); }
@@ -580,6 +580,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     public async Task UpdateReceiverAsync(Receiver receiver, AppSettings settings)
     {
+        ValidateSoftwareGroup(receiver);
         await _serial.WaitAsync().ConfigureAwait(false);
         try
         {
@@ -635,9 +636,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     || receiver.IsGroup != previous.IsGroup || receiver.Id != migrations.GetValueOrDefault(previous.Id, previous.Id)) return;
                 var settings = _settings.Clone();
                 ReceiverCatalog.ApplyMigrations(settings, migrations, previous.Id);
-                var expectedDistinct = receiver.GroupMode == "multi_room" ? receiver.Peers.Count() : 2;
-                if (receiver.Online && receiver.Complete && (!receiver.IsSoftwareGroup || receiver.Peers.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count() == expectedDistinct
-                    && receiver.Peers.Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() == expectedDistinct)) _discoveredReceiver = receiver;
+                if (receiver.Online && receiver.Complete && (!receiver.IsSoftwareGroup || receiver.HasDistinctSoftwareMembers)) _discoveredReceiver = receiver;
                 Receiver Identity(Receiver active, Receiver discovered) => active with { Id = discovered.Id, Name = discovered.Name, DeviceId = discovered.DeviceId,
                     Model = discovered.Model, GroupName = discovered.GroupName, Aliases = discovered.Aliases };
                 var retained = Identity(previous, receiver);

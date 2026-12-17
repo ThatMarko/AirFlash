@@ -14,7 +14,7 @@ public static class SoftwareStereo
         }
         return settings.SoftwareGroups.Select(g =>
         {
-            var members = g.IsMultiRoom && g.Members.Count > 0
+            var members = g.IsMultiRoom
                 ? g.Members.Select(m => Member(m.ReceiverId, "stereo", m.OffsetMs)).ToArray()
                 : [Member(g.LeftId, "left", g.LeftOffsetMs), Member(g.RightId, "right", g.RightOffsetMs)];
             // Q45: restoring a saved group goes through the same invariant as the
@@ -24,10 +24,9 @@ public static class SoftwareStereo
             // The saved group is never modified by resolution: it resolves to an
             // unusable group with no members, and the settings editor offers the
             // explicit split action.
-            var peers = members.SelectMany(m => m.Peers).ToArray();
-            var homogeneous = !GroupMembership.HasProvenConflict(peers);
-            var usable = homogeneous && members.Length >= 2 && members.All(m => m.Online && (g.IsMultiRoom && m.IsGroup ? m.Complete : !m.IsGroup && m.StereoId.Length == 0)) && peers.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count() == peers.Length && peers.Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() == peers.Length;
-            return new Receiver(g.Id, g.Name, "") { IsSoftwareGroup = true, GroupMode = g.IsMultiRoom ? "multi_room" : "software_stereo", Online = usable, Members = homogeneous ? members : [] };
+            var homogeneous = !GroupMembership.HasProvenConflict(members.SelectMany(m => m.Peers));
+            var group = new Receiver(g.Id, g.Name, "") { IsSoftwareGroup = true, GroupMode = g.GroupMode, Members = homogeneous ? members : [] };
+            return group with { Online = group.Complete && group.HasDistinctSoftwareMembers };
         }).ToArray();
     }
 

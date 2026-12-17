@@ -75,6 +75,43 @@ public sealed class SoftwareStereoTests
         Assert.Same(bound, settings.SoftwareGroups[0]); Assert.Equal("b", bound.LeftId); Assert.Equal("Office", bound.Name);
     }
     private static Receiver Pod(string id, string ip, ulong? features = null, string sourceVersion = "") => new(id, id, ip) { DeviceId = id, Features = features, SourceVersion = sourceVersion };
+    [Theory]
+    [InlineData(" ", false)]
+    [InlineData("192.0.2.1", false)]
+    [InlineData("192.0.513", false)]
+    [InlineData("192.0.2.2", true)]
+    public void SoftwarePairRequiresSeparateHostsAndPreservesManualPorts(string host, bool available)
+    {
+        var settings = new AppSettings();
+        settings.SoftwareGroups.Add(new() { LeftId = "a", RightId = "b", RightOffsetMs = 25 });
+        var manual = new Receiver("b", "Manual", host, 7100) { IsManual = true };
+        var group = Assert.Single(SoftwareStereo.Resolve([Pod("a", "192.0.2.1"), manual], settings));
+        Assert.Equal(available, group.Online);
+        Assert.Equal(manual with { Channel = "right", SyncOffsetMs = 25 }, group.Members[1]);
+    }
+    [Fact]
+    public void EmptyMultiRoomMembershipDoesNotFallBackToStereoFields()
+    {
+        var settings = new AppSettings();
+        settings.SoftwareGroups.Add(new() { GroupMode = "multi_room", LeftId = "a", RightId = "b" });
+        var group = Assert.Single(SoftwareStereo.Resolve([Pod("a", "192.0.2.1"), Pod("b", "192.0.2.2")], settings));
+        Assert.False(group.Online);
+        Assert.Empty(group.Members);
+    }
+    [Fact]
+    public void ASoftwareStereoGroupRequiresExactlyTwoMembers()
+    {
+        var group = new Receiver("software:test", "Pair", "")
+        {
+            IsSoftwareGroup = true, GroupMode = "software_stereo",
+            Members = [Pod("a", "192.0.2.1"), Pod("b", "192.0.2.2"), Pod("c", "192.0.2.3")]
+        };
+        Assert.False(group.Complete);
+        Assert.True((group with { GroupMode = "multi_room" }).Complete);
+        var pair = group with { Members = group.Members[..2] };
+        Assert.True((pair with { GroupMode = "" }).Complete);
+        Assert.False((pair with { GroupMode = "unknown" }).Complete);
+    }
     [Fact]
     public void MixedSavedGroupResolvesOfflineInsteadOfMixed()
     {
