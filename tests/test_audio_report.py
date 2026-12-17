@@ -38,6 +38,24 @@ def tone(frequency, amplitude=0.25, rate=44100, seconds=0.5):
     return np.stack([amplitude * np.sin(2 * np.pi * frequency * t)] * 2, axis=1)
 
 
+def test_compare_rejects_truncated_wav_even_when_remaining_samples_match(tmp_path):
+    complete = write_pcm_wav(tmp_path / "good.wav", np.zeros((3, 2), dtype="<i2"))
+    short = write_pcm_wav(tmp_path / "short.wav", np.zeros((4, 2), dtype="<i2"))
+    short.write_bytes(short.read_bytes()[:-4])
+    with pytest.raises(ValueError, match="incomplete PCM"):
+        compare(complete, short)
+
+
+def test_wrap_rejects_partial_stereo_frame_before_creating_wav(tmp_path):
+    raw = tmp_path / "tap.raw"
+    raw.write_bytes(bytes(6))
+    raw.with_suffix(".json").write_text('{"channels":2,"rate":44100,"bits":16}')
+    target = tmp_path / "tap.wav"
+    with pytest.raises(ValueError, match="incomplete PCM"):
+        wrap(raw, target)
+    assert not target.exists()
+
+
 def test_wrap_reproduces_the_raw_tap(tmp_path):
     rate, frames = 44100, 1024
     codes = ((np.arange(frames * 2) * 37) % 40000 - 20000).astype("<i2")

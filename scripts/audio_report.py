@@ -34,7 +34,11 @@ def _read_pcm(path: Path) -> tuple[np.ndarray, int]:
             handle.getframerate(),
             handle.getnframes(),
         )
-        raw = handle.readframes(frames)
+        # wave rounds a partial frame down in getnframes(). Ask for one
+        # more to detect that case as well as a truncated data chunk.
+        raw = handle.readframes(frames + 1)
+        if len(raw) != frames * channels * width:
+            raise ValueError("incomplete PCM data in WAV file")
     if width == 2:
         codes = np.frombuffer(raw, dtype="<i2")
     elif width == 4:
@@ -65,9 +69,11 @@ def _read_raw_codes(path: Path, sidecar: Path) -> tuple[np.ndarray, int]:
         raise ValueError(f"sample rate must be positive, got {rate}")
     if bits not in (16, 32):
         raise ValueError(f"only 16-bit and 32-bit taps are supported, got {bits}")
-    codes = np.frombuffer(path.read_bytes(), dtype="<i2" if bits == 16 else "<i4")
-    usable = len(codes) - len(codes) % channels
-    return codes[:usable].reshape(-1, channels), rate
+    data = path.read_bytes()
+    if len(data) % (channels * (bits // 8)):
+        raise ValueError("incomplete PCM frame in raw tap")
+    codes = np.frombuffer(data, dtype="<i2" if bits == 16 else "<i4")
+    return codes.reshape(-1, channels), rate
 
 
 def read_raw(path: Path, sidecar: Path) -> tuple[np.ndarray, int]:
@@ -89,7 +95,7 @@ def wrap(raw: Path, out: Path) -> dict:
 
 
 def band_levels(data: np.ndarray, rate: int) -> dict[str, float]:
-    """Octave-band energy in dBFS from a Hann-windowed spectrum of the mono mix."""
+    """Relative octave-band power in dB from the Hann-windowed mono spectrum."""
     mono = data.mean(axis=1)
     if len(mono) == 0:
         return {}
