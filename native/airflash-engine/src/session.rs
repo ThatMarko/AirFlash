@@ -6598,6 +6598,10 @@ mod tests {
         // Further capture must not change the event or the baseline for this interval.
         source.packet(0.0).unwrap();
         assert_eq!(event["event"], "capture_metrics");
+        assert_eq!(
+            event["metrics"].get("capture_to_send_p95_ms"),
+            Some(&Json::Null)
+        );
         assert_eq!(event["metrics"]["underrun_packets"], 1);
         assert_eq!(source.metrics().underrun_packets, 2);
         assert_eq!(

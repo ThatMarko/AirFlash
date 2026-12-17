@@ -2191,6 +2191,37 @@ pub(crate) mod tests {
         }
     }
     #[test]
+    fn capture_age_ignores_padding_and_scheduled_silence() {
+        for rate in [44100, 48000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            source.packet(0.1).unwrap();
+            assert_eq!(source.metrics().capture_to_send_p95_ms, None);
+
+            // Genuine captured digital silence still has a capture timestamp.
+            enqueue(&source, 3, 0.0);
+            source.silence_packet(0.1).unwrap();
+            assert_eq!(source.depth().0, 3);
+            assert_eq!(source.metrics().capture_to_send_p95_ms, None);
+
+            source.packet(0.1).unwrap();
+            assert_eq!(source.state.lock().unwrap().ages.len(), 3);
+            let captured = source.capture_metrics_report();
+            assert!(captured.metrics.capture_to_send_p95_ms.is_some());
+            assert_eq!(captured.padding.padded_frames, (2 * FRAMES - 3) as u64);
+            assert_eq!(captured.padding.fully_padded_packets, 1);
+
+            // More than 4,000 synthetic frames must not evict real observations.
+            for _ in 0..12 {
+                source.silence_packet(0.1).unwrap();
+            }
+            assert_eq!(source.state.lock().unwrap().ages.len(), 3);
+            assert_eq!(
+                source.metrics().capture_to_send_p95_ms,
+                captured.metrics.capture_to_send_p95_ms
+            );
+        }
+    }
+    #[test]
     fn lateness_samples_reach_the_servo_without_touching_the_audio_path() {
         let source = source();
         for step in 0..400 {
