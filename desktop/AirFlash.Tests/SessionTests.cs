@@ -571,6 +571,118 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public async Task NowPlayingClearReachesTheResumingEngineAndDoesNotCarryToALegacySession()
+    {
+        var first = new FakeConnection { MetadataCapabilities = ["now_playing", "now_playing_clear"] };
+        var second = new FakeConnection { MetadataCapabilities = ["now_playing"] };
+        await using var controller = new SessionController(new FakeFactory(first, second), new FakeAudio(), sessionRecords: _ => { });
+        var song = new NowPlaying("Song", "Artist", "", "", false, 10000, 1000);
+        await controller.PublishNowPlayingAsync(song);
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => first.MetadataTitles().Length == 1);
+        first.Emit("standby");
+        await Until(() => controller.Snapshot.State == PlaybackState.Standby);
+        first.Emit("resuming");
+        await Until(() => controller.Snapshot.State == PlaybackState.Connecting);
+
+        controller.ClearNowPlaying();
+        await Until(() => first.MetadataTitles().Length == 2);
+        await controller.PublishNowPlayingAsync(null);
+        Assert.Equal(["Song", ""], first.MetadataTitles());
+        Assert.Single(first.Commands, c => c.Command == "start");
+        first.Emit("streaming");
+        first.EmitData(new { @event = "warning", code = "test_marker", channel = "test", message = "Marker" });
+        await Until(() => controller.Snapshot.Diagnostics?.Warnings?.Any(w => w.Code == "test_marker") == true);
+        Assert.Equal(["Song", ""], first.MetadataTitles());
+
+        await controller.StopAsync();
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        second.EmitData(new { @event = "warning", code = "second_marker", channel = "test", message = "Marker" });
+        await Until(() => controller.Snapshot.Diagnostics?.Warnings?.Any(w => w.Code == "second_marker") == true);
+        Assert.Empty(second.MetadataTitles());
+        await controller.PublishNowPlayingAsync(song with { Title = "Legacy" });
+        await controller.PublishNowPlayingAsync(null);
+        Assert.Equal(["Legacy"], second.MetadataTitles());
+    }
+
+    [Theory]
+    [InlineData(true, 240_000, 95_000)]
+    [InlineData(true, 80_000, 80_000)]
+    [InlineData(false, 240_000, 30_000)]
+    [InlineData(true, 0, 95_000)]
+    public async Task NowPlayingReplayAccountsForElapsedTime(bool playing, long duration, long expectedPosition)
+    {
+        var clock = new AdaptiveLatencyTests.ManualClock();
+        var process = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { }, clock: clock);
+        await controller.PublishNowPlayingAsync(new("Song", "Artist", "", "", playing, duration, 30_000));
+        clock.Advance(65);
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => process.MetadataTitles().Length != 0);
+        var sent = Assert.Single(process.Commands, c => c.Command == "set_now_playing");
+        Assert.Equal(expectedPosition, sent.Parameters.Integer("position_ms"));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task NowPlayingDropsSupersededWritesBehindAStreamingReplay(bool endWithClear)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var process = new FakeConnection { MetadataCapabilities = ["now_playing", "now_playing_clear"] };
+        process.BeforeSend = async (command, cancellation) =>
+        {
+            if (command.Command != "set_now_playing" || !entered.TrySetResult()) return;
+            await release.Task.WaitAsync(cancellation);
+        };
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
+        var old = new NowPlaying("Old", "Artist", "", "", false, 10000, 1000);
+        await controller.PublishNowPlayingAsync(old);
+        await controller.StartAsync(Pod(), Settings());
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var queued = controller.PublishNowPlayingAsync(endWithClear ? old with { Title = "Stale" } : null);
+            var latest = controller.PublishNowPlayingAsync(endWithClear
+                ? new("", "", "", "", false, 0, 0) : old with { Title = "New" });
+            release.TrySetResult();
+            await Task.WhenAll(queued, latest).WaitAsync(TimeSpan.FromSeconds(3));
+            await Until(() => process.MetadataTitles().Contains("Old"));
+            Assert.Equal(["Old", endWithClear ? "" : "New"], process.MetadataTitles());
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task NowPlayingStopCancelsTheActiveWriteAndItsQueuedClear()
+    {
+        var process = new FakeConnection { MetadataCapabilities = ["now_playing", "now_playing_clear"] };
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        process.BeforeSend = async (command, cancellation) =>
+        {
+            if (command.Command != "set_now_playing") return;
+            entered.TrySetResult();
+            await release.Task.WaitAsync(cancellation);
+        };
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        try
+        {
+            var active = controller.PublishNowPlayingAsync(new("Song", "", "", "", true, 10000, 1000));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var clear = controller.PublishNowPlayingAsync(null);
+            await controller.StopAsync().WaitAsync(TimeSpan.FromSeconds(3));
+            await Task.WhenAll(active, clear).WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Empty(process.MetadataTitles());
+        }
+        finally { release.TrySetResult(); }
+    }
+
+    [Fact]
     public async Task SoundGlowIsOptInAndReceiverRejectionDoesNotFailAudioSession()
     {
         var process = new FakeConnection();
@@ -2202,6 +2314,8 @@ public sealed class SessionTests
         public bool SupportsSoundGlow { get; init; } = true;
         public bool SupportsAdaptiveLead { get; init; } = true;
         public bool SupportsDiagnostics { get; init; } = true;
+        public string[] MetadataCapabilities { get; init; } = [];
+        public string[] MetadataTitles() => Commands.Where(c => c.Command == "set_now_playing").Select(c => c.Parameters.Text("title")).ToArray();
         public bool SupportsInitialVolume { get; init; } = true;
         public bool SupportsOwnershipGuard { get; init; } = true;
         private int _latencyBase;
@@ -2231,7 +2345,7 @@ public sealed class SessionTests
             if (command == "diag_summary") DiagnosticIds.Enqueue(requestId);
             return SendAsync(session, command, parameters, cancellation);
         }
-        public void EmitHello() => EmitData(new { @event = "hello", capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture", "diagnostics" }.Where(c => (SupportsOwnershipGuard || c != "receiver_ownership_guard") && (SupportsDiagnostics || c != "diagnostics")).Concat(ReceiverCapabilityResponse is null ? [] : new[] { "receiver_capabilities" }).Concat(SupportsSoundGlow ? ["sound_glow_test", "player_artwork"] : Array.Empty<string>()).Concat(SupportsForcedLatency ? ["forced_latency"] : Array.Empty<string>()).Concat(SupportsAdaptiveLead ? ["adaptive_lead_v2"] : Array.Empty<string>()).Concat(SupportsInitialVolume ? ["initial_volume"] : Array.Empty<string>()).ToArray() });
+        public void EmitHello() => EmitData(new { @event = "hello", capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture", "diagnostics" }.Where(c => (SupportsOwnershipGuard || c != "receiver_ownership_guard") && (SupportsDiagnostics || c != "diagnostics")).Concat(MetadataCapabilities).Concat(ReceiverCapabilityResponse is null ? [] : new[] { "receiver_capabilities" }).Concat(SupportsSoundGlow ? ["sound_glow_test", "player_artwork"] : Array.Empty<string>()).Concat(SupportsForcedLatency ? ["forced_latency"] : Array.Empty<string>()).Concat(SupportsAdaptiveLead ? ["adaptive_lead_v2"] : Array.Empty<string>()).Concat(SupportsInitialVolume ? ["initial_volume"] : Array.Empty<string>()).ToArray() });
         public void ConfirmLead(int extra)
         {
             var command = Commands.Last(c => c.Command == "set_lead");

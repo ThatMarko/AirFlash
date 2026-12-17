@@ -72,6 +72,7 @@ fn capabilities() -> Vec<&'static str> {
         "standby_release",
         "receiver_ownership_guard",
         "now_playing",
+        "now_playing_clear",
         "diagnostics",
         "forced_latency",
         "adaptive_lead_v2",
