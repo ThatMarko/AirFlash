@@ -668,8 +668,8 @@ struct RoundProbe {
 /// coordinator does is hand in each wave's probed liveness and emit the one
 /// warning the episode returns. Discovery runs once per episode; the reference
 /// is re-checked on every full all-failed round so a recovered gateway ends the
-/// suppression and, with no gateway at all, the fallback clock only advances
-/// here.
+/// suppression. With no gateway, even an incomplete round must respect the
+/// wall-clock fallback deadline.
 struct AllFailedEpisode {
     /// Start of the current all-failed episode; `None` between episodes.
     since: Option<Instant>,
@@ -871,6 +871,23 @@ impl GroupPreemption {
             return GroupDecision {
                 actions: (0..self.receivers).map(|_| GroupAction::Hold).collect(),
                 suppression_ended: false,
+            };
+        }
+        // A complete wave starts the no-route fallback, but staggered retries
+        // may never form another complete wave. Expire it on the sender tick
+        // and keep the episode origin so the next wave cannot restart it.
+        // A full wave still goes through observe() to check for recovery.
+        if self.episode.suppressing
+            && self.episode.gateway.is_none()
+            && self.held.iter().any(Option::is_none)
+            && self.episode.since.is_some_and(|since| {
+                now.saturating_duration_since(since) >= preemption::GATEWAY_FALLBACK_WINDOW
+            })
+        {
+            self.episode.suppressing = false;
+            return GroupDecision {
+                actions: self.flush_held(false),
+                suppression_ended: true,
             };
         }
         if let Some(task) = self.gateway_task.take() {
@@ -1637,6 +1654,19 @@ impl Member {
             });
         }
         round
+    }
+
+    fn apply_held_preemption(
+        &mut self,
+        round: PreemptionRound,
+        now: Instant,
+        emit: &impl Fn(Json),
+        local_suspected: bool,
+    ) -> (PreemptionPoll, bool) {
+        // The wait for peers and the gateway can outlast MEDIA_HEALTH_WINDOW.
+        // Keep the original receiver evidence, but decide using current media.
+        let round = self.refresh_probe_round(round, now);
+        self.apply_preemption(round, now, emit, local_suspected)
     }
 
     /// Phase 2: feed the round through Q42's escalation rule and act on the
@@ -3202,7 +3232,7 @@ fn send_packets(
                 }
                 let (preemption, media_healthy) = match action {
                     GroupAction::Apply(round, local_suspected) => {
-                        member.apply_preemption(round, now, emit, local_suspected)
+                        member.apply_held_preemption(round, now, emit, local_suspected)
                     }
                     GroupAction::Empty { local_suspected } => {
                         let round =
@@ -7686,6 +7716,150 @@ mod tests {
             1,
             "discovery runs once per episode"
         );
+    }
+    #[test]
+    fn no_route_fallback_expires_even_without_another_complete_wave() {
+        let base = Instant::now();
+        let cancel = Cancellation::default();
+        for partial in [false, true] {
+            let (launcher, requests) = queued_gateway_launcher(vec![GatewayProbeOutcome::NoRoute]);
+            let mut group = GroupPreemption::with_launcher(2, launcher);
+            let failed = || failed_probe_round(preemption::ReceiverLiveness::Dead);
+            group.hold_round(0, failed(), base);
+            group.hold_round(1, failed(), base);
+            group.decide(base, &[false, false], &cancel, &|_| {});
+            group.decide(base, &[false, false], &cancel, &|_| {});
+            assert!(group.episode.suppressing);
+            let expires = base + preemption::GATEWAY_FALLBACK_WINDOW;
+            if partial {
+                group.hold_round(0, failed(), expires);
+            }
+            let decision = group.decide(expires, &[false, true], &cancel, &|_| {});
+            assert!(decision.suppression_ended);
+            assert!(!group.episode.suppressing);
+            assert_eq!(group.episode.since, Some(base));
+            assert_eq!(
+                matches!(decision.actions.first(), Some(GroupAction::Apply(_, false))),
+                partial
+            );
+            assert!(matches!(
+                decision.actions.get(1),
+                Some(GroupAction::Empty {
+                    local_suspected: false
+                })
+            ));
+            group.hold_round(0, failed(), expires);
+            group.hold_round(1, failed(), expires);
+            let next = group.decide(expires, &[false, false], &cancel, &|_| {});
+            assert!(!next.suppression_ended);
+            assert!(
+                next.actions
+                    .iter()
+                    .all(|action| matches!(action, GroupAction::Apply(_, false)))
+            );
+            assert_eq!(requests.borrow().len(), 1);
+        }
+    }
+    #[test]
+    fn recovered_peer_at_fallback_expiry_rearms_gateway_discovery() {
+        use preemption::ReceiverLiveness::{Alive, Dead};
+        let base = Instant::now();
+        let cancel = Cancellation::default();
+        let (launcher, requests) = queued_gateway_launcher(vec![
+            GatewayProbeOutcome::NoRoute,
+            GatewayProbeOutcome::NoRoute,
+        ]);
+        let mut group = GroupPreemption::with_launcher(2, launcher);
+        group.hold_round(0, failed_probe_round(Dead), base);
+        group.hold_round(1, failed_probe_round(Dead), base);
+        group.decide(base, &[false, false], &cancel, &|_| {});
+        group.decide(base, &[false, false], &cancel, &|_| {});
+        assert!(group.episode.suppressing);
+
+        let expires = base + preemption::GATEWAY_FALLBACK_WINDOW;
+        group.hold_round(0, failed_probe_round(Alive), expires);
+        group.hold_round(1, failed_probe_round(Dead), expires);
+        let recovered = group.decide(expires, &[false, false], &cancel, &|_| {});
+        assert!(recovered.suppression_ended);
+        assert!(group.episode.since.is_none());
+        assert!(
+            recovered
+                .actions
+                .iter()
+                .all(|action| matches!(action, GroupAction::Apply(_, false)))
+        );
+
+        let next = expires + preemption::LIVENESS_RETRY;
+        group.hold_round(0, failed_probe_round(Dead), next);
+        group.hold_round(1, failed_probe_round(Dead), next);
+        let pending = group.decide(next, &[false, false], &cancel, &|_| {});
+        assert!(
+            pending
+                .actions
+                .iter()
+                .all(|action| matches!(action, GroupAction::Hold))
+        );
+        assert_eq!(*requests.borrow(), vec![GatewayProbeRequest::Discover; 2]);
+        group.decide(next, &[false, false], &cancel, &|_| {});
+        assert!(group.episode.suppressing);
+        assert_eq!(group.episode.since, Some(next));
+    }
+    #[test]
+    fn held_probe_rechecks_media_health_when_the_group_releases_it() {
+        let cancel = Cancellation::default();
+        for recovered in [false, true] {
+            let (mut member, _receiver, worker) = local_member();
+            let start = Instant::now();
+            member.media.reset_watchdog(start);
+            let held_at = if recovered {
+                start + MEDIA_HEALTH_WINDOW
+            } else {
+                start
+            };
+            let released_at = held_at + MEDIA_HEALTH_WINDOW;
+            let stale = synthetic_round(
+                false,
+                preemption::ReceiverLiveness::Alive,
+                Ok(preemption::ProbeReport {
+                    outcome: preemption::ProbeOutcome::Free,
+                    status_flags: Some(0),
+                    status_flags_state: preemption::StatusFlagsState::Present,
+                }),
+                vec![preemption::Signal::FeedbackLost],
+            );
+            let round = member.refresh_probe_round(stale, held_at);
+            assert_eq!(round.media_healthy, !recovered);
+            let (launcher, _) = queued_gateway_launcher(vec![]);
+            let mut group = GroupPreemption::with_launcher(2, launcher);
+            group.hold_round(0, round, held_at);
+            let pending = group.decide(held_at, &[false, true], &cancel, &|_| {});
+            assert!(matches!(pending.actions.first(), Some(GroupAction::Hold)));
+            if recovered {
+                member.media.reset_watchdog(released_at);
+            }
+            group.hold_round(
+                1,
+                failed_probe_round(preemption::ReceiverLiveness::Dead),
+                released_at,
+            );
+            let decision = group.decide(released_at, &[false, false], &cancel, &|_| {});
+            let Some(GroupAction::Apply(round, false)) = decision.actions.into_iter().next() else {
+                panic!("the reachable member must end the wait");
+            };
+            let (poll, healthy) = member.apply_held_preemption(round, released_at, &|_| {}, false);
+            assert_eq!(healthy, recovered);
+            assert_eq!(
+                member.preemption.scheduled(),
+                (!recovered).then_some(released_at + preemption::CONFIRM_DELAY)
+            );
+            if recovered {
+                assert!(matches!(poll, PreemptionPoll::None));
+            } else {
+                assert!(matches!(poll, PreemptionPoll::Waiting));
+            }
+            drop(member);
+            worker.join().unwrap();
+        }
     }
     #[test]
     fn single_member_and_partial_waves_never_suppress_and_keep_the_episode() {
