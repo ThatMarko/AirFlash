@@ -136,6 +136,23 @@ public sealed class DiagnosticExportTests
         Assert.Equal(42, warning.Integer("all_failed_for_ms"));
     }
 
+    [Theory]
+    [InlineData(-1L, null)]
+    [InlineData(2147483648L, null)]
+    [InlineData(long.MaxValue, null)]
+    [InlineData(0L, 0)]
+    [InlineData(2L, 2)]
+    public void An_optional_receiver_count_cannot_invalidate_the_warning(long receivers, int? expected)
+    {
+        var warning = EngineNotice.Parse(JsonSerializer.SerializeToElement(new
+        {
+            code = "probe_result", channel = "preemption", message = "probe finished", receivers
+        }));
+        Assert.Equal(expected, warning.Receivers);
+        Assert.Equal("probe_result", warning.Code);
+        Assert.Equal("probe finished", warning.Message);
+    }
+
     [Fact]
     public void Compose_with_diagnostics_adds_redacted_playback_diagnostics()
     {

@@ -90,7 +90,7 @@ public sealed record EngineNotice(string Code, string Host, string Channel, stri
             FaultCode = string.IsNullOrEmpty(faultCode) ? null : faultCode,
             ProbeError = string.IsNullOrEmpty(probeError) ? null : probeError,
             ElapsedMs = item.Integer("elapsed_ms"),
-            Receivers = item.Integer("receivers") is { } receivers ? checked((int)receivers) : null,
+            Receivers = item.Integer("receivers") is long receivers and >= 0 and <= int.MaxValue ? (int)receivers : null,
             Probes = item.TryGetProperty("probes", out var probes) && probes.ValueKind == JsonValueKind.Array
                 ? probes.EnumerateArray().Where(probe => probe.ValueKind == JsonValueKind.String).Select(probe => probe.GetString()!).ToArray()
                 : null,
