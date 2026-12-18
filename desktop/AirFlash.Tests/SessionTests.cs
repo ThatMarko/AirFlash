@@ -1181,7 +1181,7 @@ public sealed class SessionTests
         var next = new FakeConnection();
         var factory = new FakeFactory(first, next);
         var audio = new FakeAudio();
-        await using var controller = new SessionController(factory, audio);
+        await using var controller = new SessionController(factory, audio, sessionRecords: _ => { });
         var inactive = controller.CaptureAutomaticRequest();
         await controller.StartAsync(Pod(), Settings());
         await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -1206,7 +1206,7 @@ public sealed class SessionTests
         var pair = new FakeConnection();
         var playback = new FakeConnection();
         var factory = new FakeFactory(first, pair, playback);
-        await using var controller = new SessionController(factory, new FakeAudio());
+        await using var controller = new SessionController(factory, new FakeAudio(), sessionRecords: _ => { });
         await controller.StartAsync(Pod(), Settings());
         await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
         var old = controller.CaptureAutomaticRequest();
@@ -1236,7 +1236,7 @@ public sealed class SessionTests
         var first = new FakeConnection();
         var next = new FakeConnection();
         var factory = new FakeFactory(first, next);
-        await using var controller = new SessionController(factory, new FakeAudio());
+        await using var controller = new SessionController(factory, new FakeAudio(), sessionRecords: _ => { });
         await controller.StartAsync(Pod(), Settings());
         await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
         var request = controller.CaptureAutomaticRequest();
@@ -1260,7 +1260,7 @@ public sealed class SessionTests
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var process = new FakeConnection { BlockDispose = release };
         var factory = new FakeFactory(process);
-        await using var controller = new SessionController(factory, new FakeAudio());
+        await using var controller = new SessionController(factory, new FakeAudio(), sessionRecords: _ => { });
         await controller.StartAsync(Pod(), Settings());
         await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
         var restart = controller.TryHandleDefaultEndpointAsync(controller.CaptureAutomaticRequest(), true);
@@ -1284,7 +1284,7 @@ public sealed class SessionTests
     {
         var process = new FakeConnection();
         var factory = new FakeFactory(process);
-        await using var controller = new SessionController(factory, new FakeAudio());
+        await using var controller = new SessionController(factory, new FakeAudio(), sessionRecords: _ => { });
         var settings = Settings();
         settings.CaptureMode = mode;
         settings.CaptureEndpoint = "chosen";
