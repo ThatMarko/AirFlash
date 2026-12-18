@@ -78,6 +78,9 @@ impl Message {
         parts.next()?;
         matches!(parts.next()?, "RTSP/1.0" | "HTTP/1.0" | "HTTP/1.1").then_some(method)
     }
+    fn is_teardown(&self) -> bool {
+        self.method() == Some("TEARDOWN")
+    }
     pub fn plist(&self) -> Result<plist::Value> {
         plist::Value::from_reader(std::io::Cursor::new(&self.body)).context("invalid binary plist")
     }
@@ -271,7 +274,7 @@ impl Connection {
             headers,
             body,
         };
-        if message.method() == Some("TEARDOWN") {
+        if message.is_teardown() {
             self.receiver_ended.store(true, Ordering::Release);
         }
         Ok(Some(message))
@@ -384,7 +387,16 @@ impl Connection {
             let response = self.read_for(remaining, cancellation)?.ok_or(WireError::ReadTimeout)
                 .with_context(|| format!("{method} {path}"))?;
             if response.method().is_some() {
-                ensure!(self.unsolicited.len() < 4, "unsolicited request flood");
+                if self.unsolicited.len() >= 4 {
+                    // The shared latch protects shutdown. Feedback also needs the
+                    // request to check ownership while playback is still running.
+                    if response.is_teardown() && !self.unsolicited.iter().any(Message::is_teardown)
+                    {
+                        self.unsolicited.pop_back();
+                        self.unsolicited.push_back(response);
+                    }
+                    anyhow::bail!("unsolicited request flood");
+                }
                 self.unsolicited.push_back(response);
                 continue;
             }
