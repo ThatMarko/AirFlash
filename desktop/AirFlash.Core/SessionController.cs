@@ -818,6 +818,26 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         finally { _equalizerWriter.Release(); }
     }
     private double Gain(Receiver receiver) => _muted ? 0 : _settings.Gain(_receiver?.Id ?? receiver.Id);
+
+    // An identity migration can persist a panel edit before its normal flush.
+    // Only forward the saved gain, never the catalog's transport settings.
+    public async Task ApplySavedMasterVolumeAsync(long expectedGeneration, int volume)
+    {
+        if (volume is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(volume));
+        await _serial.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_sync)
+            {
+                if (_generation != expectedGeneration || _lifetime is not { IsCancellationRequested: false }
+                    || _settings.MasterVolume == volume || NeedsCleanup) return;
+                _settings.MasterVolume = volume;
+            }
+            await SendGainAsync().ConfigureAwait(false);
+        }
+        finally { _serial.Release(); }
+    }
+
     /// <summary>
     /// One line that spells out every stage the audio passes through, so a
     /// quality report can be written from the desktop log alone.
@@ -835,10 +855,23 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     private async Task SendGainAsync()
     {
-        IEngineConnection? connection; string? session;
-        lock (_sync) { connection = _connection; session = _sessionId; }
-        if (connection is null || session is null || _receiver is null || Snapshot.State == PlaybackState.Pairing) return;
-        try { await connection.SendAsync(session, "set_gain", new { gain = Gain(_receiver) }, CancellationToken.None).ConfigureAwait(false); }
+        // Start reads Gain under the same writer. Earlier edits are included in
+        // start, and edits made while it is being written must follow it.
+        IEngineConnection? connection; string? session; double gain;
+        await _equalizerWriter.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_sync)
+            {
+                if (!_equalizerReady || _receiver is null) return;
+                connection = _connection; session = _sessionId; gain = Gain(_receiver);
+            }
+        }
+        finally { _equalizerWriter.Release(); }
+        // _serial orders gain edits. Leave the startup writer free so Stop can
+        // finish the worker and dispose the connection even if this write blocks.
+        if (connection is null || session is null) return;
+        try { await connection.SendAsync(session, "set_gain", new { gain }, CancellationToken.None).ConfigureAwait(false); }
         catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { log?.Invoke(L.Format("Volume command deferred to the next session: {0}", error.Message)); }
     }
     public void ClearNowPlaying() => _ = PublishNowPlayingAsync(null);

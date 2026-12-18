@@ -372,8 +372,15 @@ internal static class UiRegression
                 new Dictionary<string, string> { ["deviceid"] = "AA:BB:CC:DD:EE:01", ["model"] = "AudioAccessory6,1" })]);
             discovery.Publish(); await Until(() => app.Notice.Contains("模拟保存失败", StringComparison.Ordinal));
             Check(app.AllReceivers.Single().Id == "127.0.0.1:7000" && app.Settings.Receivers.ContainsKey("127.0.0.1:7000") && engine.CreatedCount == starts, "failed identity save preserves catalog preferences and playback", checks);
-            store.Fail = false; discovery.Publish();
+            store.Fail = false;
+            var saves = store.Saves;
+            app.MasterVolume = 37;
+            discovery.Publish();
             await Until(() => app.Snapshot.Receiver?.Id == "aabbccddee01" && vm.Receivers.Count == 2);
+            await app.FlushVolumeAsync();
+            Check(store.Saved.MasterVolume == 37 && store.Saves == saves + 1 &&
+                engine.Commands.Last(c => c.Text("command") is "start" or "set_gain").GetProperty("params").Number("gain") == .37,
+                "identity promotion applies the saved master gain to the active stream without another save", checks);
             Check(engine.CreatedCount == starts && app.Snapshot.IsActive, "identity promotion updates an active stream without reconnecting", checks);
             Check(app.Settings.ReadOptions("aabbccddee01").Hidden && !app.Settings.Receivers.ContainsKey("127.0.0.1:7000") && app.Receivers.Count == 0, "duplicate settings merge with hidden taking precedence", checks);
             Check(vm.Draft.ForceReconnect && vm.Draft.ReadOptions("aabbccddee01").StandbySeconds == 17 && vm.HasChanges, "open settings keeps unapplied changes through identity migration", checks);
