@@ -29,7 +29,7 @@ public sealed class SessionTests
             await Task.WhenAny(process.DisposedSignal.Task, release.Task).WaitAsync(cancellation);
             throw new ObjectDisposedException("engine");
         };
-        await using var controller = new SessionController(factory, new FakeAudio());
+        await using var controller = new SessionController(factory, new FakeAudio(), sessionRecords: _ => { });
         try
         {
             await controller.StartAsync(Pod(), Settings());
@@ -1267,7 +1267,7 @@ public sealed class SessionTests
             entered.TrySetResult();
             await release.Task.WaitAsync(cancellation);
         };
-        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio());
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
         var settings = Settings();
         await controller.StartAsync(Pod(), settings);
         Task update;
@@ -1289,7 +1289,7 @@ public sealed class SessionTests
     public async Task GainDuringHandshakeIsIncludedInStartWithoutAnEarlyCommand()
     {
         var process = new FakeConnection { RespondHello = false };
-        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio());
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
         var settings = Settings();
         await controller.StartAsync(Pod(), settings);
         await Until(() => process.Commands.Any(c => c.Command == "hello"));
@@ -1306,7 +1306,7 @@ public sealed class SessionTests
     {
         var first = new FakeConnection();
         var replacement = new FakeConnection();
-        await using var controller = new SessionController(new FakeFactory(first, replacement), new FakeAudio());
+        await using var controller = new SessionController(new FakeFactory(first, replacement), new FakeAudio(), sessionRecords: _ => { });
         await controller.StartAsync(Pod(), Settings());
         await first.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var owner = controller.CaptureAutomaticRequest().Generation;
