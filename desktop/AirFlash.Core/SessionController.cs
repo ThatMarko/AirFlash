@@ -402,7 +402,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         var next = _discoveredReceiver is { Online: true, Complete: true } discovered && discovered.Id == receiver.Id ? discovered : receiver;
         return next.IsSoftwareGroup ? SoftwareStereo.Resolve(next.Members.Concat(settings.ManualReceivers.Select(m => new Receiver(m.Id, m.Name, m.Host, m.Port) { IsManual = true })), settings).First(g => g.Id == next.Id) : next;
     }
-    private long BeginExplicitRequest() { lock (_sync) return ++_explicitIntent; }
+    public long BeginExplicitRequest() { lock (_sync) return ++_explicitIntent; }
     public async Task StartAsync(Receiver receiver, AppSettings settings, SessionStartIntent intent = SessionStartIntent.Manual)
     {
         if (intent == SessionStartIntent.Automatic)
@@ -410,10 +410,16 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             await TryStartAutomaticAsync(CaptureAutomaticRequest(), receiver, settings).ConfigureAwait(false);
             return;
         }
-        var request = BeginExplicitRequest();
+        await TryStartExplicitAsync(BeginExplicitRequest(), receiver, settings).ConfigureAwait(false);
+    }
+
+    // A delayed Play must retain the click's intent, even if the receiver ID is reused.
+    public async Task<bool> TryStartExplicitAsync(long explicitIntent, Receiver receiver, AppSettings settings)
+    {
+        if (explicitIntent != CaptureAutomaticRequest().ExplicitIntent) return false;
         ValidateStart(receiver, settings);
         await _serial.WaitAsync().ConfigureAwait(false);
-        try { await StartLockedAsync(receiver, settings, null, "user_play", intent: intent, expectedIntent: request).ConfigureAwait(false); }
+        try { return await StartLockedAsync(receiver, settings, null, "user_play", intent: SessionStartIntent.Manual, expectedIntent: explicitIntent).ConfigureAwait(false); }
         finally { _serial.Release(); }
     }
 
