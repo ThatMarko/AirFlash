@@ -686,7 +686,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             await StartAutomaticAsync(receiver);
             return;
         }
-        Session.InvalidateAutomaticRequests();
+        // Claim this click before validation or any await. Pair bypasses the settings gate.
+        var explicitIntent = Session.BeginExplicitRequest();
         if (IsStopping) return;
         if (_snapshot.IsActive && _snapshot.Receiver?.Id == receiver.Id) { await StopAsync(); return; }
         if (!MuteReady) return;
@@ -704,19 +705,24 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         await _settingsGate.WaitAsync();
         try
         {
-            if (_closing || _resetting || IsStopping || intent != _playIntent || !EngineReady || !MuteReady || Session.NeedsCleanup) return;
-            if (_settings.CaptureMode == "loopback") _defaultEndpoint = await _audio.GetDefaultEndpointIdAsync();
-            if (_closing || _resetting || IsStopping || intent != _playIntent) return;
+            if (!Current() || !EngineReady || !MuteReady || Session.NeedsCleanup) return;
+            string? endpoint;
+            try { endpoint = _settings.CaptureMode == "loopback" ? await _audio.GetDefaultEndpointIdAsync() : _defaultEndpoint; }
+            catch when (!Current()) { return; }
+            if (!Current() || !EngineReady || !MuteReady || Session.NeedsCleanup) return;
+            if (!await Session.TryStartExplicitAsync(explicitIntent, receiver, _settings.Clone()) || !Current()) return;
+            _defaultEndpoint = endpoint;
             _autoSuppressed = false;
             Notice = "";
             _autoAttempted.Add(receiver.Id);
-            await Session.StartAsync(receiver, _settings.Clone());
-            if (intent != _playIntent) return;
             _settings.LastReceiverId = receiver.Id;
             VolumeChanged();
         }
         finally { _settingsGate.Release(); }
         await FlushVolumeAsync();
+
+        bool Current() => !_closing && !_resetting && !IsStopping && intent == _playIntent
+            && Session.CaptureAutomaticRequest().ExplicitIntent == explicitIntent;
     }
     public Task StopAsync(bool userInitiated = true)
     {

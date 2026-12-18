@@ -10,6 +10,8 @@ internal static class UiAutomaticAdmission
 {
     public static async Task RunAsync(List<string> checks)
     {
+        await VerifySupersededPlayAsync(duringCleanup: false, checks);
+        await VerifySupersededPlayAsync(duringCleanup: true, checks);
         foreach (var change in new[] { "pair", "stop", "absent", "disabled", "duplicate" })
             await VerifyAsync(change, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: false, checks);
@@ -206,6 +208,65 @@ internal static class UiAutomaticAdmission
             change != "duplicate" && engine.Commands.Any(c => c.Text("command") == "start"))
             throw new InvalidOperationException($"Automatic admission after {change}: {snapshot.State}, saved receiver {store.Saved.LastReceiverId}.");
         checks.Add($"Delayed automatic admission after {change} preserves the requested session and saved settings");
+    }
+
+    private static async Task VerifySupersededPlayAsync(bool duringCleanup, List<string> checks)
+    {
+        var dispatcher = Application.Current.Dispatcher;
+        var limit = TimeSpan.FromSeconds(6);
+        var store = new MemoryStore();
+        var current = new Receiver("current", "Current", "192.0.2.1");
+        var candidate = new Receiver("candidate", "Candidate", "192.0.2.2");
+        var pairing = new Receiver("pairing", "Pairing", "192.0.2.3");
+        var discovery = new MockDiscovery { Items = [current, candidate, pairing] };
+        var engine = new MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(), engine, dispatcher);
+        var catalog = Signal();
+        app.CatalogChanged += () => catalog.TrySetResult();
+        discovery.Publish();
+        await catalog.Task.WaitAsync(limit);
+        var entered = Signal();
+        var release = Signal();
+        if (duringCleanup)
+        {
+            var started = Signal();
+            app.Session.Changed += state => { if (state.State == PlaybackState.Streaming) started.TrySetResult(); };
+            await app.ToggleAsync(current);
+            await started.Task.WaitAsync(limit);
+            await dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            engine.StopEntered = entered;
+            engine.StopGate = release;
+        }
+        else
+        {
+            store.SaveEntered = entered;
+            store.SaveGate = release;
+            app.MasterVolume = 37;
+        }
+        var last = store.Saved.LastReceiverId;
+        Task play, pair;
+        try
+        {
+            play = app.ToggleAsync(candidate);
+            await entered.Task.WaitAsync(limit);
+            pair = app.Session.PairAsync(pairing, app.Settings.Clone(), (_, _) => Task.FromResult<string?>(null));
+        }
+        finally { release.TrySetResult(); }
+        await Task.WhenAll(play, pair).WaitAsync(limit);
+        var snapshot = app.Session.Snapshot;
+        var stage = duringCleanup ? "cleanup" : "volume save";
+        if (snapshot.State != PlaybackState.Pairing || snapshot.Receiver?.Id != pairing.Id
+            || store.Saved.LastReceiverId != last || app.Settings.LastReceiverId != last
+            || (!duringCleanup && store.Saved.MasterVolume != 37)
+            || engine.Commands.Count(c => c.Text("command") == "start") != (duringCleanup ? 1 : 0))
+            throw new InvalidOperationException($"Pair during {stage} lost ownership or recorded the rejected Play.");
+
+        await app.StopAsync(userInitiated: false).WaitAsync(limit);
+        app.Settings.Options(candidate.Id).AutoConnect = true;
+        await app.TryAutoConnectAsync().WaitAsync(limit);
+        if (app.Session.Snapshot.Receiver?.Id != candidate.Id || store.Saved.LastReceiverId != candidate.Id)
+            throw new InvalidOperationException($"Rejected Play during {stage} consumed the automatic attempt.");
+        checks.Add($"Pair during {stage} supersedes Play without consuming its automatic attempt");
     }
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
