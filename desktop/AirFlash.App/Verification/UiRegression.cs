@@ -393,6 +393,15 @@ internal static class UiRegression
             && app.Session.Snapshot.Receiver?.Id == legacy.Id && app.Session.Snapshot.TargetLatency == 333 && engine.CreatedCount == 2,
             pairDuringSave ? "Pair during promotion cannot recreate retired preferences after an empty scan"
                 : "volume confirmation after a pairing migration cannot recreate a retired endpoint or reset its latency", checks);
+        // A restart can reuse the transport that was paired, even with an empty catalog.
+        var previous = engine.EmitEvent;
+        await app.Session.StartAsync(legacy, settings);
+        await Until(() => engine.EmitEvent != previous && ReferenceEquals(app.Snapshot, app.Session.Snapshot)
+            && app.Snapshot.State == PlaybackState.Streaming && app.Snapshot.DeviceVolume?.Status == "confirmed");
+        await app.FlushVolumeAsync();
+        Check(!app.Settings.Receivers.ContainsKey(legacy.Id) && !store.Saved.Receivers.ContainsKey(legacy.Id)
+            && app.Session.Snapshot.TargetLatency == 333 && engine.CreatedCount == 3,
+            "restarting a retained transport preserves the migrated preferences", checks);
     }
     private static async Task RunIdentityRegressionAsync(List<string> checks, string directory)
     {

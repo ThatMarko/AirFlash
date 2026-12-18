@@ -22,7 +22,6 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private readonly SemaphoreSlim _settingsGate = new(1, 1);
     private readonly Dictionary<string, Receiver> _known = [];
     public IReadOnlyDictionary<string, string> ReceiverMigrations { get; private set; } = new Dictionary<string, string>();
-    private long _volumeIdentityOwner;
     private readonly HashSet<string> _retiredVolumeIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _autoAttempted = [];
     private long _eligibilityRevision;
@@ -448,17 +447,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             ReceiverCatalog.ApplyMigrations(live, reconciliation.Migrations, currentSnapshot.Receiver?.Id);
             ReceiverCatalog.ApplyMigrations(baseline, reconciliation.Migrations, currentSnapshot.Receiver?.Id);
             _settings = SettingsMerge.Merge(baseline, live, reconciliation.Settings);
-            // Pair can retain an endpoint ID after its settings have migrated.
-            // A later empty scan must not recreate the retired options record.
-            if (_volumeIdentityOwner != owner.Generation)
-            {
-                _retiredVolumeIds.Clear();
-                _volumeIdentityOwner = owner.Generation;
-            }
-            if (currentSnapshot.Receiver is { } active)
-                foreach (var member in active.Members.Concat(active.Peers).Append(active))
-                    if (!member.IsManual && reconciliation.Migrations.TryGetValue(member.Id, out var target) && member.Id != target)
-                        _retiredVolumeIds.Add(member.Id);
+            TrackRetiredVolumeIds(reconciliation);
             _volumeDirty = revision != _editRevision;
             if (volumeWasDirty && !_volumeDirty && !_closing && !_resetting)
                 _pendingVolumeGeneration = await Session.TryApplySavedMasterVolumeAsync(owner, reconciliation.Settings.MasterVolume)
@@ -467,6 +456,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             var migrated = reconciliation.Migrations.Where(p => p.Key != p.Value && (originalSettings.Receivers.ContainsKey(p.Key) || currentSnapshot.Receiver?.Id == p.Key)).ToArray();
             if (migrated.Length > 0) AppPaths.Log("Receiver identity migrated: " + System.Text.Json.JsonSerializer.Serialize(migrated));
         }
+        else TrackRetiredVolumeIds(reconciliation);
         ReceiverMigrations = reconciliation.Migrations;
         list = reconciliation.Receivers;
         var before = AllReceivers;
@@ -761,6 +751,20 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (snapshot.Receiver is { } receiver && snapshot.DeviceVolume is { Status: "confirmed" } volume)
             RememberDeviceVolume(receiver.Id, volume.Actual);
     }
+    private void TrackRetiredVolumeIds(ReceiverReconciliation discovery)
+    {
+        // Pair may have started during persistence. Keep only IDs held by the
+        // current transport, including across a restart of that same endpoint.
+        if (Session.Snapshot.Receiver is not { } active) { _retiredVolumeIds.Clear(); return; }
+        var held = active.Members.Concat(active.Peers).Append(active)
+            .Where(member => !member.IsManual).Select(member => member.Id).ToHashSet(StringComparer.Ordinal);
+        _retiredVolumeIds.IntersectWith(held);
+        foreach (var id in held)
+            if (discovery.Migrations.TryGetValue(id, out var target) && id != target) _retiredVolumeIds.Add(id);
+        // An empty scan or a self-alias alone cannot restore the old identity.
+        foreach (var receiver in discovery.Receivers.SelectMany(r => r.Peers.Append(r)))
+            if (!receiver.IsManual && receiver.Online) _retiredVolumeIds.Remove(receiver.Id);
+    }
     private void RememberDeviceVolume(string id, int? value)
     {
         if (_closing || _resetting || value is not > 0) return;
@@ -768,7 +772,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (_snapshot.Receiver is not { } receiver) return;
         var active = receiver.IsSoftwareGroup ? _snapshot.MemberVolumes?.ContainsKey(id) == true : receiver.Id == id;
         if (!active) return;
-        var retired = _volumeIdentityOwner == Session.CaptureAutomaticRequest().Generation && _retiredVolumeIds.Contains(id);
+        var retired = _retiredVolumeIds.Contains(id) && !_settings.Receivers.ContainsKey(id);
         if (retired || ReceiverMigrations.GetValueOrDefault(id, id) != id || _settings.ReceiverAliases.GetValueOrDefault(id, id) != id)
         {
             var member = receiver.IsSoftwareGroup ? receiver.Members.Concat(receiver.Peers).FirstOrDefault(peer => peer.Id == id) : receiver;
@@ -934,7 +938,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             await _autostart.SetAsync(false);
             await _store.ResetAsync(); cleared = true;
             _settings = new(); _volumeDirty = false; _pendingVolumeGeneration = null; _editRevision++;
-            ReceiverMigrations = new Dictionary<string, string>(); _autoAttempted.Clear();
+            ReceiverMigrations = new Dictionary<string, string>(); _retiredVolumeIds.Clear(); _autoAttempted.Clear();
             _discovery.SetInterface(_settings.DiscoveryInterfaceId);
             _known.Clear(); MergeManualReceivers(); RefreshReceivers();
             RefreshLatencyChoices();
