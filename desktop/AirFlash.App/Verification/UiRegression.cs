@@ -351,8 +351,38 @@ internal static class UiRegression
         public IReadOnlyList<CaptureApplication> Items { get; set; } = [];
         public Task<IReadOnlyList<CaptureApplication>> RefreshAsync(CancellationToken cancellation = default) => Task.FromResult(Items);
     }
+    private static async Task VerifyPromotionDuringPairAsync(List<string> checks)
+    {
+        var legacy = new Receiver("192.0.2.10:7000", "Speaker", "192.0.2.10");
+        var promoted = legacy with { Id = "aabbccddee01", DeviceId = "aabbccddee01" };
+        var store = new UiSmoke.MemoryStore();
+        var settings = store.Load();
+        settings.Options(legacy.Id).LatencyMode = "custom";
+        settings.Options(legacy.Id).CustomBufferMs = 333;
+        store.Save(settings);
+        var discovery = new UiSmoke.MockDiscovery { Items = [promoted] };
+        var engine = new UiSmoke.MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, discovery, new UiSmoke.MockAutostart(), new UiSmoke.MockAudio(),
+            engine, Application.Current.Dispatcher);
+        await app.Session.PairAsync(legacy, settings, (_, _) => Task.FromResult<string?>(null));
+        await Until(() => engine.EmitEvent is not null);
+        discovery.Publish();
+        await Until(() => app.ReceiverMigrations.GetValueOrDefault(legacy.Id) == promoted.Id);
+        discovery.Items = [];
+        discovery.Publish();
+        await Until(() => !app.ReceiverMigrations.ContainsKey(legacy.Id));
+        engine.EmitEvent!(new { @event = "paired" });
+        await Until(() => app.Snapshot.State == PlaybackState.Streaming && app.Snapshot.DeviceVolume?.Status == "confirmed");
+        app.MasterVolume = 37;
+        await app.FlushVolumeAsync();
+        Check(!app.Settings.ReceiverAliases.ContainsKey(legacy.Id) && !app.Settings.Receivers.ContainsKey(legacy.Id)
+            && !store.Saved.Receivers.ContainsKey(legacy.Id) && store.Saved.ReadOptions(promoted.Id).CustomBufferMs == 333
+            && app.Session.Snapshot.Receiver?.Id == legacy.Id && app.Session.Snapshot.TargetLatency == 333 && engine.CreatedCount == 2,
+            "volume confirmation after a pairing migration cannot recreate a retired endpoint or reset its latency", checks);
+    }
     private static async Task RunIdentityRegressionAsync(List<string> checks, string directory)
     {
+        await VerifyPromotionDuringPairAsync(checks);
         var store = new UiSmoke.MemoryStore();
         var original = store.Load(); original.Options("AA:BB:CC:DD:EE:01").Hidden = true;
         original.Options("127.0.0.1:7000").Volume = 55; original.Options("history").StandbySeconds = 20;
