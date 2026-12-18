@@ -17,6 +17,14 @@ public sealed record NowPlaying(string Title, string Artist, string Album, strin
     /// track: the receiver's progress bar is driven by interpolating from the last
     /// reported start time, so a tiny position change is not worth a request.</summary>
     public const long ProgressThresholdMs = 1500;
+
+    internal long PositionAfter(TimeSpan elapsed)
+    {
+        var position = Math.Max(0, PositionMs);
+        if (Playing && elapsed > TimeSpan.Zero)
+            position += Math.Min(elapsed.Ticks / TimeSpan.TicksPerMillisecond, long.MaxValue - position);
+        return DurationMs > 0 ? Math.Min(position, DurationMs) : position;
+    }
 }
 
 /// <summary>Where Now Playing comes from. The Windows implementation reads SMTC;
