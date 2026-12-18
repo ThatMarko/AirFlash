@@ -791,7 +791,16 @@ impl MediaTransport {
     }
     pub fn service_buffered(&mut self, now: Instant) -> Result<()> {
         if let Some(sender) = &mut self.buffered {
-            sender.service(now).map_err(|e| {
+            let queued = sender.queued();
+            let result = sender.service(now);
+            // Only a complete frame leaves the TCP queue. An empty poll,
+            // partial write or backpressure gives no new evidence of progress.
+            let completed = queued - sender.queued();
+            if completed != 0 {
+                self.last_success = now;
+                self.metrics.packets_sent += completed as u64;
+            }
+            result.map_err(|e| {
                 Fault::new(self.remote.ip(), "buffered", "timeline_expired", true, e)
             })?;
         }
@@ -851,11 +860,7 @@ impl MediaTransport {
                 .map_err(|e| {
                     Fault::new(self.remote.ip(), "buffered", "timeline_expired", true, e)
                 })?;
-            sender.service(now).map_err(|e| {
-                Fault::new(self.remote.ip(), "buffered", "timeline_expired", true, e)
-            })?;
-            self.metrics.packets_sent += 1;
-            Ok(())
+            self.service_buffered(now)
         } else {
             let audio = &self.audio;
             let retries = &mut self.metrics.media_send_retries;
@@ -1337,6 +1342,91 @@ mod schedule_tests {
         assert!(health.check_control(false).is_ok());
         assert!(health.control_degraded().is_none());
     }
+    #[test]
+    fn only_completed_buffered_frames_refresh_media_health() {
+        use std::{io::Read, net::TcpListener};
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut media = MediaTransport::new(
+            Packetizer::new([1; 32], 7, 1000, 42),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            addr,
+        )
+        .unwrap();
+        media.connect_buffered(addr).unwrap();
+        let (mut peer, _) = server.accept().unwrap();
+        let window = Duration::from_secs(2);
+        peer.set_read_timeout(Some(window)).unwrap();
+        let start = Instant::now();
+        media.reset_watchdog(start);
+        let now = start + window;
+        media.service_buffered(now).unwrap();
+        assert!(!media.media_healthy(now, window));
+        assert_eq!(media.metrics.packets_sent, 0);
+
+        let health = Health::default();
+        health.degrade(Fault::new(
+            "127.0.0.1",
+            "feedback",
+            "feedback_timeout",
+            true,
+            "timeout",
+        ));
+        media
+            .send(&[0; rtp::PCM_BYTES], true, now, now, &health)
+            .unwrap();
+        let drain = |media: &mut MediaTransport, at| {
+            let limit = Instant::now() + window;
+            while media.buffered.as_ref().unwrap().queued() != 0 {
+                assert!(Instant::now() < limit);
+                media.service_buffered(at).unwrap();
+            }
+        };
+        drain(&mut media, now);
+        assert_eq!(media.metrics.packets_sent, 1);
+        let mut size = [0; 2];
+        peer.read_exact(&mut size).unwrap();
+        let mut body = vec![0; u16::from_be_bytes(size) as usize - 2];
+        peer.read_exact(&mut body).unwrap();
+        assert_eq!(body[1] & 0x7f, 103);
+        assert!(
+            health
+                .check_control(media.media_healthy(now, window))
+                .is_ok()
+        );
+
+        // A later service pass can finish a frame that enqueue couldn't write.
+        let later = now + window;
+        media.service_buffered(later).unwrap();
+        assert_eq!(media.metrics.packets_sent, 1);
+        media
+            .buffered
+            .as_mut()
+            .unwrap()
+            .enqueue(vec![42], later + window)
+            .unwrap();
+        assert!(!media.media_healthy(later, window));
+        drain(&mut media, later);
+        assert_eq!(media.metrics.packets_sent, 2);
+        assert!(media.media_healthy(later, window));
+        let expired = later + window;
+        media
+            .buffered
+            .as_mut()
+            .unwrap()
+            .enqueue(vec![43], expired)
+            .unwrap();
+        assert!(media.service_buffered(expired).is_err());
+        assert_eq!(media.metrics.packets_sent, 2);
+        assert!(
+            health
+                .check_control(media.media_healthy(expired, window))
+                .is_err()
+        );
+    }
+
     #[test]
     fn expired_udp_media_is_rejected_before_packetization_or_network_write() {
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
