@@ -3466,6 +3466,11 @@ fn transport_metrics(
     lead: &LiveLead,
 ) -> Json {
     telemetry.events_dropped = members.iter().map(|m| m.health.commands_dropped()).sum();
+    // Each member retains cumulative samples. Rebuild instead of adding prior intervals twice.
+    telemetry.rtx_gap = crate::telemetry::Histogram::default();
+    for member in members {
+        telemetry.rtx_gap.merge(&member.media.rtx_gap);
+    }
     let mut snapshot = telemetry.snapshot();
     if let Json::Object(ref mut fields) = snapshot {
         fields.insert("event".into(), json!("transport_metrics"));
@@ -3918,6 +3923,60 @@ mod tests {
         assert_eq!(options.latency_ms, 120);
         assert_eq!(options.peers[0].profile.latency_ms, Some(120));
     }
+    #[test]
+    fn retransmit_gap_reports_each_past_request_once_across_members() {
+        for rate in [44_100, 48_000] {
+            let (left, left_receiver, left_server) = local_member();
+            let (right, right_receiver, right_server) = local_member();
+            let mut members = [left, right];
+            for (member, (receiver, distance)) in members
+                .iter_mut()
+                .zip([(left_receiver, 3u16), (right_receiver, 32u16)])
+            {
+                let media = &mut member.media;
+                media.packetizer = Packetizer::with_rate([7; 32], 1, 0, 1, rate);
+                let destination = ("127.0.0.1", media.control_port().unwrap());
+                // The first sequence wraps. Ignore empty, current, future and
+                // exactly half-range requests without changing request accounting.
+                for (behind, count) in [(distance, 2), (1, 0), (0, 1), (u16::MAX, 1), (0x8000, 1)] {
+                    let [hi, lo] = 1u16.wrapping_sub(behind).to_be_bytes();
+                    receiver
+                        .send_to(&[0x80, 0xd5, 0, 1, hi, lo, 0, count], destination)
+                        .unwrap();
+                }
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while media.metrics.retransmit_requests < 5 {
+                    assert!(Instant::now() < deadline, "missing loopback requests");
+                    media.service_retransmits();
+                    thread::yield_now();
+                }
+                assert_eq!(media.metrics.retransmit_requested_packets, 5);
+            }
+            let schedule = MediaSchedule::new(Instant::now(), rate);
+            let mut telemetry = crate::telemetry::SessionTelemetry::new();
+            let mut expected = crate::telemetry::Histogram::default();
+            for distance in [3.0, 32.0] {
+                expected.observe(distance * 352_000.0 / f64::from(rate));
+            }
+            for _ in 0..2 {
+                let report = transport_metrics(
+                    &members,
+                    &schedule,
+                    &mut telemetry,
+                    Duration::from_millis(200),
+                    None,
+                    None,
+                    &LiveLead::default(),
+                );
+                assert_eq!(report["retransmit_gap"], expected.snapshot());
+                assert_eq!(telemetry.snapshot()["retransmit_gap"], expected.snapshot());
+            }
+            drop(members);
+            left_server.join().unwrap();
+            right_server.join().unwrap();
+        }
+    }
+
     #[test]
     fn transport_metrics_count_dropped_commands_across_member_inboxes() {
         let (left, _left_receiver, left_server) = local_member();

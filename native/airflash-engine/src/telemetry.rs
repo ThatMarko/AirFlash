@@ -71,6 +71,16 @@ impl Histogram {
     pub fn count(&self) -> u64 {
         self.count
     }
+    pub(crate) fn merge(&mut self, other: &Self) {
+        for (bucket, hits) in self.buckets.iter_mut().zip(&other.buckets) {
+            *bucket = bucket.saturating_add(*hits);
+        }
+        self.count += other.count;
+        self.below += other.below;
+        self.above += other.above;
+        self.sum_ms += other.sum_ms;
+        self.max_ms = self.max_ms.max(other.max_ms);
+    }
     pub fn mean_ms(&self) -> f64 {
         if self.count == 0 {
             0.0
@@ -721,6 +731,8 @@ pub struct SessionTelemetry {
     pub lateness: Histogram,
     pub lateness_interval: Histogram,
     pub capture_age: Histogram,
+    /// Audio time from the first requested packet to the next send sequence.
+    /// One observation per nonempty request behind the live edge, across peers.
     pub rtx_gap: Histogram,
 }
 impl SessionTelemetry {
