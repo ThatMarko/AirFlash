@@ -22,6 +22,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private readonly SemaphoreSlim _settingsGate = new(1, 1);
     private readonly Dictionary<string, Receiver> _known = [];
     public IReadOnlyDictionary<string, string> ReceiverMigrations { get; private set; } = new Dictionary<string, string>();
+    private long _volumeIdentityOwner;
+    private readonly HashSet<string> _retiredVolumeIds = new(StringComparer.Ordinal);
     private readonly HashSet<string> _autoAttempted = [];
     private long _eligibilityRevision;
     private int _pendingEligibility;
@@ -446,6 +448,17 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             ReceiverCatalog.ApplyMigrations(live, reconciliation.Migrations, currentSnapshot.Receiver?.Id);
             ReceiverCatalog.ApplyMigrations(baseline, reconciliation.Migrations, currentSnapshot.Receiver?.Id);
             _settings = SettingsMerge.Merge(baseline, live, reconciliation.Settings);
+            // Pair can retain an endpoint ID after its settings have migrated.
+            // A later empty scan must not recreate the retired options record.
+            if (_volumeIdentityOwner != owner.Generation)
+            {
+                _retiredVolumeIds.Clear();
+                _volumeIdentityOwner = owner.Generation;
+            }
+            if (currentSnapshot.Receiver is { } active)
+                foreach (var member in active.Members.Concat(active.Peers).Append(active))
+                    if (!member.IsManual && reconciliation.Migrations.TryGetValue(member.Id, out var target) && member.Id != target)
+                        _retiredVolumeIds.Add(member.Id);
             _volumeDirty = revision != _editRevision;
             if (volumeWasDirty && !_volumeDirty && !_closing && !_resetting)
                 _pendingVolumeGeneration = await Session.TryApplySavedMasterVolumeAsync(owner, reconciliation.Settings.MasterVolume)
@@ -755,10 +768,12 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (_snapshot.Receiver is not { } receiver) return;
         var active = receiver.IsSoftwareGroup ? _snapshot.MemberVolumes?.ContainsKey(id) == true : receiver.Id == id;
         if (!active) return;
-        if (ReceiverMigrations.ContainsKey(id) || _settings.ReceiverAliases.ContainsKey(id))
+        var retired = _volumeIdentityOwner == Session.CaptureAutomaticRequest().Generation && _retiredVolumeIds.Contains(id);
+        if (retired || ReceiverMigrations.GetValueOrDefault(id, id) != id || _settings.ReceiverAliases.GetValueOrDefault(id, id) != id)
         {
-            var member = receiver.IsSoftwareGroup ? receiver.Peers.FirstOrDefault(peer => peer.Id == id) : receiver;
+            var member = receiver.IsSoftwareGroup ? receiver.Members.Concat(receiver.Peers).FirstOrDefault(peer => peer.Id == id) : receiver;
             if (member is null || new SessionSettingsContext(AllReceivers, ReceiverMigrations).VolumeId(member, _settings) is not { } target) return;
+            if (retired && target == id) return;
             id = target;
         }
         if (_settings.ReadOptions(id).LastVolume == value) return;

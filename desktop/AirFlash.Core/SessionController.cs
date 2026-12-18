@@ -589,6 +589,10 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 edited = context?.MembershipChanged(software.Id) == true;
                 if (edited)
                 {
+                    // PairMembersAsync owns the original peer list. Never start
+                    // playback on a different set after those prompts finish.
+                    if (Snapshot.State == PlaybackState.Pairing)
+                        return await StopGroupAsync().ConfigureAwait(false);
                     next = context!.EditedGroup(software.Id);
                     if (next is not { Complete: true, Online: true })
                         return await StopGroupAsync().ConfigureAwait(false);
