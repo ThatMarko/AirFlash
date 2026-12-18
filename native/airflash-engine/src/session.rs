@@ -4078,6 +4078,18 @@ mod tests {
     /// probe and closes immediately without a request. Such connections are
     /// skipped: they are not `/info` probes and must not consume a response.
     fn status_probe_server_seq(responses: Vec<Option<u64>>) -> (SocketAddr, JoinHandle<()>) {
+        let (address, worker, _) = counted_status_probe_server(responses);
+        (address, worker)
+    }
+    fn counted_status_probe_server(
+        responses: Vec<Option<u64>>,
+    ) -> (
+        SocketAddr,
+        JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = requests.clone();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let worker = thread::spawn(move || {
@@ -4092,6 +4104,7 @@ mod tests {
                         continue;
                     };
                     assert!(request.first.starts_with("GET /info"));
+                    count.fetch_add(1, Ordering::Relaxed);
                     let mut body = Dictionary::new();
                     if let Some(flags) = status_flags {
                         body.insert("statusFlags".into(), Value::Integer(flags.into()));
@@ -4113,7 +4126,7 @@ mod tests {
                 }
             }
         });
-        (address, worker)
+        (address, worker, requests)
     }
     // Exercises the production media loop and TEARDOWN against two localhost
     // RTSP/UDP peers, with a synthetic capture queue and no HAP/audio devices.
@@ -5204,12 +5217,10 @@ mod tests {
     }
     #[test]
     fn an_unexpected_teardown_with_a_free_receiver_is_a_transport_fault() {
-        // The control symptom only triggers a probe. The fake receiver's fresh
-        // `/info` connections say statusFlags=0, so the confirmed verdict is a
-        // reclaim on a different connection rather than a fault. Q34 only
-        // consults statusFlags while the RTP side is unhealthy, so the poll
-        // happens after the media-health window has expired.
-        let (probe_addr, probe_server) = status_probe_server_seq(vec![Some(0), Some(0)]);
+        // The receiver reports Free twice after the media-health window expires.
+        // A confirmed Free ends the old association with a retryable fault.
+        let (probe_addr, probe_server, requests) =
+            counted_status_probe_server(vec![Some(0), Some(0)]);
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (mut member, worker, methods) =
             local_member_with_health(receiver.local_addr().unwrap(), None, Health::default());
@@ -5239,9 +5250,29 @@ mod tests {
             let events = emitted.lock().unwrap();
             assert!(
                 !events.iter().any(|event| event["code"] == "preempted"),
-                "one probe is not enough to reclaim"
+                "one probe is not enough to confirm a free receiver"
             );
         }
+        // A new symptom can arrive between the first verdict and confirmation.
+        // It belongs in the next probe's evidence without moving its deadline.
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        let before = emitted.lock().unwrap().len();
+        member
+            .health
+            .preemption_signal(preemption::Signal::ClockLost);
+        let (pending, _) = member.poll_preemption(
+            &Cancellation::default(),
+            &mut counters,
+            now + Duration::from_millis(1),
+            &|json| seen.lock().unwrap().push(json),
+        );
+        assert!(matches!(pending, PreemptionPoll::Waiting));
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(emitted.lock().unwrap().len(), before);
+        assert_eq!(
+            member.preemption.scheduled(),
+            Some(now + preemption::CONFIRM_DELAY)
+        );
         let (poll, _) = member.poll_preemption(
             &Cancellation::default(),
             &mut counters,
@@ -5263,13 +5294,17 @@ mod tests {
                 .is_err(),
             "a poisoned connection must never carry the reclaim's TEARDOWN"
         );
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
         {
             let events = emitted.lock().unwrap();
-            let evidence = events
+            let mut reports = events
                 .iter()
-                .find(|event| event["code"] == "preemption_evidence")
-                .expect("the control symptom must be logged as evidence");
-            assert_eq!(evidence["signals"][0], "unexpected_teardown");
+                .filter(|event| event["code"] == "preemption_evidence");
+            let evidence = reports.next().expect("the original control symptom");
+            assert_eq!(evidence["signals"], json!(["unexpected_teardown"]));
+            let confirmation = reports.next().expect("the intervening clock loss");
+            assert_eq!(confirmation["signals"], json!(["clock_lost"]));
+            assert!(reports.next().is_none());
             assert!(evidence["policy"].is_string());
             assert!(evidence["rtp_healthy"].is_boolean());
             assert!(evidence["packets_prepared"].is_number());
