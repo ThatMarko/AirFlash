@@ -1012,8 +1012,7 @@ impl Member {
                 .join()
                 .unwrap_or_else(|_| empty());
         }
-        let signals = self.health.take_preemption_signals();
-        for signal in &signals {
+        for signal in &self.health.take_preemption_signals() {
             if signal.ends_session()
                 || matches!(
                     signal,
@@ -1033,6 +1032,8 @@ impl Member {
         if !self.preemption.due(now) {
             return empty();
         }
+        // Include signals observed while waiting for confirmation or a liveness retry.
+        let signals = self.preemption.take_signals();
         // A receiver-initiated TEARDOWN is the only control-plane event that can
         // outvote a healthy RTP path. A lost PTP exchange or feedback connection
         // is evidence about an auxiliary channel, not proof of who owns the
@@ -2953,7 +2954,11 @@ fn send_packets(
                             if !can_drain(members) {
                                 return Ok(());
                             }
-                            if members[index].media.service_buffered(Instant::now()).is_err() {
+                            if members[index]
+                                .media
+                                .service_buffered(Instant::now())
+                                .is_err()
+                            {
                                 break 'drain;
                             }
                         }
