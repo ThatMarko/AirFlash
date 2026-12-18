@@ -67,6 +67,27 @@ public sealed class RemoteCommandTests
     }
 
     [Fact]
+    public void A_volume_only_report_preserves_the_level_without_requesting_an_action()
+    {
+        var command = Assert.Single(RemoteCommand.Parse(Json("""
+            {"event":"remote_command","host":"192.0.2.10","commands":[],"volume":0.5}
+            """)));
+        Assert.Equal(new RemoteCommand("volume", 0.5, "192.0.2.10"), command);
+        Assert.Equal(RemoteCommandTarget.None, command.Target);
+        Assert.Null(command.VirtualKey);
+    }
+
+    [Theory]
+    [InlineData("""{"commands":[],"volume":null}""")]
+    [InlineData("""{"commands":[],"volume":1.5}""")]
+    [InlineData("""{"commands":[],"volume":-0.1}""")]
+    [InlineData("""{"commands":[],"volume":"0.5"}""")]
+    [InlineData("""{"commands":[],"volume":1e999}""")]
+    [InlineData("""{"commands":"mute","volume":0.5}""")]
+    public void An_invalid_volume_or_command_array_does_not_create_a_report(string body)
+        => Assert.Empty(RemoteCommand.Parse(Json(body)));
+
+    [Fact]
     public void A_malformed_body_yields_nothing_instead_of_throwing()
     {
         Assert.Empty(RemoteCommand.Parse(default));

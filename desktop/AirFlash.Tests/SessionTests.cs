@@ -707,6 +707,27 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public async Task RemoteAudioReportsAreObservationsOnly()
+    {
+        var process = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
+        var observed = new ConcurrentQueue<RemoteCommand>();
+        var actions = new ConcurrentQueue<string>();
+        controller.RemoteCommandReceived += observed.Enqueue;
+        AirFlash.App.Input.RemoteCommandRouting.Connect(controller, () => true,
+            action => action(), key => actions.Enqueue($"key {key}"), (command, _) => actions.Enqueue(command.Name));
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        process.EmitData(new { @event = "remote_command", volume = 0.4 });
+        process.EmitData(new { @event = "remote_command", commands = new[] { "unsupported", "pause" } });
+        await Until(() => actions.Contains("pause"));
+        Assert.Equal(["pause"], actions);
+        Assert.Equal([new RemoteCommand("volume", 0.4), new("unsupported"), new("pause")], observed);
+        Assert.False(controller.Muted);
+        Assert.DoesNotContain(process.Commands, command => command.Command is "set_gain" or "set_device_volume");
+    }
+
+    [Fact]
     public async Task RemoteCommandsRequireTheStreamingSessionAndMatchingPeer()
     {
         var process = new FakeConnection(autoReady: false);
