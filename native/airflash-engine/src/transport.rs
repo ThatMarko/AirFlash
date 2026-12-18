@@ -1294,6 +1294,53 @@ mod schedule_tests {
         assert!(health.check_control(false).is_err());
     }
     #[test]
+    fn unsolicited_overflow_preserves_teardown_for_feedback_exactly_once() {
+        use std::io::Write;
+        for (first, last) in [
+            ("OPTIONS", "OPTIONS"),
+            ("OPTIONS", "TEARDOWN"),
+            ("TEARDOWN", "OPTIONS"),
+            ("TEARDOWN", "TEARDOWN"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut connection = Connection::connect(address, Cancellation::default()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            let group_ended = Arc::default();
+            connection.share_receiver_end(&group_ended);
+            let methods = [first, "OPTIONS", "OPTIONS", "OPTIONS", last];
+            for (i, method) in methods.iter().enumerate() {
+                write!(peer, "{method} /stream RTSP/1.0\r\nCSeq: {i}\r\n\r\n").unwrap();
+            }
+            let error = connection
+                .request("SET_PARAMETER", "/stream", &[], &[])
+                .unwrap_err();
+            assert_eq!(error.to_string(), "unsolicited request flood");
+
+            let ended = methods.contains(&"TEARDOWN");
+            let connection = Mutex::new(connection);
+            let health = Health::default();
+            let fault = drain_incoming(&connection, "127.0.0.1", &health);
+            assert_eq!(
+                fault.as_ref().map(|f| f.code.as_str()),
+                ended.then_some("peer_teardown"),
+                "{methods:?}"
+            );
+            assert!(drain_incoming(&connection, "127.0.0.1", &health).is_none());
+            assert_eq!(health.ownership_uncertain(), ended);
+            let signals = health.take_preemption_signals();
+            if ended {
+                assert_eq!(signals, [Signal::UnexpectedTeardown]);
+            } else {
+                assert!(signals.is_empty());
+            }
+            assert_eq!(
+                group_ended.load(std::sync::atomic::Ordering::Acquire),
+                ended
+            );
+        }
+    }
+    #[test]
     fn control_plane_faults_keep_playing_while_media_is_healthy() {
         let health = Health::default();
         health.degrade(Fault::new(
