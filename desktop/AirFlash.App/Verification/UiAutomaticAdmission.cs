@@ -10,6 +10,8 @@ internal static class UiAutomaticAdmission
 {
     public static async Task RunAsync(List<string> checks)
     {
+        foreach (var edit in new[] { "remove", "address", "port", "hide", "rename" })
+            await VerifyQueuedManualPlayAsync(edit, checks);
         await VerifySupersededPlayAsync(duringCleanup: false, checks);
         await VerifySupersededPlayAsync(duringCleanup: true, checks);
         foreach (var change in new[] { "pair", "stop", "absent", "disabled", "duplicate" })
@@ -267,6 +269,67 @@ internal static class UiAutomaticAdmission
         if (app.Session.Snapshot.Receiver?.Id != candidate.Id || store.Saved.LastReceiverId != candidate.Id)
             throw new InvalidOperationException($"Rejected Play during {stage} consumed the automatic attempt.");
         checks.Add($"Pair during {stage} supersedes Play without consuming its automatic attempt");
+    }
+
+    private static async Task VerifyQueuedManualPlayAsync(string edit, List<string> checks)
+    {
+        var limit = TimeSpan.FromSeconds(6);
+        var store = new MemoryStore();
+        var settings = store.Load();
+        settings.LastReceiverId = "previous";
+        var manual = new ManualReceiver("manual", "Speaker", "192.0.2.10", 7100);
+        settings.ManualReceivers.Add(manual);
+        store.Save(settings);
+        var engine = new MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, new MockDiscovery { Items = [] }, new MockAutostart(),
+            new MockAudio(), engine, Application.Current.Dispatcher);
+        var selected = app.AllReceivers.Single();
+        var draft = app.Settings.Clone();
+        switch (edit)
+        {
+            case "remove": draft.ManualReceivers.Clear(); break;
+            case "address": draft.ManualReceivers[0] = manual with { Host = "192.0.2.20" }; break;
+            case "port": draft.ManualReceivers[0] = manual with { Port = 7101 }; break;
+            case "hide": draft.Options(manual.Id).Hidden = true; break;
+            case "rename": draft.ManualReceivers[0] = manual with { Name = "Renamed" }; break;
+        }
+        var started = Signal();
+        app.Session.Changed += state => { if (state.State == PlaybackState.Streaming) started.TrySetResult(); };
+        var entered = store.SaveEntered = Signal();
+        var release = store.SaveGate = Signal();
+        var apply = app.ApplyAsync(app.Settings, draft);
+        Task play;
+        bool queued;
+        try
+        {
+            await entered.Task.WaitAsync(limit);
+            play = app.ToggleAsync(selected);
+            queued = !play.IsCompleted;
+        }
+        finally { release.TrySetResult(); }
+        await apply.WaitAsync(limit);
+        var rejected = false;
+        try { await play.WaitAsync(limit); }
+        catch (InvalidOperationException error) when (error.Message == L.Get("The receiver is unavailable.")) { rejected = true; }
+        if (!queued || !store.Saved.ManualReceivers.SequenceEqual(draft.ManualReceivers)
+            || store.Saved.ReadOptions(manual.Id).Hidden != (edit == "hide"))
+            throw new InvalidOperationException($"Manual Play did not wait for the saved {edit} edit.");
+        if (edit != "rename")
+        {
+            if (!rejected || engine.CreatedCount != 0 || app.Session.Snapshot.State != PlaybackState.Idle
+                || app.Settings.LastReceiverId != settings.LastReceiverId || store.Saved.LastReceiverId != settings.LastReceiverId)
+                throw new InvalidOperationException($"Queued manual Play survived {edit}: state={app.Session.Snapshot.State}, opens={engine.CreatedCount}, last={store.Saved.LastReceiverId}.");
+            checks.Add($"Queued manual Play rejects {edit} without opening an engine or changing the last receiver");
+            if (edit is "remove" or "hide") return;
+            await app.ToggleAsync(app.AllReceivers.Single()).WaitAsync(limit);
+        }
+        await started.Task.WaitAsync(limit);
+        var current = draft.ManualReceivers.Single();
+        var peer = engine.Commands.Single(command => command.Text("command") == "start").GetProperty("params").GetProperty("peers")[0];
+        if (engine.CreatedCount != 1 || peer.Text("host") != current.Host || peer.Integer("port") != current.Port
+            || app.Session.Snapshot.Receiver?.Name != current.Name || store.Saved.LastReceiverId != current.Id)
+            throw new InvalidOperationException($"Manual Play lost the saved route after {edit}.");
+        checks.Add($"Manual Play uses the saved name, address and port after {edit}");
     }
 
     private static TaskCompletionSource Signal() => new(TaskCreationOptions.RunContinuationsAsynchronously);

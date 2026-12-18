@@ -717,6 +717,16 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             try { endpoint = _settings.CaptureMode == "loopback" ? await _audio.GetDefaultEndpointIdAsync() : _defaultEndpoint; }
             catch when (!Current()) { return; }
             if (!Current() || !EngineReady || !MuteReady || Session.NeedsCleanup) return;
+            // Apply may have edited the manual row while Play waited for the settings gate.
+            // A rename keeps the route, but a new destination needs a new click.
+            if (receiver.IsManual)
+            {
+                if (!_known.TryGetValue(receiver.Id, out var manual) || !manual.IsManual || !manual.Online
+                    || _settings.ReadOptions(manual.Id).Hidden || manual.Port != receiver.Port
+                    || !StringComparer.OrdinalIgnoreCase.Equals(manual.Address, receiver.Address))
+                    throw new InvalidOperationException(L.Get("The receiver is unavailable."));
+                receiver = _settings.WithDisplayName(manual);
+            }
             if (!await Session.TryStartExplicitAsync(explicitIntent, receiver, _settings.Clone()) || !Current()) return;
             _defaultEndpoint = endpoint;
             _autoSuppressed = false;
