@@ -140,6 +140,23 @@ internal static class ReceiverSettingsRegression
             await app.ToggleAsync(app.AllReceivers.Single(r => r.IsSoftwareGroup)); await Until(() => app.Snapshot.State == PlaybackState.Streaming);
             var start = engine.Commands.Last(c => c.Text("command") == "start").GetProperty("params");
             Check(start.Text("group_mode") == "multi_room" && start.GetProperty("peers").GetArrayLength() == 3, "multi-room playback starts every saved speaker", checks);
+            var full = app.Settings.Clone();
+            var reduced = full.Clone();
+            reduced.SoftwareGroups.Single().Members.RemoveAt(2);
+            var before = engine.CreatedCount;
+            await app.ApplyAsync(full, reduced);
+            await Until(() => engine.CreatedCount == before + 1 && app.Snapshot.State == PlaybackState.Streaming
+                && app.Snapshot.Receiver?.Members.Length == 2);
+
+            var restored = await app.ApplyAsync(reduced, full);
+            Check(restored.AudioError is null && app.Session.Snapshot.State != PlaybackState.Error,
+                "adding a discovered room during playback resolves it outside the previous transport", checks);
+            await Until(() => engine.CreatedCount == before + 2 && app.Snapshot.State == PlaybackState.Streaming
+                && app.Snapshot.Receiver?.Members.Length == 3);
+            var restarted = engine.Commands.Last(c => c.Text("command") == "start").GetProperty("params");
+            Check(restarted.Text("group_mode") == "multi_room" && restarted.GetProperty("peers").EnumerateArray()
+                .Select(peer => peer.Text("receiver_id")).SequenceEqual(full.SoftwareGroups.Single().MemberIds),
+                "the next start uses exactly the members selected in the editor", checks);
             await app.StopAsync();
         }
         finally { window.Close(); }
