@@ -28,11 +28,31 @@ public sealed record Receiver(string Id, string Name, string Address, int Port =
         .Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count();
     // An overfull pair remains visible as 3/2 rather than looking ready.
     [JsonIgnore] public int GroupDisplayMemberCount => IsSoftwareGroup || Members.Length > 2 ? Members.Length : NativeHostCount;
+    private bool ValidSoftwareGroupSize => GroupMode switch
+    {
+        "multi_room" => Members.Length >= 2,
+        "" or "software_stereo" => Members.Length == 2,
+        _ => false
+    };
     public bool Complete => !IsGroup || (IsSoftwareGroup
-        ? Members.Length >= 2 && Members.All(m => m.Online && (m.IsGroup
+        ? ValidSoftwareGroupSize && Members.All(m => m.Online && (m.IsGroup
             ? GroupMode == "multi_room" && !m.IsSoftwareGroup && m.Complete
             : m.StereoId.Length == 0))
         : Members.Length == 2 && NativeHostCount == 2);
+    // A native pair occupies one room but contributes two physical peers.
+    // Distinct device IDs cannot make the same host usable twice.
+    internal bool HasDistinctSoftwareMembers
+    {
+        get
+        {
+            var devices = new HashSet<string>(StringComparer.Ordinal);
+            var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var peer in Peers)
+                if (string.IsNullOrWhiteSpace(peer.Address) || !hosts.Add(ReceiverIdentity.NormalizeHost(peer.Address))
+                    || !devices.Add(PhysicalKey(peer.DeviceId, peer.Address))) return false;
+            return true;
+        }
+    }
     /// <summary>TXT-only four-state label; missing features never become classic.</summary>
     public AirPlayCapability Support => AirPlayCapabilityClassifier.Classify(Features, SourceVersion);
     /// <summary>WAC's routing predicate: TXT bit 40 and <c>srcvers &gt;= 354.54.6</c>.</summary>

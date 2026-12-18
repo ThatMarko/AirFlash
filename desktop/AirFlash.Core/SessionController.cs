@@ -27,6 +27,7 @@ public sealed record SessionTiming(TimeSpan Connect, TimeSpan Read, TimeSpan Pin
 public sealed class SessionController(IEngineFactory factory, IAudioService audio, Action<string>? log = null, SessionTiming? timing = null, Action<DesktopSessionRecord>? sessionRecords = null, TimeProvider? clock = null) : IAsyncDisposable
 {
     private readonly SemaphoreSlim _serial = new(1, 1);
+    internal Func<string, CancellationToken, Task<string>> ResolveHostAsync { get; init; } = ResolveAsync;
     // This intent changes synchronously on a user's command, even when the command is queued behind _serial.
     private long _explicitIntent;
     private bool _admissionClosed;
@@ -498,13 +499,33 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         if (!receiver.Complete) throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("All multi-room members must be online.") : L.Get("Both stereo pair members must be online."));
         if (settings.Validate() is { } validation) throw new ArgumentException(validation, nameof(settings));
         if (LatencyPolicy.ForceConflict(settings, receiver) is { } conflict) throw new InvalidOperationException(conflict);
-        if (receiver.IsSoftwareGroup)
+        ValidateSoftwareGroup(receiver);
+    }
+    private static void ValidateSoftwareGroup(Receiver receiver)
+    {
+        if (receiver.IsSoftwareGroup && (!receiver.Online || !receiver.Complete || !receiver.HasDistinctSoftwareMembers))
+            throw new InvalidOperationException(DistinctMembersMessage(receiver));
+    }
+    private static string DistinctMembersMessage(Receiver receiver) => receiver.GroupMode == "multi_room"
+        ? L.Get("Multi-room groups require distinct independent receivers.") : L.Get("Stereo groups require two distinct independent receivers.");
+    private async Task<List<(Receiver Member, string Host)>> ResolvePeersAsync(Receiver receiver, CancellationToken cancellation)
+    {
+        if (!receiver.IsGroup) return [(receiver, await ResolveHostAsync(receiver.Address, cancellation).ConfigureAwait(false))];
+
+        // Pair sends one command at a time. Resolve the whole group before the first
+        // command so an alias in a later room cannot pair an earlier speaker twice.
+        var peers = new List<(Receiver, string)>();
+        var hosts = new HashSet<System.Net.IPAddress>();
+        foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
         {
-            var distinctCount = receiver.Peers.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count();
-            var expectedCount = receiver.GroupMode == "multi_room" ? receiver.Peers.Count() : 2;
-            if (!receiver.Online || distinctCount != expectedCount || (receiver.GroupMode == "multi_room" && expectedCount < 2))
-                throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Multi-room groups require distinct independent receivers.") : L.Get("Stereo groups require two distinct independent receivers."));
+            var host = await ResolveHostAsync(member.Address, cancellation).ConfigureAwait(false);
+            if (!System.Net.IPAddress.TryParse(host, out var address)
+                || address.AddressFamily != AddressFamily.InterNetwork || address.Equals(System.Net.IPAddress.Any))
+                throw new NetworkFailure(L.Format("Cannot resolve IPv4 address: {0}", member.Address));
+            if (!hosts.Add(address)) throw new EngineFailure(new("duplicate_peer", "", "desktop", DistinctMembersMessage(receiver), false));
+            peers.Add((member, address.ToString()));
         }
+        return peers;
     }
     // The endpoint lookup ran outside controller serialization. Return true only
     // when the caller can consume that observation for the current owner.
@@ -556,6 +577,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     {
         var request = BeginExplicitRequest();
         if (!receiver.Complete) throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Wait until all multi-room members are online before pairing.") : L.Get("Wait until both stereo pair members are online before pairing."));
+        ValidateSoftwareGroup(receiver);
         await _serial.WaitAsync().ConfigureAwait(false);
         try { await StartLockedAsync(receiver, settings, requestPin, "user_pair", intent: SessionStartIntent.Manual, expectedIntent: request).ConfigureAwait(false); }
         finally { _serial.Release(); }
@@ -731,6 +753,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         => UpdateReceiverAsync(receiver, settings, CaptureAutomaticRequest());
     private async Task UpdateReceiverAsync(Receiver receiver, AppSettings settings, AutomaticRequest request)
     {
+        ValidateSoftwareGroup(receiver);
         await _serial.WaitAsync().ConfigureAwait(false);
         if (request != CaptureAutomaticRequest())
         {
@@ -791,9 +814,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     || receiver.IsGroup != previous.IsGroup || receiver.Id != migrations.GetValueOrDefault(previous.Id, previous.Id)) return;
                 var settings = _settings.Clone();
                 ReceiverCatalog.ApplyMigrations(settings, migrations, previous.Id);
-                var expectedDistinct = receiver.GroupMode == "multi_room" ? receiver.Peers.Count() : 2;
-                if (receiver.Online && receiver.Complete && (!receiver.IsSoftwareGroup || receiver.Peers.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count() == expectedDistinct
-                    && receiver.Peers.Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() == expectedDistinct)) _discoveredReceiver = receiver;
+                if (receiver.Online && receiver.Complete && (!receiver.IsSoftwareGroup || receiver.HasDistinctSoftwareMembers)) _discoveredReceiver = receiver;
                 Receiver Identity(Receiver active, Receiver discovered) => active with { Id = discovered.Id, Name = discovered.Name, DeviceId = discovered.DeviceId,
                     Model = discovered.Model, GroupName = discovered.GroupName, Aliases = discovered.Aliases };
                 var retained = Identity(previous, receiver);
@@ -1165,9 +1186,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 var resolvedPeers = new List<Receiver>();
                 string? volumeHost = null;
                 var hosts = new Dictionary<string, string>();
-                foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
+                foreach (var (member, host) in await ResolvePeersAsync(receiver, cancellation).ConfigureAwait(false))
                 {
-                    var host = await ResolveAsync(member.Address, cancellation).ConfigureAwait(false);
                     volumeHost ??= host;
                     hosts[member.Id] = host;
                     resolvedPeers.Add(member with { Address = host });
@@ -1586,7 +1606,18 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     private async Task PairMembersAsync(Receiver receiver, Func<Receiver, CancellationToken, Task<string?>> requestPin, long epoch, CancellationToken cancellation)
     {
-        foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
+        if (!receiver.IsGroup)
+        {
+            await PairMemberAsync(receiver, null).ConfigureAwait(false);
+            return;
+        }
+        foreach (var (member, host) in await ResolvePeersAsync(receiver, cancellation).ConfigureAwait(false))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            await PairMemberAsync(member, host).ConfigureAwait(false);
+        }
+
+        async Task PairMemberAsync(Receiver member, string? host)
         {
             if (EndIfShuttingDown(epoch)) throw new PairCancelledException();
             await using var connection = factory.Open();
@@ -1597,7 +1628,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 Publish(epoch, PlaybackState.Pairing, L.Format("Pairing {0} ({1})", member.Name, member.Address));
                 await connection.SendAsync(session, "hello", null, cancellation).ConfigureAwait(false);
                 EngineHandshake.RequireCapabilities(await ReadEventAsync(connection, session, _timing.Connect, cancellation).ConfigureAwait(false), member.RequiresPassword ? ["receiver_password"] : []);
-                await connection.SendAsync(session, "pair", new { password_required = member.RequiresPassword, peer = new { host = await ResolveAsync(member.Address, cancellation).ConfigureAwait(false), port = member.Port } }, cancellation).ConfigureAwait(false);
+                host ??= await ResolveHostAsync(member.Address, cancellation).ConfigureAwait(false);
+                await connection.SendAsync(session, "pair", new { password_required = member.RequiresPassword, peer = new { host, port = member.Port } }, cancellation).ConfigureAwait(false);
                 await using var events = new PairingEvents(this, connection, session, cancellation);
                 while (true)
                 {
