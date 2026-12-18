@@ -157,6 +157,18 @@ internal static class ReceiverSettingsRegression
             Check(restarted.Text("group_mode") == "multi_room" && restarted.GetProperty("peers").EnumerateArray()
                 .Select(peer => peer.Text("receiver_id")).SequenceEqual(full.SoftwareGroups.Single().MemberIds),
                 "the next start uses exactly the members selected in the editor", checks);
+            var missing = reduced.SoftwareGroups.Single().MemberIds.Last();
+            discovery.Items = discovery.Items.Where(row => row.Id != missing).ToArray();
+            discovery.Publish();
+            await Until(() => !app.AllReceivers.Single(r => r.IsSoftwareGroup).Complete);
+            var hot = full.Clone();
+            hot.MasterVolume = hot.MasterVolume == 50 ? 51 : 50;
+            Check((await app.ApplyAsync(full, hot)).AudioUpdated && app.Session.Snapshot.State == PlaybackState.Streaming
+                && engine.CreatedCount == before + 2, "a passive discovery gap and a volume edit keep the working group", checks);
+            var incomplete = await app.ApplyAsync(hot, reduced);
+            Check(!incomplete.AudioUpdated && !app.Session.Snapshot.IsActive && engine.CreatedCount == before + 2
+                && store.Saved.SoftwareGroups.Single().MemberIds.SequenceEqual(reduced.SoftwareGroups.Single().MemberIds),
+                "editing membership saves the group but reports missing rooms without starting an incomplete transport", checks);
             await app.StopAsync();
         }
         finally { window.Close(); }
