@@ -1,4 +1,6 @@
+using AirFlash.App.Input;
 using AirFlash.Core;
+using Windows.Media;
 using Windows.Media.Control;
 using PlaybackStatus = Windows.Media.Control.GlobalSystemMediaTransportControlsSessionPlaybackStatus;
 namespace AirFlash.App.Metadata;
@@ -35,13 +37,31 @@ public sealed class SmtcNowPlayingSource(Action<string>? log = null, Func<long?>
     {
         try
         {
+            if (command.Target != RemoteCommandTarget.MediaSession || !current()) return;
+            var manager = _manager ??= GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask(cancellation).GetAwaiter().GetResult();
             if (!current()) return;
-            _manager ??= GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask(cancellation).GetAwaiter().GetResult();
-            if (!current()) return;
-            var session = _manager.GetCurrentSession();
+            var session = manager.GetCurrentSession();
             if (session is null || !current()) return;
-            if (command.Name == "play") session.TryPlayAsync().AsTask(cancellation).GetAwaiter().GetResult();
-            else if (command.Name == "pause") session.TryPauseAsync().AsTask(cancellation).GetAwaiter().GetResult();
+            var app = session.SourceAppUserModelId;
+            var playback = session.GetPlaybackInfo();
+            var controls = playback.Controls;
+            var shuffle = playback.IsShuffleActive != true;
+            var repeat = playback.AutoRepeatMode switch
+            {
+                MediaPlaybackAutoRepeatMode.List => MediaPlaybackAutoRepeatMode.Track,
+                MediaPlaybackAutoRepeatMode.Track => MediaPlaybackAutoRepeatMode.None,
+                _ => MediaPlaybackAutoRepeatMode.List,
+            };
+            RemoteCommandRouting.ApplyPlayerCommand(command,
+                () => !string.IsNullOrEmpty(app) && manager.GetCurrentSession()?.SourceAppUserModelId == app
+                    && !cancellation.IsCancellationRequested && current(),
+                play: controls.IsPlayEnabled ? () => Complete(session.TryPlayAsync()) : null,
+                pause: controls.IsPauseEnabled ? () => Complete(session.TryPauseAsync()) : null,
+                shuffle: controls.IsShuffleEnabled ? () => Complete(session.TryChangeShuffleActiveAsync(shuffle)) : null,
+                repeat: controls.IsRepeatEnabled ? () => Complete(session.TryChangeAutoRepeatModeAsync(repeat)) : null);
+
+            void Complete(Windows.Foundation.IAsyncOperation<bool> operation)
+                => operation.AsTask(cancellation).GetAwaiter().GetResult();
         }
         catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
         catch (Exception error) { log?.Invoke($"Remote media command failed: {Detail(error)}"); }

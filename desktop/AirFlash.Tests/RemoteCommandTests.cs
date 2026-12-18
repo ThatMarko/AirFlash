@@ -1,4 +1,5 @@
 using System.Text.Json;
+using AirFlash.App.Input;
 using AirFlash.Core;
 using Xunit;
 namespace AirFlash.Tests;
@@ -6,6 +7,31 @@ namespace AirFlash.Tests;
 public sealed class RemoteCommandTests
 {
     private static JsonElement Json(string text) => JsonDocument.Parse(text).RootElement.Clone();
+
+    [Theory]
+    [InlineData("play")]
+    [InlineData("pause")]
+    [InlineData("shuffle_next")]
+    [InlineData("repeat_next")]
+    public void Player_commands_require_an_enabled_control_and_current_owner(string name)
+    {
+        var command = new RemoteCommand(name);
+        Assert.Equal(RemoteCommandTarget.MediaSession, command.Target);
+        Assert.Null(command.VirtualKey);
+        var actions = new List<string>();
+        void Apply(bool current, bool enabled) =>
+            RemoteCommandRouting.ApplyPlayerCommand(command, () => current,
+                enabled || name != "play" ? () => actions.Add("play") : null,
+                enabled || name != "pause" ? () => actions.Add("pause") : null,
+                enabled || name != "shuffle_next" ? () => actions.Add("shuffle_next") : null,
+                enabled || name != "repeat_next" ? () => actions.Add("repeat_next") : null);
+
+        Apply(current: false, enabled: true);
+        Apply(current: true, enabled: false);
+        Assert.Empty(actions);
+        Apply(current: true, enabled: true);
+        Assert.Equal([name], actions);
+    }
 
     [Fact]
     public void Commands_map_to_the_matching_media_keys()
@@ -43,6 +69,9 @@ public sealed class RemoteCommandTests
     [Fact]
     public void A_malformed_body_yields_nothing_instead_of_throwing()
     {
+        Assert.Empty(RemoteCommand.Parse(default));
+        Assert.Empty(RemoteCommand.Parse(Json("null")));
+        Assert.Empty(RemoteCommand.Parse(Json("[]")));
         Assert.Empty(RemoteCommand.Parse(Json("""{"event":"remote_command"}""")));
         Assert.Empty(RemoteCommand.Parse(Json("""{"commands":"next"}""")));
         Assert.Empty(RemoteCommand.Parse(Json("""{"commands":[1,2]}""")));

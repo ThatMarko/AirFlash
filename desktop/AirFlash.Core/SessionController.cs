@@ -1177,6 +1177,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         else if (kind == "remote_command" && startedAt != 0)
                         {
+                            if (!RemoteCommand.MatchesPeer(item, hosts)) continue;
                             Func<bool> current;
                             lock (_sync)
                             {

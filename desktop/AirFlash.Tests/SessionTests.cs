@@ -707,6 +707,34 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public async Task RemoteCommandsRequireTheStreamingSessionAndMatchingPeer()
+    {
+        var process = new FakeConnection(autoReady: false);
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
+        var delivered = new ConcurrentQueue<string>();
+        AirFlash.App.Input.RemoteCommandRouting.Connect(controller, () => true, action => action(),
+            key => delivered.Enqueue($"key {key}"), (command, current) => { if (current()) delivered.Enqueue(command.Name); });
+        await controller.StartAsync(Pod(), Settings());
+        await process.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var shuffle = new { @event = "remote_command", receiver_id = "a", host = "127.0.0.1", commands = new[] { "shuffle_next" } };
+        process.EmitData(shuffle);
+        process.Emit("streaming");
+        process.EmitData(shuffle, "wrong-session");
+        process.EmitData(shuffle with { receiver_id = "b" });
+        process.EmitData(shuffle with { host = "192.0.2.1" });
+        process.EmitData(new { @event = "remote_command", host = 3, commands = new[] { "shuffle_next" } });
+        process.EmitData(shuffle with { commands = ["unknown", "shuffle_next"] });
+        process.Emit("standby");
+        process.EmitData(shuffle);
+        process.Emit("resuming");
+        process.EmitData(shuffle);
+        process.Emit("streaming");
+        process.EmitData(shuffle with { commands = ["repeat_next"] });
+        await Until(() => delivered.Contains("repeat_next"));
+        Assert.Equal(["shuffle_next", "repeat_next"], delivered);
+    }
+
+    [Fact]
     public async Task RemoteCommandsQueuedBeforeStopCannotReachThePlayer()
     {
         var process = new FakeConnection();
@@ -748,10 +776,12 @@ public sealed class SessionTests
             (command, current) => jobs.Writer.TryWrite(() => { if (current()) delivered.Add(command.Name); }));
         async Task<Action> Capture(FakeConnection process)
         {
-            process.EmitData(new { @event = "remote_command", commands = new[] { "next", "pause" } });
-            var key = await jobs.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
-            var media = await jobs.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
-            return () => { key(); media(); };
+            string[] commands = ["next", "pause", "shuffle_next", "repeat_next"];
+            process.EmitData(new { @event = "remote_command", commands });
+            var queued = new List<Action>();
+            foreach (var _ in commands)
+                queued.Add(await jobs.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3)));
+            return () => { foreach (var job in queued) job(); };
         }
 
         await controller.StartAsync(Pod(), Settings());
@@ -775,13 +805,13 @@ public sealed class SessionTests
         var current = await Capture(change == "reconnect" ? second : first);
         enabled = change != "shutdown";
         previous();
-        if (change == "same transport") Assert.Equal(["key B0", "pause"], delivered);
+        if (change == "same transport") Assert.Equal(["key B0", "pause", "shuffle_next", "repeat_next"], delivered);
         else Assert.Empty(delivered);
         delivered.Clear();
         enabled = true;
         current();
-        Assert.Equal(["key B0", "pause"], delivered);
-        Assert.Equal(["next", "pause", "next", "pause"], observed);
+        Assert.Equal(["key B0", "pause", "shuffle_next", "repeat_next"], delivered);
+        Assert.Equal(["next", "pause", "shuffle_next", "repeat_next", "next", "pause", "shuffle_next", "repeat_next"], observed);
     }
 
     [Fact]
