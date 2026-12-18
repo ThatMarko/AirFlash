@@ -176,6 +176,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     /// buttons, or a remote pointed at it). The engine has already acknowledged it;
     /// acting on it is the desktop's job.</summary>
     public event Action<RemoteCommand>? RemoteCommandReceived;
+    internal event Action<RemoteCommand, Func<bool>>? OwnedRemoteCommandReceived;
+    private long _remoteTransport;
+    private Func<bool> CaptureRemoteCommandLocked(long owner, string session)
+    {
+        var intent = _explicitIntent;
+        var transport = _remoteTransport;
+        return () =>
+        {
+            lock (_sync) return _generation == owner && _explicitIntent == intent && _sessionId == session
+                && _remoteTransport == transport && _transportStreaming && _snapshot.State == PlaybackState.Streaming
+                && _lifetime?.IsCancellationRequested == false;
+        };
+    }
     public Task PreviewEqualizerAsync(Guid owner, EqualizerSettings equalizer)
     {
         if (equalizer.Validate() is { } error) throw new ArgumentException(error, nameof(equalizer));
@@ -965,17 +978,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         return _diagnosticEpoch is null || epoch == _diagnosticEpoch;
     }
 
-    private void EndDiagnosticRequestLocked()
+    private void EndTransportEpochLocked()
     {
+        // Standby can replace the transport without replacing the IPC session.
+        ++_remoteTransport;
         _diagnosticReply?.Reply.TrySetResult(null);
         _diagnosticReply = null;
         _diagnosticEpoch = null;
     }
 
-    private void ObserveDiagnosticEpochLocked(long? epoch)
+    private void ObserveTransportEpochLocked(long? epoch)
     {
         if (epoch is not > 0 || epoch == _diagnosticEpoch || epoch < _diagnosticEpoch) return;
-        if (_diagnosticEpoch is not null) EndDiagnosticRequestLocked();
+        if (_diagnosticEpoch is not null) EndTransportEpochLocked();
         _diagnosticEpoch = epoch;
         _lastDiagnostic = null;
     }
@@ -1064,7 +1079,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             lock (_sync)
             {
                 if (epoch != _generation || _receiver is null) return;
-                EndDiagnosticRequestLocked();
+                EndTransportEpochLocked();
                 _diagnosticStreaming = false;
                 _diagnosticsSupported = false;
                 _lastDiagnostic = null;
@@ -1224,7 +1239,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             {
                                 if (epoch != _generation) continue;
                                 if (kind == "streaming") _diagnosticStreaming = true;
-                                if (_diagnosticStreaming) ObserveDiagnosticEpochLocked(item.Integer("session_epoch"));
+                                if (_diagnosticStreaming) ObserveTransportEpochLocked(item.Integer("session_epoch"));
                             }
                         }
                         else if (kind is "standby" or "resuming")
@@ -1233,7 +1248,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             {
                                 if (epoch != _generation) continue;
                                 _diagnosticStreaming = false;
-                                EndDiagnosticRequestLocked();
+                                EndTransportEpochLocked();
                                 _lastDiagnostic = null;
                             }
                         }
@@ -1333,11 +1348,20 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         else if (kind == "remote_command" && startedAt != 0)
                         {
-                            lock (_sync) { if (epoch != _generation) continue; }
+                            Func<bool> current;
+                            lock (_sync)
+                            {
+                                if (epoch != _generation || _sessionId != session) continue;
+                                current = CaptureRemoteCommandLocked(epoch, session);
+                            }
                             foreach (var command in RemoteCommand.Parse(item))
                             {
                                 log?.Invoke($"Remote command from {command.Host ?? "receiver"}: {command.Name}");
-                                try { RemoteCommandReceived?.Invoke(command); }
+                                try
+                                {
+                                    RemoteCommandReceived?.Invoke(command);
+                                    if (current()) OwnedRemoteCommandReceived?.Invoke(command, current);
+                                }
                                 catch (Exception error) { log?.Invoke($"Remote command {command.Name} failed: {error.Message}"); }
                             }
                         }
@@ -1439,7 +1463,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         if (ReferenceEquals(connection, _connection))
                         {
                             _diagnosticStreaming = false;
-                            EndDiagnosticRequestLocked();
+                            EndTransportEpochLocked();
                         }
                     }
                     ClearConnection(connection);

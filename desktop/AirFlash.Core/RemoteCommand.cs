@@ -6,14 +6,13 @@ namespace AirFlash.Core;
 /// </summary>
 /// <remarks>
 /// The engine already answers the acknowledgement, so nothing here has to reply.
-/// AirFlash's job is to act on the command in the media app the user is playing
-/// from, which on Windows means synthesising the matching media key: the reference
-/// implementation does the same instead of reaching for the MediaRemote COM API.
+/// The desktop routes explicit play and pause to the media session. It uses
+/// media keys for toggle, stop and track navigation.
 /// </remarks>
 public sealed record RemoteCommand(string Name, double? Volume = null, string? Host = null)
 {
     /// <summary>Virtual-key code for `SendInput`, or null when the command has no
-    /// equivalent media key (volume and mute are handled by the app, not the OS).</summary>
+    /// mapped media key. Receiver volume reports never set Windows volume.</summary>
     public int? VirtualKey => Name switch
     {
         "toggle" => 0xB3,                       // VK_MEDIA_PLAY_PAUSE
