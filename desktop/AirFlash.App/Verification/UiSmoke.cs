@@ -747,6 +747,13 @@ internal static class UiSmoke
                 "Export preserves the anonymous member's counter change without either receiver host", checks);
         }
         finally { window.Close(); }
+
+        await app.Session.StopAsync();
+        var session = factory.Commands.Single(c => c.Text("command") == "start").Text("session_id");
+        var rows = await File.ReadAllLinesAsync(Path.Combine(AppPaths.LogDirectory, DesktopSessionLog.FileName));
+        Check(rows.FirstOrDefault() == DesktopSessionLog.Header
+            && rows.Count(row => row == $"{session},0,none,0,none") == 1,
+            "the mock session writes one summary to the isolated diagnostic directory", checks);
     }
 
     private static async Task Pump() { await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); await Task.Delay(70); }
@@ -912,7 +919,7 @@ internal static class UiSmoke
         private readonly Dictionary<string, int> _volumes = [];
         public Task SendAsync(string session, string command, object? parameters, CancellationToken cancellation)
         {
-            factory.Commands.Enqueue(JsonSerializer.SerializeToElement(new { command, @params = parameters }));
+            factory.Commands.Enqueue(JsonSerializer.SerializeToElement(new { command, session_id = session, @params = parameters }));
             if (command == "hello") Emit(session, new { @event = "hello", capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "initial_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture", "forced_latency" }.Concat(factory.SupportsSoundGlow ? ["sound_glow_test", "player_artwork"] : Array.Empty<string>()).Concat(factory.SupportsAdaptiveLead ? ["adaptive_lead_v2"] : Array.Empty<string>()).ToArray() });
             if (command == "pair") factory.EmitEvent = payload => Emit(session, payload);
             if (command == "start")

@@ -227,7 +227,9 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         Endpoints.Failed += ShowError;
         _settings = store.Load();
         _discovery.SetInterface(_settings.DiscoveryInterfaceId);
-        Session = new(factory, audio, AppPaths.Log);
+        // Diagnostic modes select a private data directory before this view model is created.
+        var sessionLog = Path.Combine(AppPaths.LogDirectory, DesktopSessionLog.FileName);
+        Session = new(factory, audio, AppPaths.Log, sessionRecords: record => DesktopSessionLog.Append(sessionLog, record));
         Session.Changed += SessionChanged;
         // Forward the receiver's buttons to the Windows player that owns playback.
         _nowPlayingStop = new();
