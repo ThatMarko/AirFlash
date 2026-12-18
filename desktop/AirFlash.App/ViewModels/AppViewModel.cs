@@ -846,7 +846,9 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
                         var nextGroup = merged.SoftwareGroups.FirstOrDefault(g => g.Id == active.Id);
                         // Only an explicit membership edit adopts the current catalog here.
                         // Hot settings must retain working addresses through discovery loss.
-                        if (previousGroup is not null && nextGroup is not null && (previousGroup.LeftId != nextGroup.LeftId || previousGroup.RightId != nextGroup.RightId))
+                        if (previousGroup is not null && nextGroup is not null &&
+                            (previousGroup.IsMultiRoom != nextGroup.IsMultiRoom ||
+                                !previousGroup.MemberIds.SequenceEqual(nextGroup.MemberIds)))
                         {
                             var next = AllReceivers.FirstOrDefault(r => r.Id == active.Id);
                             if (next is { Online: true, Complete: true }) await Session.UpdateReceiverAsync(next, merged);
