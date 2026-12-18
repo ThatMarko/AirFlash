@@ -1175,8 +1175,10 @@ public sealed class SessionTests
         Assert.Equal("alias", incoming.SoftwareGroups[0].Members[0].ReceiverId);
     }
 
-    [Fact]
-    public async Task SessionProjectionAdoptsEditedRoomsAndStopsWhenAMemberIsUnavailable()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SessionProjectionAdoptsEditedRoomsOnlyOutsidePairing(bool pairing)
     {
         var first = Pod();
         var second = Pod("b") with { Address = "127.0.0.2" };
@@ -1191,12 +1193,28 @@ public sealed class SessionTests
         var incoming = owned.Clone();
         incoming.SoftwareGroups[0].Members.Add(new() { ReceiverId = third.Id });
         var edited = SoftwareStereo.Resolve([first, second, third], incoming).Single();
-        var factory = new FakeFactory(new FakeConnection(), new FakeConnection());
+        var initial = new FakeConnection();
+        var factory = new FakeFactory(initial, new FakeConnection());
         await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        SessionSettingsContext Edit(Receiver group) => new([group], new Dictionary<string, string>(), changedMemberships: [receiver.Id]);
+        if (pairing)
+        {
+            var pin = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+            try
+            {
+                await controller.PairAsync(receiver, owned, (_, token) => pin.Task.WaitAsync(token));
+                await initial.PairSent.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                Assert.True(await controller.TryUpdateSettingsAsync(incoming, controller.CaptureAutomaticRequest(), Edit(edited)));
+                Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+                Assert.True(initial.Disposed);
+                Assert.Equal(1, factory.OpenCount);
+            }
+            finally { pin.TrySetResult(null); }
+            return;
+        }
         await controller.StartAsync(receiver, owned);
         await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
         var owner = controller.CaptureAutomaticRequest();
-        SessionSettingsContext Edit(Receiver group) => new([group], new Dictionary<string, string>(), changedMemberships: [receiver.Id]);
         Assert.True(await controller.TryUpdateSettingsAsync(incoming, owner, Edit(edited)));
         await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
         Assert.Equal(new[] { first.Id, second.Id, third.Id }, controller.Snapshot.Receiver!.Members.Select(peer => peer.Id));
