@@ -264,6 +264,53 @@ public sealed class DiscoveryLifecycleTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SupersededRecoveryCannotClearANewerRetryNotice(bool restart)
+    {
+        using var fixture = new Fixture();
+        var discovery = fixture.Discovery;
+        var notices = new List<WindowsDiscovery.DiscoveryNotice>();
+        WindowsDiscovery.Lookup? recovery = null;
+        discovery.NoticeChanged += notice =>
+        {
+            if (notice.Message is not null) return;
+            recovery = notice.Attempt;
+            if (restart)
+            {
+                discovery.Stop();
+                fixture.StartAndAnnounce();
+            }
+            else fixture.TickAfter(TimeSpan.FromSeconds(20));
+            fixture.Dns.Resolves[^1].Resolved(5, null);
+        };
+        discovery.NoticeChanged += notices.Add;
+        fixture.StartAndAnnounce();
+        fixture.TickAfter(TimeSpan.FromSeconds(5));
+        fixture.TickAfter(TimeSpan.FromSeconds(1));
+        fixture.Dns.Resolves[^1].Resolved(0, Record("192.0.2.1"));
+
+        Assert.NotNull(recovery);
+        Assert.False(discovery.IsCurrent(recovery));
+        Assert.Equal(2, fixture.Failures.Count);
+        Assert.Equal(fixture.Failures, notices.Select(notice => notice.Message));
+        Assert.True(discovery.IsCurrent(Assert.IsType<WindowsDiscovery.Lookup>(notices[^1].Attempt)));
+    }
+
+    [Fact]
+    public void BrowseErrorsAreNeverMarkedAsResolvableRetryNotices()
+    {
+        using var fixture = new Fixture();
+        var notices = new List<WindowsDiscovery.DiscoveryNotice>();
+        fixture.Discovery.NoticeChanged += notices.Add;
+        fixture.Discovery.Start();
+        fixture.Dns.Browses[0].Announced(5);
+        var notice = Assert.Single(notices);
+        Assert.Null(notice.Attempt);
+        Assert.Equal(Assert.Single(fixture.Failures), notice.Message);
+    }
+
+    [Theory]
     [InlineData("current", false)]
     [InlineData("logger-restarts", false)]
     [InlineData("subscriber-restarts", false)]
