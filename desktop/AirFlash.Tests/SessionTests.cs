@@ -800,6 +800,126 @@ public sealed class SessionTests
     private static Receiver Pod(string id = "a") => new(id, id, "127.0.0.1");
 
     [Theory]
+    [InlineData("missing", 333)]
+    [InlineData("new-port", 333)]
+    [InlineData("ambiguous", 333)]
+    [InlineData("manual", 333)]
+    [InlineData("unique", 555)]
+    [InlineData("cleared", 200)]
+    public async Task SessionProjectionAppliesOnlyProvenIdentityEdits(string change, int latency)
+    {
+        var first = new FakeConnection();
+        var second = new FakeConnection();
+        var factory = new FakeFactory(first, second);
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        var receiver = Pod() with { IsManual = change == "manual" };
+        var owned = Settings();
+        owned.Options(receiver.Id).LatencyMode = "custom";
+        owned.Options(receiver.Id).CustomBufferMs = 333;
+        await controller.StartAsync(receiver, owned);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var stale = controller.CaptureAutomaticRequest();
+        controller.InvalidateAutomaticRequests();
+        var canonical = receiver with { Id = "new", Port = change == "new-port" ? 7010 : receiver.Port, IsManual = false };
+        Receiver[] catalog = change switch
+        {
+            "missing" => [],
+            "ambiguous" => [canonical, Pod("other")],
+            _ => [canonical]
+        };
+        var incoming = Settings();
+        incoming.MasterVolume = 37;
+        if (change != "cleared")
+        {
+            incoming.Options(canonical.Id).LatencyMode = "custom";
+            incoming.Options(canonical.Id).CustomBufferMs = 555;
+        }
+        var context = new SessionSettingsContext(catalog, new Dictionary<string, string> { [receiver.Id] = canonical.Id },
+            change == "cleared" ? [canonical.Id] : []);
+        Assert.Equal(change switch
+        {
+            "manual" => receiver.Id,
+            "unique" or "cleared" => canonical.Id,
+            _ => null
+        }, context.VolumeId(receiver, incoming));
+        Assert.False(await controller.TryUpdateSettingsAsync(incoming, stale, context));
+        Assert.DoesNotContain(first.Commands, c => c.Command == "set_gain" && c.Parameters.Number("gain") == .37);
+        Assert.True(await controller.TryUpdateSettingsAsync(incoming, controller.CaptureAutomaticRequest(), context));
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Equal(latency == 333 ? 1 : 2, factory.OpenCount);
+        Assert.Equal(latency, controller.Snapshot.TargetLatency);
+        Assert.Equal(latency != 200, controller.UsesDeviceLatency("normal"));
+        Assert.DoesNotContain(receiver.Id, incoming.Receivers.Keys);
+        if (latency == 333) Assert.Contains(first.Commands, c => c.Command == "set_gain" && c.Parameters.Number("gain") == .37);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SessionProjectionMatchesRoomOffsetsByUniqueIdentity(bool ambiguous)
+    {
+        var first = Pod();
+        var second = Pod("b") with { Address = "127.0.0.2" };
+        var third = Pod("c") with { Address = "127.0.0.3" };
+        var owned = Settings();
+        owned.SoftwareGroups.Add(new()
+        {
+            Id = "software:fixture", GroupMode = "multi_room",
+            Members = [new() { ReceiverId = first.Id, OffsetMs = 10 }, new() { ReceiverId = second.Id, OffsetMs = 20 },
+                new() { ReceiverId = third.Id, OffsetMs = 30 }]
+        });
+        var receiver = SoftwareStereo.Resolve([first, second, third], owned).Single();
+        var incoming = owned.Clone();
+        incoming.ReceiverAliases["alias"] = "canonical";
+        incoming.SoftwareGroups[0].Members =
+        [
+            new() { ReceiverId = "alias", OffsetMs = 300 },
+            new() { ReceiverId = second.Id, OffsetMs = 200 },
+            new() { ReceiverId = ambiguous ? "canonical" : "unrelated", OffsetMs = 400 }
+        ];
+        var context = new SessionSettingsContext([], new Dictionary<string, string> { [third.Id] = "canonical" });
+        var projected = context.Project(incoming, owned, receiver);
+        var members = Assert.Single(projected.SoftwareGroups).Members;
+        Assert.Equal(new[] { first.Id, second.Id, third.Id }, members.Select(member => member.ReceiverId));
+        Assert.Equal(new[] { 10, 200, ambiguous ? 30 : 300 }, members.Select(member => member.OffsetMs));
+        Assert.Equal("alias", incoming.SoftwareGroups[0].Members[0].ReceiverId);
+    }
+
+    [Fact]
+    public async Task SessionProjectionAdoptsEditedRoomsAndStopsWhenAMemberIsUnavailable()
+    {
+        var first = Pod();
+        var second = Pod("b") with { Address = "127.0.0.2" };
+        var third = Pod("c") with { Address = "127.0.0.3" };
+        var owned = Settings();
+        owned.SoftwareGroups.Add(new()
+        {
+            Id = "software:fixture", GroupMode = "multi_room",
+            Members = [new() { ReceiverId = first.Id }, new() { ReceiverId = second.Id }]
+        });
+        var receiver = SoftwareStereo.Resolve([first, second], owned).Single();
+        var incoming = owned.Clone();
+        incoming.SoftwareGroups[0].Members.Add(new() { ReceiverId = third.Id });
+        var edited = SoftwareStereo.Resolve([first, second, third], incoming).Single();
+        var factory = new FakeFactory(new FakeConnection(), new FakeConnection());
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        await controller.StartAsync(receiver, owned);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var owner = controller.CaptureAutomaticRequest();
+        SessionSettingsContext Edit(Receiver group) => new([group], new Dictionary<string, string>(), changedMemberships: [receiver.Id]);
+        Assert.True(await controller.TryUpdateSettingsAsync(incoming, owner, Edit(edited)));
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Equal(new[] { first.Id, second.Id, third.Id }, controller.Snapshot.Receiver!.Members.Select(peer => peer.Id));
+        Assert.Equal(2, factory.OpenCount);
+        var offline = Edit(receiver with { Online = false });
+        Assert.False(await controller.TryUpdateSettingsAsync(owned, owner, offline));
+        Assert.Equal(PlaybackState.Streaming, controller.Snapshot.State);
+        Assert.True(await controller.TryUpdateSettingsAsync(owned, controller.CaptureAutomaticRequest(), offline));
+        Assert.Equal(PlaybackState.Idle, controller.Snapshot.State);
+        Assert.Equal(2, factory.OpenCount);
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task OneAutomaticRequestIsAdmittedFromIdleOrError(bool startInError)

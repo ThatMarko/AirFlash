@@ -14,17 +14,21 @@ internal static class UiAutomaticAdmission
             await VerifyAsync(change, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: false, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: true, checks);
+        await VerifyDelayedSettingsAsync(checks, volumeOnly: true, replace: false);
         await VerifyDelayedSettingsAsync(checks, volumeOnly: true);
         await VerifyDelayedSettingsAsync(checks, volumeOnly: false);
     }
 
-    private static async Task VerifyDelayedSettingsAsync(List<string> checks, bool volumeOnly)
+    private static async Task VerifyDelayedSettingsAsync(List<string> checks, bool volumeOnly, bool replace = true)
     {
         var store = new MemoryStore();
-        var engine = new MockFactory();
+        var receiver = new Receiver("same-id", "Speaker", "192.0.2.12");
+        var initial = store.Load();
+        initial.Options(receiver.Id).LastVolume = 28;
+        store.Save(initial);
+        var engine = new MockFactory { PeriodicMetrics = false };
         await using var app = new AppViewModel(store, new MockDiscovery(), new MockAutostart(), new MockAudio(),
             engine, Application.Current.Dispatcher);
-        var receiver = new Receiver("same-id", "Speaker", "192.0.2.12");
         var started = Signal();
         app.Session.Changed += state => { if (state.State == PlaybackState.Streaming) started.TrySetResult(); };
         await app.Session.StartAsync(receiver, app.Settings.Clone());
@@ -39,7 +43,7 @@ internal static class UiAutomaticAdmission
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            if (volumeOnly) app.Session.InvalidateAutomaticRequests();
+            if (!replace) app.Session.InvalidateAutomaticRequests();
             else
             {
                 started = Signal();
@@ -62,7 +66,7 @@ internal static class UiAutomaticAdmission
             if (store.Saves != 1 || !Gained())
                 throw new InvalidOperationException("A current retry must apply the saved gain without saving twice.");
         }
-        else if (engine.CreatedCount != 2 || app.Session.Snapshot.Receiver?.Port != 7010 || app.Session.Snapshot.TargetLatency != 333)
+        if (replace && (engine.CreatedCount != 2 || app.Session.Snapshot.Receiver?.Port != 7010 || app.Session.Snapshot.TargetLatency != 333))
             throw new InvalidOperationException("A delayed settings save replaced a newer same-ID session.");
         checks.Add(volumeOnly ? "a fresh gain update consumes a deferred save once" : "Apply preserves a newer same-ID session");
     }
