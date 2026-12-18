@@ -67,6 +67,21 @@ public sealed class RemoteCommandTests
     }
 
     [Fact]
+    public void Only_relative_steps_and_mute_target_the_stream_controls()
+    {
+        Assert.Equal(RemoteCommandTarget.Mute, new RemoteCommand("mute").Target);
+        Assert.Equal(RemoteCommandTarget.None, new RemoteCommand("volume", 0.8).Target);
+        Assert.Equal(RemoteCommandTarget.None, new RemoteCommand("unexpected", 0.8).Target);
+        foreach (var (name, delta) in new[] { ("volume_up", 5), ("volume_down", -5) })
+        {
+            var command = new RemoteCommand(name, 0.8);
+            Assert.Equal(RemoteCommandTarget.MasterVolume, command.Target);
+            Assert.Equal(delta, command.VolumeDelta);
+            Assert.Null(command.VirtualKey);
+        }
+    }
+
+    [Fact]
     public void A_volume_only_report_preserves_the_level_without_requesting_an_action()
     {
         var command = Assert.Single(RemoteCommand.Parse(Json("""

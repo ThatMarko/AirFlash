@@ -1,7 +1,7 @@
 using System.Text.Json;
 namespace AirFlash.Core;
 
-public enum RemoteCommandTarget { None, MediaSession, MediaKey }
+public enum RemoteCommandTarget { None, MediaSession, MediaKey, MasterVolume, Mute }
 
 /// <summary>
 /// A command the receiver sent back over the event channel: the speaker's own
@@ -10,13 +10,20 @@ public enum RemoteCommandTarget { None, MediaSession, MediaKey }
 /// <remarks>
 /// The engine already answers the acknowledgement, so nothing here has to reply.
 /// Play, pause, shuffle and repeat use the current media session. Toggle,
-/// stop and track navigation use media keys.
+/// stop and track navigation use media keys. Relative steps and mute affect
+/// AirFlash's own stream. An absolute level is only an observation because
+/// receiver volume is already reported through device_volume.
 /// </remarks>
 public sealed record RemoteCommand(string Name, double? Volume = null, string? Host = null)
 {
+    public const int VolumeStep = 5;
+    public int VolumeDelta => Name switch { "volume_up" => VolumeStep, "volume_down" => -VolumeStep, _ => 0 };
+
     public RemoteCommandTarget Target => Name switch
     {
         "play" or "pause" or "shuffle_next" or "repeat_next" => RemoteCommandTarget.MediaSession,
+        "mute" => RemoteCommandTarget.Mute,
+        "volume_up" or "volume_down" => RemoteCommandTarget.MasterVolume,
         _ when VirtualKey is not null => RemoteCommandTarget.MediaKey,
         _ => RemoteCommandTarget.None,
     };
@@ -36,12 +43,17 @@ public sealed record RemoteCommand(string Name, double? Volume = null, string? H
         if (item.ValueKind != JsonValueKind.Object) return [];
         var host = item.TryGetProperty("host", out var hostValue) && hostValue.ValueKind == JsonValueKind.String ? hostValue.GetString() : null;
         var volume = item.Number("volume");
-        if (!item.TryGetProperty("commands", out var commands) || commands.ValueKind != JsonValueKind.Array)
-            return [];
-        return commands.EnumerateArray()
-            .Where(command => command.ValueKind == JsonValueKind.String)
-            .Select(command => new RemoteCommand(command.GetString()!, volume, host))
-            .ToArray();
+        if (volume is not (>= 0 and <= 1)) volume = null;
+        if (item.TryGetProperty("commands", out var commands))
+        {
+            if (commands.ValueKind != JsonValueKind.Array) return [];
+            if (commands.GetArrayLength() > 0)
+                return commands.EnumerateArray()
+                    .Where(command => command.ValueKind == JsonValueKind.String)
+                    .Select(command => new RemoteCommand(command.GetString()!, volume, host))
+                    .ToArray();
+        }
+        return volume is null ? [] : [new RemoteCommand("volume", volume, host)];
     }
 
     // Compare any supplied identity with the peers sent to this engine, even

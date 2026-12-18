@@ -83,7 +83,8 @@ impl RemoteCommand {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ParsedEvent {
     pub commands: Vec<RemoteCommand>,
-    /// Absolute volume request in the receiver's own unit (0..1 when normalised).
+    /// Absolute volume forwarded for diagnostics only. The desktop uses
+    /// relative commands to adjust its own stream and reads device_volume separately.
     pub volume: Option<f64>,
     /// Key that supplied the command, for diagnostics.
     pub source: Option<&'static str>,

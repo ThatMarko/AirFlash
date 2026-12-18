@@ -688,6 +688,40 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         try { _muted = muted; await SendGainAsync().ConfigureAwait(false); }
         finally { _serial.Release(); }
     }
+    internal async Task<bool> TryToggleRemoteMuteAsync(Func<bool> current)
+    {
+        Task admission;
+        lock (_sync)
+        {
+            if (!current()) return false;
+            // Join the queue before disposal can invalidate the transport and drain it.
+            admission = _serial.WaitAsync();
+        }
+        await admission.ConfigureAwait(false);
+        try
+        {
+            IEngineConnection connection;
+            string session;
+            double gain;
+            lock (_sync)
+            {
+                if (!current() || _connection is not { } active || _sessionId is not { } id || _receiver is not { } receiver)
+                    return false;
+                connection = active;
+                session = id;
+                _muted = !_muted;
+                gain = Gain(receiver);
+            }
+            // A retry can replace the IPC session independently of the control queue.
+            try { await connection.SendAsync(session, "set_gain", new { gain }, CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException)
+            {
+                if (current()) log?.Invoke(L.Format("Volume command deferred to the next session: {0}", error.Message));
+            }
+            return true;
+        }
+        finally { _serial.Release(); }
+    }
     private static object StandbyParameters(AppSettings settings, string receiverId) => new { enabled = settings.StandbyEnabled, silence_seconds = settings.ReadOptions(receiverId).StandbySeconds ?? settings.StandbySilenceSeconds };
     private async Task SendStandbyAsync()
     {
@@ -1186,7 +1220,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             }
                             foreach (var command in RemoteCommand.Parse(item))
                             {
-                                log?.Invoke($"Remote command from {command.Host ?? "receiver"}: {command.Name}");
+                                log?.Invoke($"Remote command from {command.Host ?? "receiver"}: {command.Name}{(command.Volume is { } level ? $" (volume {level:0.###})" : "")}");
                                 try
                                 {
                                     RemoteCommandReceived?.Invoke(command);

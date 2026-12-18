@@ -4,7 +4,8 @@ namespace AirFlash.App.Input;
 internal static class RemoteCommandRouting
 {
     internal static void Connect(SessionController session, Func<bool> enabled, Action<Action> dispatch,
-        Action<int> pressKey, Action<RemoteCommand, Func<bool>> mediaSession)
+        Action<int> pressKey, Action<RemoteCommand, Func<bool>> mediaSession,
+        Action<int> adjustVolume, Action<Func<bool>> toggleMute)
     {
         session.OwnedRemoteCommandReceived += (command, current) =>
         {
@@ -15,6 +16,10 @@ internal static class RemoteCommandRouting
                 mediaSession(command, CanApply);
             else if (command.VirtualKey is { } key)
                 dispatch(() => { if (CanApply()) pressKey(key); });
+            else if (command.Target == RemoteCommandTarget.MasterVolume)
+                dispatch(() => { if (CanApply()) adjustVolume(command.VolumeDelta); });
+            else if (command.Target == RemoteCommandTarget.Mute)
+                dispatch(() => { if (CanApply()) toggleMute(CanApply); });
         };
     }
 
