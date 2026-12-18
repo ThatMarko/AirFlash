@@ -1905,7 +1905,7 @@ public sealed class SessionTests
         var invalid = group with { Members = [left, right] };
         var process = new FakeConnection();
         var factory = new FakeFactory(process);
-        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast);
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: SessionTiming.Default, sessionRecords: _ => { });
         if (operation == "replace")
         {
             await controller.StartAsync(group, settings);
@@ -1935,10 +1935,90 @@ public sealed class SessionTests
         var group = Assert.Single(SoftwareStereo.Resolve([pair, other], settings));
         Assert.False(group.Online);
         var factory = new FakeFactory();
-        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast);
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
         await Assert.ThrowsAsync<InvalidOperationException>(() => controller.PairAsync(group, settings, (_, _) => throw new InvalidOperationException("Unexpected PIN")));
         await Assert.ThrowsAsync<InvalidOperationException>(() => controller.PairAsync(group with { Online = true }, settings, (_, _) => throw new InvalidOperationException("Unexpected PIN")));
         Assert.Equal(0, factory.OpenCount);
+    }
+    [Theory]
+    [InlineData(false, 7000)]
+    [InlineData(false, 7100)]
+    [InlineData(true, 7000)]
+    [InlineData(true, 7100)]
+    public async Task GroupAliasesCannotReachTheSameHostTwice(bool pairing, int port)
+    {
+        var (group, settings) = SoftwareGroup();
+        group = group with { Members = [
+            group.Members[0] with { Address = "speaker.invalid" },
+            group.Members[1] with { Address = "manual.invalid", Port = port, IsManual = true }
+        ] };
+        var factory = new FakeFactory(new FakeConnection(), new FakeConnection(), new FakeConnection());
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { })
+        {
+            ResolveHostAsync = (_, _) => Task.FromResult("192.0.2.8")
+        };
+        if (pairing) await controller.PairAsync(group, settings, (_, _) => Task.FromResult<string?>("1234"));
+        else await controller.StartAsync(group, settings);
+        await Until(() => controller.Snapshot.State is PlaybackState.Error or PlaybackState.Streaming);
+        Assert.Equal(0, factory.OpenCount);
+        Assert.Equal("duplicate_peer", controller.Snapshot.Diagnostics?.LastFault?.Code);
+        Assert.False(controller.Snapshot.Diagnostics?.LastFault?.Retryable);
+    }
+    [Theory]
+    [InlineData("192.0.2.010", "duplicate_peer")]
+    [InlineData("0.0.0.0", "network_error")]
+    [InlineData("::1", "network_error")]
+    public async Task MultiRoomPairingRequiresDistinctIPv4DestinationsBeforeOpeningTheFirstRoom(string manualHost, string failure)
+    {
+        var left = Pod("a") with { StereoId = "pair", Address = "192.0.2.7" };
+        var right = Pod("b") with { StereoId = "pair", Address = "192.0.2.8" };
+        var pair = left with { Id = "stereo:pair", Members = [left, right] };
+        var other = Pod("c") with { Address = "manual.invalid", Port = 7100, IsManual = true };
+        var settings = Settings();
+        settings.SoftwareGroups.Add(new() { GroupMode = "multi_room", Members = [new() { ReceiverId = pair.Id }, new() { ReceiverId = other.Id }] });
+        var group = Assert.Single(SoftwareStereo.Resolve([pair, other], settings));
+        Assert.True(group.Online);
+        var factory = new FakeFactory();
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { })
+        {
+            ResolveHostAsync = (host, _) => Task.FromResult(host == other.Address ? manualHost : host)
+        };
+        await controller.PairAsync(group, settings, (_, _) => throw new InvalidOperationException("Unexpected PIN"));
+        await Until(() => controller.Snapshot.State == PlaybackState.Error);
+        Assert.Equal(0, factory.OpenCount);
+        Assert.Equal(failure, controller.Snapshot.Diagnostics?.LastFault?.Code);
+    }
+    [Fact]
+    public async Task GroupPairingPreflightsAllAddressesAndPreservesManualRoutes()
+    {
+        var (group, settings) = SoftwareGroup();
+        var left = group.Members[0] with { Address = "left.invalid", IsManual = true, Port = 7100 };
+        var right = group.Members[1] with { Address = "right.invalid", IsLeader = true };
+        group = group with { Members = [left, right] };
+        var first = new FakeConnection(); var second = new FakeConnection(); var stream = new FakeConnection();
+        var factory = new FakeFactory(first, second, stream);
+        var prompts = new List<Receiver>();
+        var lookups = new List<(string Host, int Engines)>();
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: SessionTiming.Default, sessionRecords: _ => { })
+        {
+            ResolveHostAsync = (host, _) =>
+            {
+                lookups.Add((host, factory.OpenCount));
+                return Task.FromResult(host == right.Address ? "192.0.2.010" : "192.0.2.9");
+            }
+        };
+        await controller.PairAsync(group, settings, (member, _) =>
+        {
+            prompts.Add(member);
+            return Task.FromResult<string?>("1234");
+        });
+        await stream.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(new[] { (right.Address, 0), (left.Address, 0), (right.Address, 2), (left.Address, 2) }, lookups);
+        Assert.Equal(new[] { right, left }, prompts);
+        var expected = new[] { ("192.0.2.8", right.Port), ("192.0.2.9", left.Port) };
+        static (string, int) Endpoint(JsonElement peer) => (peer.Text("host"), peer.GetProperty("port").GetInt32());
+        Assert.Equal(expected, new[] { first, second }.Select(c => Endpoint(c.Commands.Single(x => x.Command == "pair").Parameters.GetProperty("peer"))));
+        Assert.Equal(expected, stream.Commands.Single(c => c.Command == "start").Parameters.GetProperty("peers").EnumerateArray().Select(Endpoint));
     }
     [Fact]
     public async Task ApplicationStandbyKeepsSoftwareGroupProfilesAndMemberVolumeRouting()
