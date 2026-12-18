@@ -447,7 +447,9 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             ReceiverCatalog.ApplyMigrations(baseline, reconciliation.Migrations, currentSnapshot.Receiver?.Id);
             _settings = SettingsMerge.Merge(baseline, live, reconciliation.Settings);
             _volumeDirty = revision != _editRevision;
-            if (volumeWasDirty) _pendingVolumeGeneration = owner.Generation;
+            if (volumeWasDirty && !_volumeDirty && !_closing && !_resetting)
+                _pendingVolumeGeneration = await Session.TryApplySavedMasterVolumeAsync(owner, reconciliation.Settings.MasterVolume)
+                    ? null : owner.Generation;
             Notify(nameof(Settings)); SettingsChanged?.Invoke();
             var migrated = reconciliation.Migrations.Where(p => p.Key != p.Value && (originalSettings.Receivers.ContainsKey(p.Key) || currentSnapshot.Receiver?.Id == p.Key)).ToArray();
             if (migrated.Length > 0) AppPaths.Log("Receiver identity migrated: " + System.Text.Json.JsonSerializer.Serialize(migrated));
