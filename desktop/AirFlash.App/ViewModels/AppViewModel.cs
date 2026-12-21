@@ -669,7 +669,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             await StartAutomaticAsync(receiver);
             return;
         }
-        Session.InvalidateAutomaticRequests();
+        // Claim this click before validation or any await. Pair bypasses the settings gate.
+        var explicitIntent = Session.BeginExplicitRequest();
         if (IsStopping) return;
         if (_snapshot.IsActive && _snapshot.Receiver?.Id == receiver.Id) { await StopAsync(); return; }
         if (!MuteReady) return;
@@ -687,19 +688,34 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         await _settingsGate.WaitAsync();
         try
         {
-            if (_closing || _resetting || IsStopping || intent != _playIntent || !EngineReady || !MuteReady || Session.NeedsCleanup) return;
-            if (_settings.CaptureMode == "loopback") _defaultEndpoint = await _audio.GetDefaultEndpointIdAsync();
-            if (_closing || _resetting || IsStopping || intent != _playIntent) return;
+            if (!Current() || !EngineReady || !MuteReady || Session.NeedsCleanup) return;
+            string? endpoint;
+            try { endpoint = _settings.CaptureMode == "loopback" ? await _audio.GetDefaultEndpointIdAsync() : _defaultEndpoint; }
+            catch when (!Current()) { return; }
+            if (!Current() || !EngineReady || !MuteReady || Session.NeedsCleanup) return;
+            // Apply may have edited the manual row while Play waited for the settings gate.
+            // A rename keeps the route, but a new destination needs a new click.
+            if (receiver.IsManual)
+            {
+                if (!_known.TryGetValue(receiver.Id, out var manual) || !manual.IsManual || !manual.Online
+                    || _settings.ReadOptions(manual.Id).Hidden || manual.Port != receiver.Port
+                    || !StringComparer.OrdinalIgnoreCase.Equals(manual.Address, receiver.Address))
+                    throw new InvalidOperationException(L.Get("The receiver is unavailable."));
+                receiver = _settings.WithDisplayName(manual);
+            }
+            if (!await Session.TryStartExplicitAsync(explicitIntent, receiver, _settings.Clone()) || !Current()) return;
+            _defaultEndpoint = endpoint;
             _autoSuppressed = false;
             Notice = "";
             _autoAttempted.Add(receiver.Id);
-            await Session.StartAsync(receiver, _settings.Clone());
-            if (intent != _playIntent) return;
             _settings.LastReceiverId = receiver.Id;
             VolumeChanged();
         }
         finally { _settingsGate.Release(); }
         await FlushVolumeAsync();
+
+        bool Current() => !_closing && !_resetting && !IsStopping && intent == _playIntent
+            && Session.CaptureAutomaticRequest().ExplicitIntent == explicitIntent;
     }
     public Task StopAsync(bool userInitiated = true)
     {
