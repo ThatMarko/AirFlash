@@ -424,6 +424,7 @@ struct Member {
     compat: crate::profile::CompatProfile,
     peer: Peer,
     conn: std::sync::Arc<std::sync::Mutex<Connection>>,
+    group_ended: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     events: Option<EventWorker>,
     feedback: Option<FeedbackWorker>,
     health: Health,
@@ -716,6 +717,7 @@ impl Member {
             compat,
             peer: peer.clone(),
             conn: std::sync::Arc::new(std::sync::Mutex::new(conn)),
+            group_ended: None,
             events: None,
             feedback: None,
             health: Health::default(),
@@ -2214,6 +2216,9 @@ fn rtp_queue_state(members: &[Member]) -> (usize, u64) {
 fn group_ownership_uncertain(members: &[Member]) -> bool {
     members.iter().any(|m| {
         m.preempted
+            || m.group_ended
+                .as_ref()
+                .is_some_and(|ended| ended.load(Ordering::Acquire))
             || m.ownership_uncertain
             || m.preemption.session_ended()
             || m.health.ownership_uncertain()
@@ -2260,12 +2265,13 @@ fn send_packets(
     let start = Instant::now();
     let base_ns = clock.now_ns();
     let receiver_ended = std::sync::Arc::default();
-    for member in members.iter() {
+    for member in members.iter_mut() {
         member
             .conn
             .lock()
             .unwrap()
             .share_receiver_end(&receiver_ended);
+        member.group_ended = Some(receiver_ended.clone());
     }
     let negotiated_baseline = members.iter().map(|m| m.media.latency()).max().unwrap();
     let common_latency = negotiated_baseline
@@ -2908,19 +2914,16 @@ fn send_packets(
     // return it after the summary has been emitted.
     // Stop can win before the sender polls a new ownership signal. Keep the
     // shared parsed-TEARDOWN latch authoritative even after a probe settles.
-    let can_drain = |members: &[Member]| {
-        !group_ownership_uncertain(members) && !receiver_ended.load(Ordering::Acquire)
-    };
     let drained = if outcome.is_ok() && pending_clock_fault.is_none() {
         (|| -> Result<()> {
             if let Some(source) = &live
-                && can_drain(members)
+                && !group_ownership_uncertain(members)
             {
                 let render = offset_deadline(schedule.playout_deadline(), common_latency, 0)?;
                 let (fade, _) = source.silence_packet(0.0)?;
                 let mut sent = true;
                 for index in 0..members.len() {
-                    if !can_drain(members) {
+                    if group_ownership_uncertain(members) {
                         return Ok(());
                     }
                     let member = &mut members[index];
@@ -2951,7 +2954,7 @@ fn send_packets(
                         );
                     'drain: while Instant::now() < until {
                         for index in 0..members.len() {
-                            if !can_drain(members) {
+                            if group_ownership_uncertain(members) {
                                 return Ok(());
                             }
                             if members[index]
@@ -2969,7 +2972,7 @@ fn send_packets(
                 // is a deliberate end of the timeline, not a `flush` reset: the
                 // receiver is never asked to discard queued audio, so a normal
                 // stop keeps every reset bucket at zero.
-                if can_drain(members) {
+                if !group_ownership_uncertain(members) {
                     emit(json!({"event":"timeline_drained","faded":sent}));
                 }
             }
@@ -3660,8 +3663,7 @@ fn clock_may_resume(timer: &PtpMaster, members: &[Member], pending: bool) -> boo
             .iter()
             .filter(|m| m.compat.uses_ptp())
             .all(|m| timer.ready(m.peer.host))
-        && members.iter().all(|m| !m.ownership_uncertain)
-        && members.iter().all(|m| !m.health.ownership_uncertain())
+        && !group_ownership_uncertain(members)
 }
 /// Event-channel rebuild budget. Each attempt is a fresh TCP connection with the
 /// same key; audio is never touched.
@@ -4267,6 +4269,7 @@ mod tests {
                 volume: None,
             },
             conn: std::sync::Arc::new(std::sync::Mutex::new(conn)),
+            group_ended: None,
             events: None,
             feedback: None,
             health,
@@ -4947,6 +4950,12 @@ mod tests {
         );
         members[0].health.clear_ownership_uncertain();
         assert!(clock_may_resume(&timer, &members, true));
+        // A control reader has parsed a TEARDOWN before feedback publishes it.
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        members[0].group_ended = Some(ended.clone());
+        assert!(clock_may_resume(&timer, &members, true));
+        ended.store(true, Ordering::Release);
+        assert!(!clock_may_resume(&timer, &members, true));
         drop(members);
         drop(receiver);
         server.join().unwrap();
