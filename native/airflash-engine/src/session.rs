@@ -317,7 +317,7 @@ fn clock_warning(host: &str) -> Json {
     json!({
         "event":"warning", "channel":"clock", "code":"recovery_original_fault",
         "host":host, "fault_code":"clock_lost", "recovered":false,
-        "message":"PTP exchanges stopped; verifying receiver ownership before recovery",
+        "message":"PTP timing is unavailable. Verifying receiver ownership before recovery.",
     })
 }
 /// PTP came back and the ownership probe already confirmed the session is ours.
@@ -327,7 +327,7 @@ fn clock_recovered(host: &str) -> Json {
     json!({
         "event":"warning", "channel":"clock", "code":"recovery_original_fault",
         "host":host, "fault_code":"clock_lost", "recovered":true,
-        "message":"PTP exchanges resumed; timing recovered",
+        "message":"PTP timing recovered.",
     })
 }
 fn dictionary(items: Vec<(&str, Value)>) -> Value {
@@ -2452,7 +2452,7 @@ fn send_packets(
                                 "clock",
                                 "clock_lost",
                                 true,
-                                "PTP exchanges stopped; receiver confirmed free",
+                                "PTP timing is unavailable. The receiver confirmed it is free.",
                             );
                         }
                         emit(
@@ -2477,13 +2477,7 @@ fn send_packets(
                 // the channel will refuse it forever.
                 member.poll_event_rebuild(emit);
             }
-            if let Some(timer) = &ptp {
-                // PTP silence is not an immediate fault: the last offset keeps
-                // driving the timeline for a grace window (the reference
-                // implementation freezes drift correction here rather than ending
-                // the session). Only a peer that never answered, or one that stayed
-                // silent past the grace, ends the session.
-                let now = Instant::now();
+            if let Some(timer) = ptp {
                 if clock_may_resume(timer, members, pending_clock_fault.is_some()) {
                     // The ownership probe already confirmed the session is ours
                     // (FallThrough cleared the latch) and PTP is fresh again.
@@ -2500,33 +2494,24 @@ fn send_packets(
                     }
                     pending_clock_fault = None;
                 }
-                if let Some(host) = members.iter().find_map(|m| {
-                    if !m.compat.uses_ptp() {
-                        return None;
-                    }
-                    match timer.stale_for(m.peer.host, now) {
-                        Some(stale) if stale <= CLOCK_FREEZE_GRACE => None,
-                        Some(_) => Some(m.peer.host),
-                        None if timer.ready(m.peer.host) => None,
-                        None => Some(m.peer.host),
-                    }
-                }) {
-                    let hosts: Vec<_> = members
-                        .iter()
-                        .filter(|m| m.compat.uses_ptp())
-                        .map(|m| m.peer.host)
-                        .collect();
-                    if pending_clock_fault.is_none() {
-                        emit(clock_status(timer, &hosts, "lost"));
-                        let host_text = host.to_string();
-                        emit(clock_warning(&host_text));
-                        pending_clock_fault = Some((host_text, now));
-                        for member in members.iter() {
-                            member
-                                .health
-                                .preemption_signal(preemption::Signal::ClockLost);
-                        }
-                    }
+                let now = Instant::now();
+                if pending_clock_fault.is_none()
+                    && let Some(member) = members.iter().find(|m| {
+                        m.compat.uses_ptp()
+                            && !timer.playback_timing_available(
+                                m.peer.host,
+                                now,
+                                CLOCK_FREEZE_GRACE,
+                            )
+                    })
+                {
+                    pending_clock_fault = Some(begin_clock_ownership_check(
+                        timer,
+                        members,
+                        member.peer.host,
+                        now,
+                        emit,
+                    ));
                 }
             }
             if let Some((host, since)) = &pending_clock_fault {
@@ -2536,7 +2521,7 @@ fn send_packets(
                         "clock",
                         "clock_lost",
                         true,
-                        "PTP exchanges did not resume; reconnecting the receiver session",
+                        "PTP timing did not recover. Reconnecting the receiver session.",
                     )
                     .into());
                 }
@@ -2717,6 +2702,7 @@ fn send_packets(
             // events that nobody caused.
             schedule.relax(now, late);
             if now >= next_sync {
+                let mut failed_clock = None;
                 for m in members.iter_mut() {
                     let local = offset_time(
                         base_ns
@@ -2727,11 +2713,15 @@ fn send_packets(
                         m.peer.profile.sync_offset_ms,
                     )?;
                     let (id, network) = if m.compat.uses_ptp() {
-                        let (id, t, frozen) = ptp.as_ref().unwrap().timeline_frozen(
-                            m.peer.host,
-                            local,
-                            CLOCK_FREEZE_GRACE,
-                        )?;
+                        let timer = ptp.unwrap();
+                        let Some((id, t, frozen)) =
+                            timer.try_timeline_frozen(m.peer.host, local, CLOCK_FREEZE_GRACE)?
+                        else {
+                            // The mapping can expire or the source can change
+                            // after the group check. Pause before sending audio.
+                            failed_clock = Some((timer, m.peer.host));
+                            break;
+                        };
                         if frozen != m.clock_frozen {
                             m.clock_frozen = frozen;
                             emit(json!({
@@ -2754,6 +2744,16 @@ fn send_packets(
                     let latency =
                         (m.media.latency().as_nanos() * u128::from(rate) / 1_000_000_000) as u32;
                     m.media.sync(network, id, latency, packets == 0);
+                }
+                if let Some((timer, host)) = failed_clock {
+                    pending_clock_fault = Some(begin_clock_ownership_check(
+                        timer,
+                        members,
+                        host,
+                        Instant::now(),
+                        emit,
+                    ));
+                    continue;
                 }
                 next_sync = now + Duration::from_millis(100);
             }
@@ -3615,6 +3615,28 @@ const CLOCK_FREEZE_GRACE: Duration = Duration::from_secs(10);
 const CLOCK_FAULT_LIMIT: Duration = Duration::from_secs(30);
 fn clock_fault_expired(since: Instant, now: Instant) -> bool {
     now.saturating_duration_since(since) >= CLOCK_FAULT_LIMIT
+}
+fn begin_clock_ownership_check(
+    timer: &PtpMaster,
+    members: &[Member],
+    host: IpAddr,
+    now: Instant,
+    emit: &impl Fn(Json),
+) -> (String, Instant) {
+    let hosts: Vec<_> = members
+        .iter()
+        .filter(|m| m.compat.uses_ptp())
+        .map(|m| m.peer.host)
+        .collect();
+    emit(clock_status(timer, &hosts, "lost"));
+    let host = host.to_string();
+    emit(clock_warning(&host));
+    for member in members {
+        member
+            .health
+            .preemption_signal(preemption::Signal::ClockLost);
+    }
+    (host, now)
 }
 /// Fresh PTP is necessary but not sufficient to resume media: the ownership
 /// probe must also have settled on ours. Keeping this explicit preserves
@@ -4491,6 +4513,107 @@ mod tests {
         }
         assert!(hosts.iter().all(|host| timer.ready(*host)));
     }
+
+    #[test]
+    fn a_recent_exchange_without_a_mapping_pauses_the_group_before_sync() {
+        verify_missing_receiver_mapping(false);
+    }
+
+    #[test]
+    fn losing_a_mapping_during_group_sync_starts_the_same_ownership_check() {
+        verify_missing_receiver_mapping(true);
+    }
+
+    fn verify_missing_receiver_mapping(during_sync: bool) {
+        let hosts = ["127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap()];
+        let timer = followed_test_clock(&hosts);
+        let (mut members, peers): (Vec<_>, Vec<_>) = hosts
+            .iter()
+            .map(|&host| {
+                let (mut member, receiver, server) = local_member();
+                member.peer.host = host;
+                member.compat = crate::profile::CompatProfile::derive(
+                    &dictionary(vec![]),
+                    &Profile {
+                        timing: Timing::Ptp,
+                        ..Default::default()
+                    },
+                    &[],
+                    44100,
+                    true,
+                )
+                .unwrap();
+                member
+                    .media
+                    .connect_audio(receiver.local_addr().unwrap())
+                    .unwrap();
+                (member, (receiver, server))
+            })
+            .unzip();
+        let cancel = Cancellation::default();
+        let events = std::sync::Mutex::new(Vec::new());
+        let jump = |host| {
+            timer.replay_exchange(host, 3, 11_000_000, Instant::now());
+            assert!(!timer.ready(host));
+        };
+        let result = send_packets(
+            &summary_options("", "native_stereo", 2000),
+            &cancel,
+            &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            crate::volume::Control::default(),
+            None,
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            Some(&timer),
+            &mut preemption::TakeoverCounters::default(),
+            &[],
+            None,
+            &|event| {
+                if event["event"] == "streaming" {
+                    replay_ready_clock(&timer, &hosts, 0, 1_000_000);
+                    // Only the first member has published a mapping it can freeze.
+                    timer.timeline(hosts[0], 1_000_000_000).unwrap();
+                    jump(hosts[0]);
+                    if !during_sync {
+                        jump(hosts[1]);
+                    }
+                } else if during_sync && event["code"] == "clock_frozen" {
+                    // The first sync has passed the group availability check.
+                    jump(hosts[1]);
+                } else if event["code"] == "recovery_original_fault" {
+                    cancel.cancel();
+                }
+                events.lock().unwrap().push(event);
+            },
+        );
+        assert!(matches!(result, Ok(StreamEnd::Finished)), "{result:?}");
+        assert!(cancel.is_cancelled());
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            events.iter().any(|e| e["code"] == "clock_frozen"),
+            during_sync
+        );
+        let loss = events
+            .iter()
+            .find(|e| e["code"] == "recovery_original_fault")
+            .unwrap();
+        assert_eq!(loss["fault_code"], "clock_lost");
+        assert_eq!(loss["host"], hosts[1].to_string());
+        for member in &members {
+            assert_eq!(member.media.metrics.packets_sent, 0);
+            assert_eq!(
+                member.health.take_preemption_signals(),
+                vec![preemption::Signal::ClockLost]
+            );
+        }
+        drop(members);
+        for (_receiver, server) in peers {
+            server.join().unwrap();
+        }
+    }
+
     #[test]
     fn offset_jump_within_grace_keeps_media_and_does_not_probe_ownership() {
         let (mut member, receiver, server) = local_member();
