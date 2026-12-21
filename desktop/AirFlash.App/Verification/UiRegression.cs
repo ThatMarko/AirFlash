@@ -220,6 +220,7 @@ internal static class UiRegression
         await RunIdentityRegressionAsync(checks, directory);
         await VerifyPromotionDuringPairAsync(checks, pairDuringSave: false);
         await VerifyPromotionDuringPairAsync(checks, pairDuringSave: true);
+        await VerifySystemVolumeAsync(checks);
         await RunAutoConnectIdentityRegressionAsync(checks);
         await RunDiscoveryDemandRegressionAsync(checks);
         await RunStereoIdentityRegressionAsync(checks, directory);
@@ -416,6 +417,34 @@ internal static class UiRegression
         }
         finally { await vm.ApplicationCompleted; window.Close(); }
     }
+    private static async Task VerifySystemVolumeAsync(List<string> checks)
+    {
+        var store = new UiSmoke.MemoryStore();
+        var settings = store.Load();
+        settings.FollowSystemVolume = true;
+        store.Save(settings);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var read = new TaskCompletionSource<int?>();
+        var audio = new UiSmoke.MockAudio { ReadVolume = () => { entered.TrySetResult(); return read.Task; } };
+        var engine = new UiSmoke.MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, new UiSmoke.MockDiscovery(), new UiSmoke.MockAutostart(), audio,
+            engine, Application.Current.Dispatcher);
+        try
+        {
+            await app.Session.StartAsync(new Receiver("speaker", "Speaker", "192.0.2.10"), settings);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            audio.ChangeVolume(41);
+            await Until(() => app.Snapshot.DeviceVolume is { Status: "confirmed", Actual: 41 });
+            // Complete the old read on the dispatcher after the newer edit is confirmed.
+            read.SetResult(17);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.Session.Snapshot.DeviceVolume is { Status: "confirmed", Actual: 41 }
+                && engine.Commands.Count(c => c.Text("command") == "set_device_volume") == 1,
+                "a late initial Windows volume read cannot undo a newer volume notification", checks);
+        }
+        finally { read.TrySetResult(null); }
+    }
+
     private static async Task VerifyPromotionDuringPairAsync(List<string> checks, bool pairDuringSave)
     {
         var legacy = new Receiver("192.0.2.10:7000", "Speaker", "192.0.2.10");

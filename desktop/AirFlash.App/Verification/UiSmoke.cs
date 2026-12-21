@@ -1016,8 +1016,12 @@ internal static class UiSmoke
             Enabled = enabled;
         }
     }
-    internal sealed class MockAudio : IAudioService
+    internal sealed class MockAudio : IAudioService, ISystemVolumeSource
     {
+        public event Action<int>? SystemVolumeChanged;
+        public Func<Task<int?>>? ReadVolume { get; init; }
+        public Task<int?> GetSystemVolumeAsync() => ReadVolume?.Invoke() ?? Task.FromResult<int?>(null);
+        public void ChangeVolume(int volume) => SystemVolumeChanged?.Invoke(volume);
         public int DelayMs;
         public event Action? EndpointsChanged;
         public int Enumerations;

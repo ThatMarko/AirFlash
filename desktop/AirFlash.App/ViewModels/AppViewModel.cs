@@ -27,8 +27,9 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     // Coalesces the bursts of Windows volume events that one turn of a knob produces.
     private readonly DispatcherTimer _systemVolumeTimer;
     private readonly ISystemVolumeSource? _systemVolume;
-    private int? _systemVolumeLevel;
-    private bool _systemVolumeSynced;
+    private (long Owner, int Level)? _systemVolumeLevel;
+    private long? _systemVolumeOwner;
+    private long _systemVolumeRevision;
     private readonly DispatcherTimer _autoTimer;
     private readonly DispatcherTimer _startupDiscoveryTimer;
     private readonly DispatcherTimer _discoverySearchTimer;
@@ -1036,18 +1037,24 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     /// Follow the Windows volume: every change of the default playback device's
     /// volume sets the active receiver's hardware volume to the same level.
     /// </summary>
-    private void OnSystemVolumeChanged(int level) => _dispatcher.BeginInvoke(() =>
+    private void OnSystemVolumeChanged(int level)
     {
-        if (_closing) return;
-        _systemVolumeLevel = level;
-        if (!_settings.FollowSystemVolume) return;
-        // Throttle rather than debounce, so HomePod follows while the knob is still turning.
-        if (!_systemVolumeTimer.IsEnabled) _systemVolumeTimer.Start();
-    });
+        var owner = Session.Capture().Owner;
+        _dispatcher.BeginInvoke(() =>
+        {
+            if (_closing || _resetting || !_settings.FollowSystemVolume || owner != Session.Capture().Owner) return;
+            ++_systemVolumeRevision;
+            _systemVolumeLevel = (owner, level);
+            // Throttle bursts while the user is still turning the knob.
+            if (!_systemVolumeTimer.IsEnabled) _systemVolumeTimer.Start();
+        });
+    }
     private void ApplySystemVolume()
     {
-        if (_closing || _resetting || !_settings.FollowSystemVolume || _systemVolumeLevel is not { } level) return;
-        foreach (var id in SystemVolume.Targets(_snapshot, level)) _ = SetFollowedVolumeAsync(id, level);
+        if (_closing || _resetting || !_settings.FollowSystemVolume || _systemVolumeLevel is not { } pending) return;
+        var current = Session.Capture();
+        if (pending.Owner != current.Owner || current.Snapshot.Generation != current.Owner) return;
+        foreach (var id in SystemVolume.Targets(current.Snapshot, pending.Level)) _ = SetFollowedVolumeAsync(id, pending.Level);
     }
     private async Task SetFollowedVolumeAsync(string id, int level)
     {
@@ -1058,17 +1065,25 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     // Windows volume once the receiver accepts volume changes.
     private void SyncSystemVolume(SessionSnapshot snapshot)
     {
-        if (!SystemVolume.Ready(snapshot)) { _systemVolumeSynced = false; return; }
-        if (_systemVolumeSynced || !_settings.FollowSystemVolume || _systemVolume is null) return;
-        _systemVolumeSynced = true;
-        _ = ReadSystemVolumeAsync();
+        if (!_settings.FollowSystemVolume || !SystemVolume.Ready(snapshot))
+        {
+            _systemVolumeOwner = null;
+            _systemVolumeLevel = null;
+            _systemVolumeTimer.Stop();
+            ++_systemVolumeRevision;
+            return;
+        }
+        if (_closing || _resetting || _systemVolume is null || _systemVolumeOwner == snapshot.Generation) return;
+        _systemVolumeOwner = snapshot.Generation;
+        _ = ReadSystemVolumeAsync(snapshot.Generation, ++_systemVolumeRevision);
     }
-    private async Task ReadSystemVolumeAsync()
+    private async Task ReadSystemVolumeAsync(long owner, long revision)
     {
         try
         {
-            if (await _systemVolume!.GetSystemVolumeAsync() is not { } level || _closing) return;
-            _systemVolumeLevel = level;
+            if (await _systemVolume!.GetSystemVolumeAsync() is not { } level
+                || _closing || revision != _systemVolumeRevision) return;
+            _systemVolumeLevel = (owner, level);
             ApplySystemVolume();
         }
         catch (Exception error) { AppPaths.Log("System volume read failed: " + error); }
@@ -1184,7 +1199,6 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             if (_closing) return new(merged, null);
             if (before.FollowSystemVolume != _settings.FollowSystemVolume)
             {
-                _systemVolumeSynced = false;
                 SyncSystemVolume(_snapshot);
             }
             progress?.Invoke(L.Get("Updating audio…"));
