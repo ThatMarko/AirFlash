@@ -46,6 +46,7 @@ internal static class UiSmoke
             try
             {
                 await VerifyMonitorCountersAsync(checks);
+                await VerifyDiscoveryExportAsync(checks);
                 App.WriteOutput(args, new { ok = true, checks });
                 return 0;
             }
@@ -59,6 +60,7 @@ internal static class UiSmoke
                 else
                 {
                     await VerifyNoticeDismissalAsync(checks);
+                    await UiDiscoveryNotices.RunAsync(checks);
                     if (!args.Contains("--ui-notice-smoke")) await UiRegression.RunAsync(checks, directory);
                 }
                 App.WriteOutput(args, new { ok = true, checks, note = "WPF regression with simulated services. Shell tray and physical DPI are outside this run." });
@@ -637,6 +639,33 @@ internal static class UiSmoke
         finally { panel.ShutdownPanel(); }
     }
 
+    private static async Task VerifyDiscoveryExportAsync(List<string> checks)
+    {
+        var discovery = new MockDiscovery();
+        await using var app = new AppViewModel(new MemoryStore(), discovery, new MockAutostart(),
+            new MockAudio(), new MockFactory(), Application.Current.Dispatcher);
+        app.Start();
+        await app.Startup;
+        app.SetPanelVisible(true); app.SetReceiversPageVisible(false);
+        var starts = discovery.Starts;
+        app.SetReceiversPageVisible(true);
+        var demand = discovery.SnapshotDiagnostics().Demand;
+        Check((demand & (DiscoveryDemand.Panel | DiscoveryDemand.Receivers)) == (DiscoveryDemand.Panel | DiscoveryDemand.Receivers)
+            && discovery.Starts == starts, "discovery diagnostics observe changed demand without restarting an already requested browse", checks);
+        app.SetReceiversPageVisible(false);
+        const string name = "NeverExportFixture._airplay._tcp.local", address = "192.0.2.211";
+        discovery.RecordResolutionForDiagnostics(new(name, "_airplay._tcp.local", address, 7000,
+            new Dictionary<string, string> { ["deviceid"] = "AA:BB:CC:DD:EE:77", ["tsid"] = "NeverExportStereo" }));
+        var path = await app.ExportDiagnosticsAsync();
+        using var bundle = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+        var history = bundle.RootElement.GetProperty("discovery").GetProperty("history");
+        Check(history.EnumerateArray().Any(entry => entry.Text("event") == "ResolveSucceeded" && entry.Text("service_token").Length == 64),
+            "saved diagnostics include the optional discovery provider's history", checks);
+        var text = bundle.RootElement.ToString();
+        Check(!text.Contains(name, StringComparison.Ordinal) && !text.Contains(address, StringComparison.Ordinal)
+            && !text.Contains("NeverExportStereo", StringComparison.Ordinal), "saved discovery diagnostics redact service, endpoint and stereo identities", checks);
+    }
+
     private static async Task VerifyMonitorCountersAsync(List<string> checks)
     {
         var factory = new MockFactory { PeriodicMetrics = false };
@@ -718,10 +747,17 @@ internal static class UiSmoke
                 "Export preserves the anonymous member's counter change without either receiver host", checks);
         }
         finally { window.Close(); }
+
+        await app.Session.StopAsync();
+        var session = factory.Commands.Single(c => c.Text("command") == "start").Text("session_id");
+        var rows = await File.ReadAllLinesAsync(Path.Combine(AppPaths.LogDirectory, DesktopSessionLog.FileName));
+        Check(rows.FirstOrDefault() == DesktopSessionLog.Header
+            && rows.Count(row => row == $"{session},0,none,0,none") == 1,
+            "the mock session writes one summary to the isolated diagnostic directory", checks);
     }
 
     private static async Task Pump() { await Application.Current.Dispatcher.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle); await Task.Delay(70); }
-    private static async Task Until(Func<bool> predicate)
+    internal static async Task Until(Func<bool> predicate)
     {
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
         while (!predicate()) await Task.Delay(20, limit.Token);
@@ -794,7 +830,8 @@ internal static class UiSmoke
         public void NotifyEndpoints() => EndpointsChanged?.Invoke();
         public string? DefaultEndpoint { get; set; } = "endpoint-a";
         public bool FailDefault { get; set; }
-        public Task<string?> GetDefaultEndpointIdAsync() => FailDefault ? Task.FromException<string?>(new IOException("mock audio failed")) : Task.FromResult(DefaultEndpoint);
+        public Func<Task<string?>>? DefaultLookup { get; set; }
+        public Task<string?> GetDefaultEndpointIdAsync() => FailDefault ? Task.FromException<string?>(new IOException("mock audio failed")) : DefaultLookup?.Invoke() ?? Task.FromResult(DefaultEndpoint);
         public async Task<IReadOnlyList<AudioEndpoint>> GetEndpointsAsync()
         {
             UiPerformance.Count("audio.enumerate"); Enumerations++;
@@ -808,8 +845,31 @@ internal static class UiSmoke
         public Task MuteAsync(string? endpointId) => FailMute ? Task.FromException(new IOException("mock mute failed")) : Task.CompletedTask;
         public Task RestoreAsync() { Restores++; return Task.CompletedTask; }
     }
-    internal sealed class MockDiscovery : IDiscoveryService
+    internal sealed class MockDiscovery : IDiscoveryService, IDiscoveryDiagnostics
     {
+        private readonly object _diagnosticLock = new();
+        private readonly DiscoveryHistory _history = new();
+        private DiscoveryDemand _demand;
+        public void RecordDemand(DiscoveryDemand demand)
+        {
+            lock (_diagnosticLock)
+            {
+                if (_demand == demand) return;
+                _demand = demand;
+                _history.Record(DateTimeOffset.UtcNow, TimeSpan.Zero, Starts + Stops, DiscoveryTraceEvent.DemandChanged,
+                    DiscoveryTraceReason.None, demand, Items.Count);
+            }
+        }
+        public void RecordResolutionForDiagnostics(ServiceRecord record)
+        {
+            lock (_diagnosticLock) _history.Record(DateTimeOffset.UtcNow, TimeSpan.Zero, Starts + Stops,
+                DiscoveryTraceEvent.ResolveSucceeded, DiscoveryTraceReason.None, _demand, Items.Count, record: record);
+        }
+        public DiscoveryDiagnosticsSnapshot SnapshotDiagnostics()
+        {
+            lock (_diagnosticLock) return new(Starts + Stops, _demand, Running, Running, true, Items.Count, Items.Count,
+                0, 0, _history.Recorded, _history.Overwritten, _history.Snapshot());
+        }
         public event Action<bool>? RunningChanged;
         public bool Running { get; private set; }
         public int Starts { get; private set; }
@@ -859,7 +919,7 @@ internal static class UiSmoke
         private readonly Dictionary<string, int> _volumes = [];
         public Task SendAsync(string session, string command, object? parameters, CancellationToken cancellation)
         {
-            factory.Commands.Enqueue(JsonSerializer.SerializeToElement(new { command, @params = parameters }));
+            factory.Commands.Enqueue(JsonSerializer.SerializeToElement(new { command, session_id = session, @params = parameters }));
             if (command == "hello") Emit(session, new { @event = "hello", capabilities = new[] { "receiver_profiles", "software_stereo", "multi_room", "continuity", "buffered_audio", "member_volume", "initial_volume", "receiver_password", "standby_release", "receiver_ownership_guard", "application_capture", "forced_latency" }.Concat(factory.SupportsSoundGlow ? ["sound_glow_test", "player_artwork"] : Array.Empty<string>()).Concat(factory.SupportsAdaptiveLead ? ["adaptive_lead_v2"] : Array.Empty<string>()).ToArray() });
             if (command == "pair") factory.EmitEvent = payload => Emit(session, payload);
             if (command == "start")

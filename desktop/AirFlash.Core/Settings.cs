@@ -185,10 +185,11 @@ public sealed class AppSettings : ObservableObject
     }
     public double Gain(string id) => Math.Clamp(MasterVolume, 0, 100) / 100d;
     public string? SampleRate(Receiver receiver) => receiver.IsSoftwareGroup ? SoftwareGroups.Single(g => g.Id == receiver.Id).SampleRate : ReadOptions(receiver.Id).SampleRate;
-    public bool UsesDeviceLatency(Receiver receiver) => receiver.LatencySettingsIds.Any(id =>
+    public bool UsesDeviceLatency(Receiver receiver) => UsesDeviceLatency(receiver, LatencyMode);
+    internal bool UsesDeviceLatency(Receiver receiver, string globalMode) => receiver.LatencySettingsIds.Any(id =>
     {
         var options = ReadOptions(id);
-        return options.LatencyMode is not null || options.ForceLatency is not null || LatencyMode == "custom" && options.CustomBufferMs is not null;
+        return options.LatencyMode is not null || options.ForceLatency is not null || globalMode == "custom" && options.CustomBufferMs is not null;
     });
     public string? EffectiveEndpoint => CaptureMode == "endpoint" ? CaptureEndpoint : null;
     public string? Validate()
@@ -226,6 +227,7 @@ public sealed class AppSettings : ObservableObject
         {
             if (string.IsNullOrWhiteSpace(group.Id) || !group.Id.StartsWith("software:", StringComparison.Ordinal)
                 || !groupIds.Add(group.Id) || string.IsNullOrWhiteSpace(group.Name) || !SampleRates.Contains(group.SampleRate)
+                || group.GroupMode is not ("software_stereo" or "multi_room")
                 || group.Members is null || group.Members.Any(member => member is null))
                 return L.Get("Invalid software stereo group.");
             if (group.IsMultiRoom)

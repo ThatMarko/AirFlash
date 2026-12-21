@@ -58,6 +58,11 @@ impl NowPlaying {
         let position = self
             .position_ms
             .saturating_add(if self.playing { elapsed_ms } else { 0 });
+        let position = if self.duration_ms == 0 {
+            position
+        } else {
+            position.min(self.duration_ms)
+        };
         let ticks =
             |ms: u64| ((u128::from(ms) * u128::from(rate) / 1000) & u128::from(u32::MAX)) as u32;
         let start = current.wrapping_sub(ticks(position));
@@ -205,6 +210,12 @@ impl Worker {
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
+                    last_revision = revision;
+                    if now.is_empty() {
+                        // Remember the change without resetting the receiver's display.
+                        last = Some((sequence, now, Instant::now()));
+                        continue;
+                    }
                     let mut errors = Vec::new();
                     let mut tags_updated = false;
                     for (index, peer) in peers.iter().enumerate() {
@@ -213,12 +224,12 @@ impl Worker {
                         }
                         let (host, uri) = (&peer.host, &peer.uri);
                         let mut connection = peer.connection.lock().unwrap();
-                        // Check again under the transaction lock so an in-flight
-                        // normal update cannot overwrite the experiment's tags.
+                        // A new track, a clear or a colour test may have arrived
+                        // while waiting for this peer's shared RTSP connection.
                         if done.is_cancelled() {
                             return;
                         }
-                        if glow.is_active() {
+                        if glow.is_active() || !control.is_current(sequence) {
                             break;
                         }
                         let current = timeline.current();
@@ -250,6 +261,10 @@ impl Worker {
                         }
                         if done.is_cancelled() {
                             return;
+                        }
+                        // The progress reply can also outlive the selected track.
+                        if glow.is_active() || !control.is_current(sequence) {
+                            break;
                         }
                         let tags = dmap_tags(&now);
                         let pending_art = artwork.as_ref().filter(|art| {
@@ -302,6 +317,12 @@ impl Worker {
                         }
                     }
 
+                    if glow.is_active() || !control.is_current(sequence) {
+                        // Some peers may already have the superseded tags. Bypass
+                        // the progress throttle even if the previous track returns.
+                        last = None;
+                        continue;
+                    }
                     let _ = tx.try_send(json!({
                         "event": "metadata_sent",
                         "title": now.title,
@@ -313,7 +334,6 @@ impl Worker {
                         "message": errors.join("; "),
                     }));
                     last = Some((sequence, now, Instant::now()));
-                    last_revision = revision;
                 }
             })?;
         Ok(Self {
@@ -401,6 +421,36 @@ mod tests {
     }
 
     #[test]
+    fn progress_stops_at_the_known_duration() {
+        let mut now = sample();
+        now.duration_ms = 1_000;
+        now.position_ms = 950;
+        assert_eq!(
+            now.progress_body(100_000, 44_100, 100),
+            "progress: 55900/100000/100000\r\n"
+        );
+
+        now.playing = false;
+        now.position_ms = 1_500;
+        let start = 10u32.wrapping_sub(48_000);
+        assert_eq!(
+            now.progress_body(10, 48_000, 0),
+            format!("progress: {start}/10/10\r\n")
+        );
+    }
+
+    #[test]
+    fn unknown_duration_keeps_the_elapsed_position() {
+        let mut now = sample();
+        now.duration_ms = 0;
+        now.position_ms = 1_000;
+        assert_eq!(
+            now.progress_body(72_000, 48_000, 500),
+            "progress: 0/72000/72000\r\n"
+        );
+    }
+
+    #[test]
     fn control_keeps_the_newest_sequence() {
         let control = Control::default();
         control.set(2, sample());
@@ -408,7 +458,9 @@ mod tests {
         assert_eq!(control.latest().unwrap().0, 2);
         assert_eq!(control.latest().unwrap().1.title, "Title");
         control.set(3, NowPlaying::default());
+        control.set(1, sample());
         assert_eq!(control.latest().unwrap().0, 3);
+        assert!(control.latest().unwrap().1.is_empty());
     }
 
     #[test]
@@ -579,14 +631,18 @@ mod tests {
     }
 
     fn metadata_peer() -> (Worker, Arc<Mutex<Connection>>, Connection) {
+        let control = Control::default();
+        control.set(1, sample());
+        metadata_peer_with(control)
+    }
+
+    fn metadata_peer_with(control: Control) -> (Worker, Arc<Mutex<Connection>>, Connection) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let connection = Arc::new(Mutex::new(
             Connection::connect(listener.local_addr().unwrap(), Cancellation::default()).unwrap(),
         ));
         let (socket, _) = listener.accept().unwrap();
         let receiver = Connection::from_stream(socket, Cancellation::default()).unwrap();
-        let control = Control::default();
-        control.set(1, sample());
         let worker = Worker::start(
             vec![Peer {
                 host: "127.0.0.1".into(),
@@ -614,6 +670,90 @@ mod tests {
         let seq = &request.headers["cseq"];
         let response = format!("RTSP/1.0 {status}\r\nCSeq: {seq}\r\nContent-Length: 0\r\n\r\n");
         receiver.write(response.as_bytes()).unwrap();
+    }
+
+    #[test]
+    fn empty_updates_send_nothing_and_the_same_track_can_resume() {
+        let control = Control::default();
+        control.set(1, sample());
+        let (worker, _connection, mut receiver) = metadata_peer_with(control.clone());
+        let progress = read_request(&mut receiver);
+        assert!(progress.body.starts_with(b"progress: "));
+        reply(&mut receiver, &progress, "200 OK");
+        let tags = read_request(&mut receiver);
+        assert_eq!(tags.body, dmap_tags(&sample()));
+        reply(&mut receiver, &tags, "200 OK");
+        let event = worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(event["tags_updated"], true);
+
+        for sequence in [2, 3] {
+            control.set(sequence, NowPlaying::default());
+            assert!(
+                receiver
+                    .read_for(Duration::from_millis(250), None)
+                    .unwrap()
+                    .is_none(),
+                "an empty update must leave the receiver display alone"
+            );
+            assert!(worker.events.try_recv().is_err());
+        }
+        control.set(4, sample());
+        let resumed = read_request(&mut receiver);
+        assert!(resumed.body.starts_with(b"progress: "));
+        reply(&mut receiver, &resumed, "200 OK");
+        let event = worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(event["tags_updated"], false);
+    }
+
+    fn expect_new_track(worker: &Worker, receiver: &mut Connection, next: &NowPlaying) {
+        let progress = read_request(receiver);
+        assert!(progress.body.starts_with(b"progress: "));
+        reply(receiver, &progress, "200 OK");
+        let tags = read_request(receiver);
+        assert_eq!(tags.body, dmap_tags(next));
+        reply(receiver, &tags, "200 OK");
+        let event = worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(event["title"], next.title);
+        assert_eq!(event["tags_updated"], true);
+    }
+
+    #[test]
+    fn clearing_during_progress_skips_unsent_tags_and_allows_a_new_track() {
+        let control = Control::default();
+        control.set(1, sample());
+        let (worker, _connection, mut receiver) = metadata_peer_with(control.clone());
+        let progress = read_request(&mut receiver);
+        assert!(progress.body.starts_with(b"progress: "));
+        // The worker is waiting on this exact response when the player closes.
+        control.set(2, NowPlaying::default());
+        reply(&mut receiver, &progress, "200 OK");
+        assert!(
+            receiver
+                .read_for(Duration::from_millis(250), None)
+                .unwrap()
+                .is_none(),
+            "the old track must not replace the receiver's display"
+        );
+        let mut next = sample();
+        next.title = "New track".into();
+        control.set(3, next.clone());
+        expect_new_track(&worker, &mut receiver, &next);
+    }
+
+    #[test]
+    fn replacing_a_track_during_tags_reports_only_the_current_track() {
+        let control = Control::default();
+        control.set(1, sample());
+        let (worker, _connection, mut receiver) = metadata_peer_with(control.clone());
+        let progress = read_request(&mut receiver);
+        reply(&mut receiver, &progress, "200 OK");
+        let tags = read_request(&mut receiver);
+        assert_eq!(tags.body, dmap_tags(&sample()));
+        let mut next = sample();
+        next.title = "New track".into();
+        control.set(2, next.clone());
+        reply(&mut receiver, &tags, "200 OK");
+        expect_new_track(&worker, &mut receiver, &next);
     }
 
     #[test]

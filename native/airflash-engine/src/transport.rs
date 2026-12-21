@@ -175,6 +175,15 @@ pub struct HealthSnapshot {
     pub feedback_delayed: bool,
 }
 #[derive(Default)]
+enum Ownership {
+    #[default]
+    Confirmed,
+    /// A signal has arrived since the last drain, even if the bounded queue fills.
+    Pending,
+    /// Drained for a probe. Stop must still skip TEARDOWN until the result arrives.
+    Checking,
+}
+#[derive(Default)]
 struct HealthState {
     metrics: HealthSnapshot,
     failure: Option<Fault>,
@@ -187,8 +196,7 @@ struct HealthState {
     /// Control-plane symptoms of a takeover. They are evidence only: the
     /// session thread probes the receiver's live `statusFlags` before deciding.
     preemption_signals: Vec<Signal>,
-    /// Retained after draining signals so cancellation cannot lose cleanup safety.
-    ownership_uncertain: bool,
+    ownership: Ownership,
 }
 #[derive(Clone, Default)]
 pub struct Health(Arc<Mutex<HealthState>>);
@@ -269,7 +277,7 @@ impl Health {
     pub fn preemption_signal(&self, signal: Signal) {
         let mut state = self.0.lock().unwrap();
         if signal.ends_session() || matches!(signal, Signal::FeedbackLost | Signal::ClockLost) {
-            state.ownership_uncertain = true;
+            state.ownership = Ownership::Pending;
         }
         if state.preemption_signals.len() == 8 {
             state.preemption_signals.remove(0);
@@ -277,18 +285,29 @@ impl Health {
         state.preemption_signals.push(signal);
     }
     pub fn ownership_uncertain(&self) -> bool {
-        self.0.lock().unwrap().ownership_uncertain
+        !matches!(self.0.lock().unwrap().ownership, Ownership::Confirmed)
     }
     /// The ownership probe settled on `ours_active`: the receiver is still
     /// serving this session, so a timing or feedback symptom was not a
-    /// takeover. Clear the cleanup guard so an ordinary stop tears the session
-    /// down instead of leaking it.
+    /// takeover. A newer, undrained signal still requires its own probe.
     pub fn clear_ownership_uncertain(&self) {
-        self.0.lock().unwrap().ownership_uncertain = false;
+        self.try_clear_ownership_uncertain();
+    }
+    pub(crate) fn try_clear_ownership_uncertain(&self) -> bool {
+        let mut state = self.0.lock().unwrap();
+        if matches!(state.ownership, Ownership::Pending) {
+            return false;
+        }
+        state.ownership = Ownership::Confirmed;
+        true
     }
     /// Take the symptoms collected since the previous poll.
     pub fn take_preemption_signals(&self) -> Vec<Signal> {
-        std::mem::take(&mut self.0.lock().unwrap().preemption_signals)
+        let mut state = self.0.lock().unwrap();
+        if matches!(state.ownership, Ownership::Pending) {
+            state.ownership = Ownership::Checking;
+        }
+        std::mem::take(&mut state.preemption_signals)
     }
     fn notice(&self, host: &str, channel: &str, code: &str, message: &str, recovered: bool) {
         let mut state = self.0.lock().unwrap();
@@ -706,6 +725,7 @@ pub struct MediaTransport {
     buffered: Option<crate::buffered::Sender>,
     pub packetizer: Packetizer,
     pub metrics: MediaMetrics,
+    pub(crate) rtx_gap: crate::telemetry::Histogram,
     audio: UdpSocket,
     control: UdpSocket,
     remote: SocketAddr,
@@ -728,6 +748,7 @@ impl MediaTransport {
             buffered: None,
             packetizer,
             metrics: MediaMetrics::default(),
+            rtx_gap: crate::telemetry::Histogram::default(),
             audio,
             control,
             remote,
@@ -770,7 +791,16 @@ impl MediaTransport {
     }
     pub fn service_buffered(&mut self, now: Instant) -> Result<()> {
         if let Some(sender) = &mut self.buffered {
-            sender.service(now).map_err(|e| {
+            let queued = sender.queued();
+            let result = sender.service(now);
+            // Only a complete frame leaves the TCP queue. An empty poll,
+            // partial write or backpressure gives no new evidence of progress.
+            let completed = queued - sender.queued();
+            if completed != 0 {
+                self.last_success = now;
+                self.metrics.packets_sent += completed as u64;
+            }
+            result.map_err(|e| {
                 Fault::new(self.remote.ip(), "buffered", "timeline_expired", true, e)
             })?;
         }
@@ -830,11 +860,7 @@ impl MediaTransport {
                 .map_err(|e| {
                     Fault::new(self.remote.ip(), "buffered", "timeline_expired", true, e)
                 })?;
-            sender.service(now).map_err(|e| {
-                Fault::new(self.remote.ip(), "buffered", "timeline_expired", true, e)
-            })?;
-            self.metrics.packets_sent += 1;
-            Ok(())
+            self.service_buffered(now)
         } else {
             let audio = &self.audio;
             let retries = &mut self.metrics.media_send_retries;
@@ -921,6 +947,13 @@ impl MediaTransport {
             };
             self.metrics.retransmit_requests += 1;
             self.metrics.retransmit_requested_packets += u64::from(count);
+            // A difference of half the sequence space has no unambiguous direction.
+            let behind = self.packetizer.seq.wrapping_sub(start);
+            if count != 0 && (1..0x8000).contains(&behind) {
+                self.rtx_gap.observe(
+                    f64::from(behind) * FRAMES as f64 * 1000.0 / f64::from(self.packetizer.rate),
+                );
+            }
             let accepted = usize::from(count).min(MAX_PENDING - self.pending.len());
             self.metrics.retransmit_queue_drops +=
                 usize::from(count).saturating_sub(accepted) as u64;
@@ -1275,6 +1308,53 @@ mod schedule_tests {
         assert!(health.check_control(false).is_err());
     }
     #[test]
+    fn unsolicited_overflow_preserves_teardown_for_feedback_exactly_once() {
+        use std::io::Write;
+        for (first, last) in [
+            ("OPTIONS", "OPTIONS"),
+            ("OPTIONS", "TEARDOWN"),
+            ("TEARDOWN", "OPTIONS"),
+            ("TEARDOWN", "TEARDOWN"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let mut connection = Connection::connect(address, Cancellation::default()).unwrap();
+            let (mut peer, _) = listener.accept().unwrap();
+            let group_ended = Arc::default();
+            connection.share_receiver_end(&group_ended);
+            let methods = [first, "OPTIONS", "OPTIONS", "OPTIONS", last];
+            for (i, method) in methods.iter().enumerate() {
+                write!(peer, "{method} /stream RTSP/1.0\r\nCSeq: {i}\r\n\r\n").unwrap();
+            }
+            let error = connection
+                .request("SET_PARAMETER", "/stream", &[], &[])
+                .unwrap_err();
+            assert_eq!(error.to_string(), "unsolicited request flood");
+
+            let ended = methods.contains(&"TEARDOWN");
+            let connection = Mutex::new(connection);
+            let health = Health::default();
+            let fault = drain_incoming(&connection, "127.0.0.1", &health);
+            assert_eq!(
+                fault.as_ref().map(|f| f.code.as_str()),
+                ended.then_some("peer_teardown"),
+                "{methods:?}"
+            );
+            assert!(drain_incoming(&connection, "127.0.0.1", &health).is_none());
+            assert_eq!(health.ownership_uncertain(), ended);
+            let signals = health.take_preemption_signals();
+            if ended {
+                assert_eq!(signals, [Signal::UnexpectedTeardown]);
+            } else {
+                assert!(signals.is_empty());
+            }
+            assert_eq!(
+                group_ended.load(std::sync::atomic::Ordering::Acquire),
+                ended
+            );
+        }
+    }
+    #[test]
     fn control_plane_faults_keep_playing_while_media_is_healthy() {
         let health = Health::default();
         health.degrade(Fault::new(
@@ -1309,6 +1389,91 @@ mod schedule_tests {
         assert!(health.check_control(false).is_ok());
         assert!(health.control_degraded().is_none());
     }
+    #[test]
+    fn only_completed_buffered_frames_refresh_media_health() {
+        use std::{io::Read, net::TcpListener};
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let mut media = MediaTransport::new(
+            Packetizer::new([1; 32], 7, 1000, 42),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            UdpSocket::bind("127.0.0.1:0").unwrap(),
+            addr,
+        )
+        .unwrap();
+        media.connect_buffered(addr).unwrap();
+        let (mut peer, _) = server.accept().unwrap();
+        let window = Duration::from_secs(2);
+        peer.set_read_timeout(Some(window)).unwrap();
+        let start = Instant::now();
+        media.reset_watchdog(start);
+        let now = start + window;
+        media.service_buffered(now).unwrap();
+        assert!(!media.media_healthy(now, window));
+        assert_eq!(media.metrics.packets_sent, 0);
+
+        let health = Health::default();
+        health.degrade(Fault::new(
+            "127.0.0.1",
+            "feedback",
+            "feedback_timeout",
+            true,
+            "timeout",
+        ));
+        media
+            .send(&[0; rtp::PCM_BYTES], true, now, now, &health)
+            .unwrap();
+        let drain = |media: &mut MediaTransport, at| {
+            let limit = Instant::now() + window;
+            while media.buffered.as_ref().unwrap().queued() != 0 {
+                assert!(Instant::now() < limit);
+                media.service_buffered(at).unwrap();
+            }
+        };
+        drain(&mut media, now);
+        assert_eq!(media.metrics.packets_sent, 1);
+        let mut size = [0; 2];
+        peer.read_exact(&mut size).unwrap();
+        let mut body = vec![0; u16::from_be_bytes(size) as usize - 2];
+        peer.read_exact(&mut body).unwrap();
+        assert_eq!(body[1] & 0x7f, 103);
+        assert!(
+            health
+                .check_control(media.media_healthy(now, window))
+                .is_ok()
+        );
+
+        // A later service pass can finish a frame that enqueue couldn't write.
+        let later = now + window;
+        media.service_buffered(later).unwrap();
+        assert_eq!(media.metrics.packets_sent, 1);
+        media
+            .buffered
+            .as_mut()
+            .unwrap()
+            .enqueue(vec![42], later + window)
+            .unwrap();
+        assert!(!media.media_healthy(later, window));
+        drain(&mut media, later);
+        assert_eq!(media.metrics.packets_sent, 2);
+        assert!(media.media_healthy(later, window));
+        let expired = later + window;
+        media
+            .buffered
+            .as_mut()
+            .unwrap()
+            .enqueue(vec![43], expired)
+            .unwrap();
+        assert!(media.service_buffered(expired).is_err());
+        assert_eq!(media.metrics.packets_sent, 2);
+        assert!(
+            health
+                .check_control(media.media_healthy(expired, window))
+                .is_err()
+        );
+    }
+
     #[test]
     fn expired_udp_media_is_rejected_before_packetization_or_network_write() {
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();

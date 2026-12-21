@@ -27,6 +27,7 @@ public sealed record SessionTiming(TimeSpan Connect, TimeSpan Read, TimeSpan Pin
 public sealed class SessionController(IEngineFactory factory, IAudioService audio, Action<string>? log = null, SessionTiming? timing = null, Action<DesktopSessionRecord>? sessionRecords = null, TimeProvider? clock = null) : IAsyncDisposable
 {
     private readonly SemaphoreSlim _serial = new(1, 1);
+    internal Func<string, CancellationToken, Task<string>> ResolveHostAsync { get; init; } = ResolveAsync;
     // This intent changes synchronously on a user's command, even when the command is queued behind _serial.
     private long _explicitIntent;
     private bool _admissionClosed;
@@ -139,6 +140,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private bool _diagnosticStreaming;
     private DiagnosticCapture? _lastDiagnostic;
     private NowPlaying? _nowPlaying;
+    private readonly SemaphoreSlim _nowPlayingWriter = new(1, 1);
+    private long _nowPlayingSampledAt;
+    private bool _canClearNowPlaying, _nowPlayingMayBeSet;
     private readonly object _sync = new();
     private readonly SessionTiming _timing = timing ?? SessionTiming.Default;
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
@@ -173,6 +177,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     /// buttons, or a remote pointed at it). The engine has already acknowledged it;
     /// acting on it is the desktop's job.</summary>
     public event Action<RemoteCommand>? RemoteCommandReceived;
+    internal event Action<RemoteCommand, Func<bool>>? OwnedRemoteCommandReceived;
+    private long _remoteTransport;
+    private Func<bool> CaptureRemoteCommandLocked(long owner, string session)
+    {
+        var intent = _explicitIntent;
+        var transport = _remoteTransport;
+        return () =>
+        {
+            lock (_sync) return _generation == owner && _explicitIntent == intent && _sessionId == session
+                && _remoteTransport == transport && _transportStreaming && _snapshot.State == PlaybackState.Streaming
+                && _lifetime?.IsCancellationRequested == false;
+        };
+    }
     public Task PreviewEqualizerAsync(Guid owner, EqualizerSettings equalizer)
     {
         if (equalizer.Validate() is { } error) throw new ArgumentException(error, nameof(equalizer));
@@ -414,6 +431,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         var next = _discoveredReceiver is { Online: true, Complete: true } discovered && discovered.Id == receiver.Id ? discovered : receiver;
         return next.IsSoftwareGroup ? SoftwareStereo.Resolve(next.Members.Concat(settings.ManualReceivers.Select(m => new Receiver(m.Id, m.Name, m.Host, m.Port) { IsManual = true })), settings).First(g => g.Id == next.Id) : next;
     }
+    public long BeginExplicitRequest() { lock (_sync) return ++_explicitIntent; }
     public async Task StartAsync(Receiver receiver, AppSettings settings, SessionStartIntent intent = SessionStartIntent.Manual)
     {
         if (intent == SessionStartIntent.Automatic)
@@ -421,10 +439,16 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             await TryStartAutomaticAsync(CaptureAutomaticRequest(), receiver, settings).ConfigureAwait(false);
             return;
         }
-        InvalidateAutomaticRequests();
+        await TryStartExplicitAsync(BeginExplicitRequest(), receiver, settings).ConfigureAwait(false);
+    }
+
+    // A delayed Play must retain the click's intent, even if the receiver ID is reused.
+    public async Task<bool> TryStartExplicitAsync(long explicitIntent, Receiver receiver, AppSettings settings)
+    {
+        if (explicitIntent != CaptureAutomaticRequest().ExplicitIntent) return false;
         ValidateStart(receiver, settings);
         await _serial.WaitAsync().ConfigureAwait(false);
-        try { await StartLockedAsync(receiver, settings, null, "user_play", intent: intent).ConfigureAwait(false); }
+        try { return await StartLockedAsync(receiver, settings, null, "user_play", intent: SessionStartIntent.Manual, expectedIntent: explicitIntent).ConfigureAwait(false); }
         finally { _serial.Release(); }
     }
 
@@ -475,24 +499,92 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         if (!receiver.Complete) throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("All multi-room members must be online.") : L.Get("Both stereo pair members must be online."));
         if (settings.Validate() is { } validation) throw new ArgumentException(validation, nameof(settings));
         if (LatencyPolicy.ForceConflict(settings, receiver) is { } conflict) throw new InvalidOperationException(conflict);
-        if (receiver.IsSoftwareGroup)
+        ValidateSoftwareGroup(receiver);
+    }
+    private static void ValidateSoftwareGroup(Receiver receiver)
+    {
+        if (receiver.IsSoftwareGroup && (!receiver.Online || !receiver.Complete || !receiver.HasDistinctSoftwareMembers))
+            throw new InvalidOperationException(DistinctMembersMessage(receiver));
+    }
+    private static string DistinctMembersMessage(Receiver receiver) => receiver.GroupMode == "multi_room"
+        ? L.Get("Multi-room groups require distinct independent receivers.") : L.Get("Stereo groups require two distinct independent receivers.");
+    private async Task<List<(Receiver Member, string Host)>> ResolvePeersAsync(Receiver receiver, CancellationToken cancellation)
+    {
+        if (!receiver.IsGroup) return [(receiver, await ResolveHostAsync(receiver.Address, cancellation).ConfigureAwait(false))];
+
+        // Pair sends one command at a time. Resolve the whole group before the first
+        // command so an alias in a later room cannot pair an earlier speaker twice.
+        var peers = new List<(Receiver, string)>();
+        var hosts = new HashSet<System.Net.IPAddress>();
+        foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
         {
-            var distinctCount = receiver.Peers.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count();
-            var expectedCount = receiver.GroupMode == "multi_room" ? receiver.Peers.Count() : 2;
-            if (!receiver.Online || distinctCount != expectedCount || (receiver.GroupMode == "multi_room" && expectedCount < 2))
-                throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Multi-room groups require distinct independent receivers.") : L.Get("Stereo groups require two distinct independent receivers."));
+            var host = await ResolveHostAsync(member.Address, cancellation).ConfigureAwait(false);
+            if (!System.Net.IPAddress.TryParse(host, out var address)
+                || address.AddressFamily != AddressFamily.InterNetwork || address.Equals(System.Net.IPAddress.Any))
+                throw new NetworkFailure(L.Format("Cannot resolve IPv4 address: {0}", member.Address));
+            if (!hosts.Add(address)) throw new EngineFailure(new("duplicate_peer", "", "desktop", DistinctMembersMessage(receiver), false));
+            peers.Add((member, address.ToString()));
         }
+        return peers;
+    }
+    // The endpoint lookup ran outside controller serialization. Return true only
+    // when the caller can consume that observation for the current owner.
+    public async Task<bool> TryHandleDefaultEndpointAsync(AutomaticRequest request, bool changed)
+    {
+        await _serial.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            Receiver? receiver;
+            AppSettings? settings;
+            lock (_sync)
+            {
+                if (!Current() || NeedsCleanup) return false;
+                if (_snapshot.IsActive)
+                {
+                    // A current Pair has yet to open capture and will use the new default.
+                    if (_snapshot.State == PlaybackState.Pairing || !changed || _settings.CaptureMode != "loopback") return true;
+                    if (_receiver is null) return false;
+                    receiver = RestartReceiver(_receiver, _settings);
+                    settings = _settings.Clone();
+                }
+                else { receiver = null; settings = null; }
+            }
+
+            if (receiver is not null && settings is not null)
+            {
+                ValidateStart(receiver, settings);
+                // Cleanup advances the generation itself. An explicit command
+                // arriving during cleanup must still veto the new worker.
+                return await StartLockedAsync(receiver, settings, null, "endpoint_change",
+                    automaticRequest: () => _explicitIntent == request.ExplicitIntent).ConfigureAwait(false);
+            }
+
+            await _audioWriter.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                lock (_sync)
+                    if (!Current() || _snapshot.IsActive || _transportStreaming) return false;
+                await audio.RestoreAsync().ConfigureAwait(false);
+                return true;
+            }
+            finally { _audioWriter.Release(); }
+        }
+        finally { _serial.Release(); }
+
+        bool Current() => _generation == request.Generation && _explicitIntent == request.ExplicitIntent;
     }
     public async Task PairAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>> requestPin)
     {
-        InvalidateAutomaticRequests();
+        var request = BeginExplicitRequest();
         if (!receiver.Complete) throw new InvalidOperationException(receiver.GroupMode == "multi_room" ? L.Get("Wait until all multi-room members are online before pairing.") : L.Get("Wait until both stereo pair members are online before pairing."));
+        ValidateSoftwareGroup(receiver);
         await _serial.WaitAsync().ConfigureAwait(false);
-        try { await StartLockedAsync(receiver, settings, requestPin, "user_pair", intent: SessionStartIntent.Manual).ConfigureAwait(false); }
+        try { await StartLockedAsync(receiver, settings, requestPin, "user_pair", intent: SessionStartIntent.Manual, expectedIntent: request).ConfigureAwait(false); }
         finally { _serial.Release(); }
     }
-    private async Task<bool> StartLockedAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>>? requestPin, string reason, string[]? changedFields = null, SessionStartIntent intent = SessionStartIntent.Automatic, Func<bool>? automaticRequest = null)
+    private async Task<bool> StartLockedAsync(Receiver receiver, AppSettings settings, Func<Receiver, CancellationToken, Task<string?>>? requestPin, string reason, string[]? changedFields = null, SessionStartIntent intent = SessionStartIntent.Automatic, Func<bool>? automaticRequest = null, long? expectedIntent = null)
     {
+        if (expectedIntent is { } requested && requested != CaptureAutomaticRequest().ExplicitIntent) return false;
         lock (_sync)
         {
             if (_admissionClosed || _manualRecoveryRequired && intent == SessionStartIntent.Automatic || automaticRequest?.Invoke() == false) return false;
@@ -501,6 +593,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         var recovery = intent == SessionStartIntent.Manual && automaticRequest is not null ? Snapshot : null;
         log?.Invoke($"Session start reason={reason}; changed_fields={string.Join(",", changedFields ?? [])}");
         await StopLockedAsync().ConfigureAwait(false);
+        // Cleanup changes the generation itself. The user's intent still has to
+        // match when we commit the replacement under _sync.
+        if (expectedIntent is { } expected) automaticRequest = () => _explicitIntent == expected;
         if (!MuteRecoveryAvailable(settings))
         {
             _receiver = null;
@@ -602,49 +697,119 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         _lifetime?.Dispose(); _lifetime = null;
         await RestoreAudioAsync().ConfigureAwait(false);
     }
+    public bool UsesDeviceLatency(string globalMode)
+    {
+        lock (_sync) return _receiver is { } receiver && _settings.UsesDeviceLatency(receiver, globalMode);
+    }
+
     public async Task UpdateSettingsAsync(AppSettings settings)
+        => await TryUpdateSettingsAsync(settings, CaptureAutomaticRequest()).ConfigureAwait(false);
+
+    public async Task<bool> TryApplySavedMasterVolumeAsync(AutomaticRequest request, int volume)
+    {
+        if (volume is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(volume));
+        await _serial.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_sync)
+            {
+                if (request != CaptureAutomaticRequest() || NeedsCleanup) return false;
+                if (_lifetime is not { IsCancellationRequested: false } || _settings.MasterVolume == volume) return true;
+                _settings.MasterVolume = volume;
+            }
+            await SendGainAsync().ConfigureAwait(false);
+            return true;
+        }
+        finally { _serial.Release(); }
+    }
+
+    public async Task<bool> TryUpdateSettingsAsync(AppSettings settings, AutomaticRequest request,
+        SessionSettingsContext? context = null)
     {
         await _serial.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (NeedsCleanup) return;
+            if (NeedsCleanup || request != CaptureAutomaticRequest()) return false;
             var old = _settings;
+            settings = context?.Project(settings, old, _receiver) ?? settings;
             if (_receiver is { IsSoftwareGroup: true } group && settings.SoftwareGroups.All(g => g.Id != group.Id))
-            { await StopLockedAsync().ConfigureAwait(false); _receiver = null; _settings = settings.Clone(); Publish(_generation, PlaybackState.Idle); return; }
+                return await StopGroupAsync().ConfigureAwait(false);
             var previous = _receiver;
             var next = previous;
+            var edited = false;
             if (previous is { IsSoftwareGroup: true } software)
             {
-                var catalog = software.Members.Concat(settings.ManualReceivers.Select(m => new Receiver(m.Id, m.Name, m.Host, m.Port) { IsManual = true }));
-                var resolved = SoftwareStereo.Resolve(catalog, settings).First(g => g.Id == software.Id);
-                if (!resolved.Complete || !resolved.Online)
+                edited = context?.MembershipChanged(software.Id) == true;
+                if (edited)
                 {
-                    await StopLockedAsync().ConfigureAwait(false); _receiver = null; _settings = settings.Clone();
-                    Publish(_generation, PlaybackState.Error, L.Get("Stereo groups require two distinct independent receivers.")); return;
+                    // PairMembersAsync owns the original peer list. Never start
+                    // playback on a different set after those prompts finish.
+                    if (Snapshot.State == PlaybackState.Pairing)
+                        return await StopGroupAsync().ConfigureAwait(false);
+                    next = context!.EditedGroup(software.Id);
+                    if (next is not { Complete: true, Online: true })
+                        return await StopGroupAsync().ConfigureAwait(false);
                 }
-                next = resolved;
+                else
+                {
+                    var catalog = software.Members.Concat(settings.ManualReceivers.Select(m => new Receiver(m.Id, m.Name, m.Host, m.Port) { IsManual = true }));
+                    next = SoftwareStereo.Resolve(catalog, settings).First(g => g.Id == software.Id);
+                    if (!next.Complete || !next.Online)
+                        return await StopGroupAsync(L.Get("Stereo groups require two distinct independent receivers.")).ConfigureAwait(false);
+                }
             }
             if (next is { } receiver && Snapshot.IsActive && Snapshot.State != PlaybackState.Pairing && ConnectionChanges(previous ?? receiver, old, receiver, settings) is { Length: > 0 } changes)
-                await StartLockedAsync(RestartReceiver(receiver, settings), settings, null, "settings_change", changes).ConfigureAwait(false);
+                return await StartLockedAsync(edited ? receiver : RestartReceiver(receiver, settings), settings, null, "settings_change", changes,
+                    expectedIntent: request.ExplicitIntent).ConfigureAwait(false);
             else
             {
-                lock (_sync) { _receiver = next; _settings = settings.Clone(); ++_equalizerSequence; }
+                lock (_sync)
+                {
+                    if (_explicitIntent != request.ExplicitIntent) return false;
+                    if (edited) RemapReceiverIdentities(previous!, next!);
+                    _receiver = next; _settings = settings.Clone(); ++_equalizerSequence;
+                }
                 await ApplyLocalMuteAsync().ConfigureAwait(false);
                 await SendGainAsync().ConfigureAwait(false);
                 await SendStandbyAsync().ConfigureAwait(false);
                 await SendEqualizerAsync().ConfigureAwait(false);
+                if (edited) PublishCurrent(_generation);
+                return true;
             }
         }
         finally { _serial.Release(); }
+
+        async Task<bool> StopGroupAsync(string? error = null)
+        {
+            await StopLockedAsync().ConfigureAwait(false);
+            bool current;
+            lock (_sync)
+            {
+                _receiver = null;
+                current = _explicitIntent == request.ExplicitIntent;
+                if (current) _settings = settings.Clone();
+                else error = null;
+            }
+            Publish(_generation, error is null ? PlaybackState.Idle : PlaybackState.Error, error ?? "");
+            return current;
+        }
     }
-    public async Task UpdateReceiverAsync(Receiver receiver, AppSettings settings)
+    public Task UpdateReceiverAsync(Receiver receiver, AppSettings settings)
+        => UpdateReceiverAsync(receiver, settings, CaptureAutomaticRequest());
+    private async Task UpdateReceiverAsync(Receiver receiver, AppSettings settings, AutomaticRequest request)
     {
+        ValidateSoftwareGroup(receiver);
         await _serial.WaitAsync().ConfigureAwait(false);
+        if (request != CaptureAutomaticRequest())
+        {
+            _serial.Release();
+            return;
+        }
         try
         {
             if (NeedsCleanup || _receiver is not { } previous) return;
             if (Snapshot.IsActive && Snapshot.State != PlaybackState.Pairing && ConnectionChanges(previous, _settings, receiver, settings) is { Length: > 0 } changes)
-                await StartLockedAsync(receiver, settings, null, "settings_change", changes).ConfigureAwait(false);
+                await StartLockedAsync(receiver, settings, null, "settings_change", changes, expectedIntent: request.ExplicitIntent).ConfigureAwait(false);
             else
             {
                 lock (_sync)
@@ -694,9 +859,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     || receiver.IsGroup != previous.IsGroup || receiver.Id != migrations.GetValueOrDefault(previous.Id, previous.Id)) return;
                 var settings = _settings.Clone();
                 ReceiverCatalog.ApplyMigrations(settings, migrations, previous.Id);
-                var expectedDistinct = receiver.GroupMode == "multi_room" ? receiver.Peers.Count() : 2;
-                if (receiver.Online && receiver.Complete && (!receiver.IsSoftwareGroup || receiver.Peers.Select(m => Receiver.PhysicalKey(m.DeviceId, m.Address)).Distinct().Count() == expectedDistinct
-                    && receiver.Peers.Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() == expectedDistinct)) _discoveredReceiver = receiver;
+                if (receiver.Online && receiver.Complete && (!receiver.IsSoftwareGroup || receiver.HasDistinctSoftwareMembers)) _discoveredReceiver = receiver;
                 Receiver Identity(Receiver active, Receiver discovered) => active with { Id = discovered.Id, Name = discovered.Name, DeviceId = discovered.DeviceId,
                     Model = discovered.Model, GroupName = discovered.GroupName, Aliases = discovered.Aliases };
                 var retained = Identity(previous, receiver);
@@ -756,6 +919,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         finally { _equalizerWriter.Release(); }
     }
     private double Gain(Receiver receiver) => _muted ? 0 : _settings.Gain(_receiver?.Id ?? receiver.Id);
+
     /// <summary>
     /// One line that spells out every stage the audio passes through, so a
     /// quality report can be written from the desktop log alone.
@@ -773,31 +937,38 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     private async Task SendGainAsync()
     {
-        IEngineConnection? connection; string? session;
-        lock (_sync) { connection = _connection; session = _sessionId; }
-        if (connection is null || session is null || _receiver is null || Snapshot.State == PlaybackState.Pairing) return;
-        try { await connection.SendAsync(session, "set_gain", new { gain = Gain(_receiver) }, CancellationToken.None).ConfigureAwait(false); }
+        // Start reads Gain under the same writer. Earlier edits are included in
+        // start, and edits made while it is being written must follow it.
+        IEngineConnection? connection; string? session; double gain;
+        await _equalizerWriter.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            lock (_sync)
+            {
+                if (!_equalizerReady || _receiver is null) return;
+                connection = _connection; session = _sessionId; gain = Gain(_receiver);
+            }
+        }
+        finally { _equalizerWriter.Release(); }
+        // _serial orders gain edits. Leave the startup writer free so Stop can
+        // finish the worker and dispose the connection even if this write blocks.
+        if (connection is null || session is null) return;
+        try { await connection.SendAsync(session, "set_gain", new { gain }, CancellationToken.None).ConfigureAwait(false); }
         catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { log?.Invoke(L.Format("Volume command deferred to the next session: {0}", error.Message)); }
     }
-    public void ClearNowPlaying()
-    {
-        lock (_sync) _nowPlaying = null;
-    }
+    public void ClearNowPlaying() => _ = PublishNowPlayingAsync(null);
 
     /// <summary>Forward Now Playing to the engine, which turns it into the
     /// receiver's `SET_PARAMETER` progress and DMAP tag payloads.</summary>
     public Task PublishNowPlayingAsync(NowPlaying? now, CancellationToken cancellation = default)
     {
-        if (now is null || now.IsEmpty)
-        {
-            ClearNowPlaying();
-            return Task.CompletedTask;
-        }
+        if (now?.IsEmpty == true) now = null;
         IEngineConnection? connection;
         string? session;
         lock (_sync)
         {
             _nowPlaying = now;
+            _nowPlayingSampledAt = _clock.GetTimestamp();
             connection = _connection;
             session = _sessionId;
         }
@@ -808,30 +979,55 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private async Task SendCurrentNowPlayingAsync(IEngineConnection connection, string session,
         NowPlaying? sample, CancellationToken cancellation)
     {
-        NowPlaying now;
+        CancellationToken lifetime;
         lock (_sync)
         {
-            if (!ReferenceEquals(connection, _connection) || session != _sessionId ||
-                _snapshot.State is not (PlaybackState.Streaming or PlaybackState.Standby) ||
-                _nowPlaying is not { } current || sample is not null && !ReferenceEquals(sample, current)) return;
-            now = current;
+            if (!ReferenceEquals(connection, _connection) || session != _sessionId || _lifetime is null) return;
+            lifetime = _lifetime.Token;
         }
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation, lifetime);
         try
         {
-            await connection.SendAsync(session, "set_now_playing", new
+            await _nowPlayingWriter.WaitAsync(timeout.Token).ConfigureAwait(false);
+            try
             {
-                title = now.Title, artist = now.Artist, album = now.Album, genre = now.Genre,
-                duration_ms = now.DurationMs, position_ms = now.PositionMs, playing = now.Playing
-            }, cancellation).ConfigureAwait(false);
-            if (now.ArtworkGeneration.HasValue)
-                await WriteSoundGlowAsync("player_artwork", true, now, cancellation).ConfigureAwait(false);
+                long sampledAt;
+                lock (_sync)
+                {
+                    if (!ReferenceEquals(connection, _connection) || session != _sessionId ||
+                        !ReferenceEquals(sample, _nowPlaying)) return;
+                    // The same engine can rebuild its transport while the UI says Connecting.
+                    // Older engines send a progress reset for an empty track.
+                    if (sample is null)
+                    {
+                        if (!_canClearNowPlaying || !_nowPlayingMayBeSet) return;
+                    }
+                    else
+                    {
+                        if (!_canClearNowPlaying && _snapshot.State is not (PlaybackState.Streaming or PlaybackState.Standby)) return;
+                        _nowPlayingMayBeSet = true;
+                    }
+                    sampledAt = _nowPlayingSampledAt;
+                }
+                timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                await connection.SendAsync(session, "set_now_playing", new
+                {
+                    title = sample?.Title ?? "", artist = sample?.Artist ?? "", album = sample?.Album ?? "", genre = sample?.Genre ?? "",
+                    duration_ms = sample?.DurationMs ?? 0, position_ms = sample?.PositionAfter(_clock.GetElapsedTime(sampledAt)) ?? 0,
+                    playing = sample?.Playing ?? false
+                }, timeout.Token).ConfigureAwait(false);
+                if (sample is null)
+                    lock (_sync) { if (ReferenceEquals(connection, _connection) && session == _sessionId) _nowPlayingMayBeSet = false; }
+            }
+            finally { _nowPlayingWriter.Release(); }
+            if (sample?.ArtworkGeneration is not null)
+                await WriteSoundGlowAsync("player_artwork", true, sample, cancellation).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested || lifetime.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
         {
             log?.Invoke(L.Format("Now Playing deferred to the next session: {0}", error.Message));
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-        catch (OperationCanceledException) { log?.Invoke("Player artwork update deferred."); }
     }
     public async Task<JsonElement?> DiagnosticSnapshotAsync(CancellationToken cancellation = default)
         => (await CaptureDiagnosticsAsync(cancellation).ConfigureAwait(false)).Summary;
@@ -897,17 +1093,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         return _diagnosticEpoch is null || epoch == _diagnosticEpoch;
     }
 
-    private void EndDiagnosticRequestLocked()
+    private void EndTransportEpochLocked()
     {
+        // Standby can replace the transport without replacing the IPC session.
+        ++_remoteTransport;
         _diagnosticReply?.Reply.TrySetResult(null);
         _diagnosticReply = null;
         _diagnosticEpoch = null;
     }
 
-    private void ObserveDiagnosticEpochLocked(long? epoch)
+    private void ObserveTransportEpochLocked(long? epoch)
     {
         if (epoch is not > 0 || epoch == _diagnosticEpoch || epoch < _diagnosticEpoch) return;
-        if (_diagnosticEpoch is not null) EndDiagnosticRequestLocked();
+        if (_diagnosticEpoch is not null) EndTransportEpochLocked();
         _diagnosticEpoch = epoch;
         _lastDiagnostic = null;
     }
@@ -996,7 +1194,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             lock (_sync)
             {
                 if (epoch != _generation || _receiver is null) return;
-                EndDiagnosticRequestLocked();
+                EndTransportEpochLocked();
                 _diagnosticStreaming = false;
                 _diagnosticsSupported = false;
                 _lastDiagnostic = null;
@@ -1014,9 +1212,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 var resolvedPeers = new List<Receiver>();
                 string? volumeHost = null;
                 var hosts = new Dictionary<string, string>();
-                foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
+                foreach (var (member, host) in await ResolvePeersAsync(receiver, cancellation).ConfigureAwait(false))
                 {
-                    var host = await ResolveAsync(member.Address, cancellation).ConfigureAwait(false);
                     volumeHost ??= host;
                     hosts[member.Id] = host;
                     resolvedPeers.Add(member with { Address = host });
@@ -1093,7 +1290,14 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         await connection.SendAsync(session, "start", startParameters, cancellation).ConfigureAwait(false);
                         lock (_sync) { if (epoch == _generation) _snapshot = _snapshot with { StreamRate = sampleRate }; }
-                        lock (_sync) { if (epoch == _generation && ReferenceEquals(_connection, connection)) _equalizerReady = true; }
+                        lock (_sync)
+                        {
+                            if (epoch == _generation && ReferenceEquals(_connection, connection))
+                            {
+                                _equalizerReady = true;
+                                _canClearNowPlaying = EngineHandshake.HasCapability(hello, "now_playing_clear");
+                            }
+                        }
                     }
                     finally { _equalizerWriter.Release(); }
                     await SendStandbyAsync().ConfigureAwait(false);
@@ -1149,7 +1353,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             {
                                 if (epoch != _generation) continue;
                                 if (kind == "streaming") _diagnosticStreaming = true;
-                                if (_diagnosticStreaming) ObserveDiagnosticEpochLocked(item.Integer("session_epoch"));
+                                if (_diagnosticStreaming) ObserveTransportEpochLocked(item.Integer("session_epoch"));
                             }
                         }
                         else if (kind is "standby" or "resuming")
@@ -1158,7 +1362,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             {
                                 if (epoch != _generation) continue;
                                 _diagnosticStreaming = false;
-                                EndDiagnosticRequestLocked();
+                                EndTransportEpochLocked();
                                 _lastDiagnostic = null;
                             }
                         }
@@ -1207,7 +1411,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             await ApplyLocalMuteAsync().ConfigureAwait(false);
                             log?.Invoke($"Streaming started: {receiver.Id}; target latency {_adaptiveBase} ms; reconnect attempts {attempts}");
                             Publish(epoch, PlaybackState.Streaming);
-                            await SendCurrentNowPlayingAsync(connection, session, null, cancellation).ConfigureAwait(false);
+                            NowPlaying? replay;
+                            lock (_sync) replay = _nowPlaying;
+                            await SendCurrentNowPlayingAsync(connection, session, replay, cancellation).ConfigureAwait(false);
                         }
                         else if (kind == "standby")
                         {
@@ -1256,11 +1462,20 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         else if (kind == "remote_command" && startedAt != 0)
                         {
-                            lock (_sync) { if (epoch != _generation) continue; }
+                            Func<bool> current;
+                            lock (_sync)
+                            {
+                                if (epoch != _generation || _sessionId != session) continue;
+                                current = CaptureRemoteCommandLocked(epoch, session);
+                            }
                             foreach (var command in RemoteCommand.Parse(item))
                             {
                                 log?.Invoke($"Remote command from {command.Host ?? "receiver"}: {command.Name}");
-                                try { RemoteCommandReceived?.Invoke(command); }
+                                try
+                                {
+                                    RemoteCommandReceived?.Invoke(command);
+                                    if (current()) OwnedRemoteCommandReceived?.Invoke(command, current);
+                                }
                                 catch (Exception error) { log?.Invoke($"Remote command {command.Name} failed: {error.Message}"); }
                             }
                         }
@@ -1362,7 +1577,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         if (ReferenceEquals(connection, _connection))
                         {
                             _diagnosticStreaming = false;
-                            EndDiagnosticRequestLocked();
+                            EndTransportEpochLocked();
                         }
                     }
                     ClearConnection(connection);
@@ -1417,7 +1632,18 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     private async Task PairMembersAsync(Receiver receiver, Func<Receiver, CancellationToken, Task<string?>> requestPin, long epoch, CancellationToken cancellation)
     {
-        foreach (var member in receiver.Peers.OrderByDescending(p => p.IsLeader))
+        if (!receiver.IsGroup)
+        {
+            await PairMemberAsync(receiver, null).ConfigureAwait(false);
+            return;
+        }
+        foreach (var (member, host) in await ResolvePeersAsync(receiver, cancellation).ConfigureAwait(false))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            await PairMemberAsync(member, host).ConfigureAwait(false);
+        }
+
+        async Task PairMemberAsync(Receiver member, string? host)
         {
             if (EndIfShuttingDown(epoch)) throw new PairCancelledException();
             await using var connection = factory.Open();
@@ -1428,7 +1654,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 Publish(epoch, PlaybackState.Pairing, L.Format("Pairing {0} ({1})", member.Name, member.Address));
                 await connection.SendAsync(session, "hello", null, cancellation).ConfigureAwait(false);
                 EngineHandshake.RequireCapabilities(await ReadEventAsync(connection, session, _timing.Connect, cancellation).ConfigureAwait(false), member.RequiresPassword ? ["receiver_password"] : []);
-                await connection.SendAsync(session, "pair", new { password_required = member.RequiresPassword, peer = new { host = await ResolveAsync(member.Address, cancellation).ConfigureAwait(false), port = member.Port } }, cancellation).ConfigureAwait(false);
+                host ??= await ResolveHostAsync(member.Address, cancellation).ConfigureAwait(false);
+                await connection.SendAsync(session, "pair", new { password_required = member.RequiresPassword, peer = new { host, port = member.Port } }, cancellation).ConfigureAwait(false);
                 await using var events = new PairingEvents(this, connection, session, cancellation);
                 while (true)
                 {
@@ -1569,10 +1796,11 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         public NetworkFailure(string message) : base(message) { }
     }
     private static bool IsAuthenticationFailure(string message) => new[] { "pairing", "srp", "verification", "credentials", "signature", "identity", "authentication" }.Any(word => message.Contains(word, StringComparison.OrdinalIgnoreCase));
-    private void SetConnection(IEngineConnection connection, string session) { lock (_sync) { _connection = connection; _sessionId = session; _equalizerReady = false; _sentStandby = null; ResetSoundGlowConnection(); } }
-    private void ClearConnection(IEngineConnection connection) { lock (_sync) if (ReferenceEquals(_connection, connection)) { _connection = null; _sessionId = null; _equalizerReady = false; _sentStandby = null; ResetSoundGlowConnection(); } }
-    private void ResetSoundGlowConnection()
+    private void SetConnection(IEngineConnection connection, string session) { lock (_sync) { _connection = connection; _sessionId = session; _equalizerReady = false; _sentStandby = null; ResetMediaConnection(); } }
+    private void ClearConnection(IEngineConnection connection) { lock (_sync) if (ReferenceEquals(_connection, connection)) { _connection = null; _sessionId = null; _equalizerReady = false; _sentStandby = null; ResetMediaConnection(); } }
+    private void ResetMediaConnection()
     {
+        _canClearNowPlaying = _nowPlayingMayBeSet = false;
         _soundGlowSupported = _playerArtworkSupported = false;
         _lastArtwork = null;
         ++_artworkGeneration;

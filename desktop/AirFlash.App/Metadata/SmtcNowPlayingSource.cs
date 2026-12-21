@@ -28,14 +28,18 @@ public sealed class SmtcNowPlayingSource(Action<string>? log = null, Func<long?>
     private long _nextCoverCheck;
     private byte[]? _jpeg;
     public Task ExecuteAsync(RemoteCommand command, CancellationToken cancellation)
-        => Task.Run(() => Execute(command, cancellation), cancellation);
-    private void Execute(RemoteCommand command, CancellationToken cancellation)
+        => ExecuteAsync(command, static () => true, cancellation);
+    internal Task ExecuteAsync(RemoteCommand command, Func<bool> current, CancellationToken cancellation)
+        => Task.Run(() => Execute(command, current, cancellation), cancellation);
+    private void Execute(RemoteCommand command, Func<bool> current, CancellationToken cancellation)
     {
         try
         {
+            if (!current()) return;
             _manager ??= GlobalSystemMediaTransportControlsSessionManager.RequestAsync().AsTask(cancellation).GetAwaiter().GetResult();
+            if (!current()) return;
             var session = _manager.GetCurrentSession();
-            if (session is null) return;
+            if (session is null || !current()) return;
             if (command.Name == "play") session.TryPlayAsync().AsTask(cancellation).GetAwaiter().GetResult();
             else if (command.Name == "pause") session.TryPauseAsync().AsTask(cancellation).GetAwaiter().GetResult();
         }

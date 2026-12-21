@@ -28,11 +28,31 @@ public sealed record Receiver(string Id, string Name, string Address, int Port =
         .Select(m => m.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count();
     // An overfull pair remains visible as 3/2 rather than looking ready.
     [JsonIgnore] public int GroupDisplayMemberCount => IsSoftwareGroup || Members.Length > 2 ? Members.Length : NativeHostCount;
+    private bool ValidSoftwareGroupSize => GroupMode switch
+    {
+        "multi_room" => Members.Length >= 2,
+        "" or "software_stereo" => Members.Length == 2,
+        _ => false
+    };
     public bool Complete => !IsGroup || (IsSoftwareGroup
-        ? Members.Length >= 2 && Members.All(m => m.Online && (m.IsGroup
+        ? ValidSoftwareGroupSize && Members.All(m => m.Online && (m.IsGroup
             ? GroupMode == "multi_room" && !m.IsSoftwareGroup && m.Complete
             : m.StereoId.Length == 0))
         : Members.Length == 2 && NativeHostCount == 2);
+    // A native pair occupies one room but contributes two physical peers.
+    // Distinct device IDs cannot make the same host usable twice.
+    internal bool HasDistinctSoftwareMembers
+    {
+        get
+        {
+            var devices = new HashSet<string>(StringComparer.Ordinal);
+            var hosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var peer in Peers)
+                if (string.IsNullOrWhiteSpace(peer.Address) || !hosts.Add(ReceiverIdentity.NormalizeHost(peer.Address))
+                    || !devices.Add(PhysicalKey(peer.DeviceId, peer.Address))) return false;
+            return true;
+        }
+    }
     /// <summary>TXT-only four-state label; missing features never become classic.</summary>
     public AirPlayCapability Support => AirPlayCapabilityClassifier.Classify(Features, SourceVersion);
     /// <summary>WAC's routing predicate: TXT bit 40 and <c>srcvers &gt;= 354.54.6</c>.</summary>
@@ -90,6 +110,7 @@ public static class ReceiverAggregator
             var name = service.Instance.Split("._", StringSplitOptions.None)[0];
             if (name.Contains('@')) name = name[(name.IndexOf('@') + 1)..];
             var identity = group.Select(Identity).FirstOrDefault(id => id.Length > 0) ?? "";
+            var model = group.Select(Model).FirstOrDefault(value => value.Length > 0) ?? "";
             var codecText = Field(group.Where(s => s.ServiceType.StartsWith("_raop", StringComparison.Ordinal)), "cn");
             var aliases = group.SelectMany(s => new[] { Identity(s), ReceiverIdentity.Normalize(Identity(s)), Endpoint(s) }).Where(id => id.Length > 0).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
             if (group.Length > 1) diagnostic?.Invoke("Discovery merged: " + string.Join(" | ", group.Select(Describe))
@@ -97,7 +118,7 @@ public static class ReceiverAggregator
             return new Receiver(identity.Length > 0 ? ReceiverIdentity.Normalize(identity) : Endpoint(service), name, service.Address, service.Port)
             {
                 DeviceId = identity,
-                Model = group.Select(Model).FirstOrDefault(v => v.Length > 0) ?? "",
+                Model = model,
                 StereoId = Field(group, "tsid"),
                 GroupName = Field(group, "gpn"),
                 IsLeader = Field(group, "igl") == "1",
@@ -106,7 +127,7 @@ public static class ReceiverAggregator
                 Features = ParseFeatures(Field(group, "features") is { Length: > 0 } features ? features : Field(group, "ft")),
                 SourceVersion = Field(group, "srcvers"),
                 RequiresPassword = Field(group, "pw").Equals("true", StringComparison.OrdinalIgnoreCase),
-                FollowReceiverClock = Model(service).StartsWith("AudioAccessory", StringComparison.Ordinal) && Field(group, "igl") == "1" && Field(group, "tsid").Length == 0 && Field(group, "pgid").Length == 0 && int.TryParse(Field(group, "osvers").Split('.')[0], out var os) && os >= 27
+                FollowReceiverClock = model.StartsWith("AudioAccessory", StringComparison.Ordinal) && Field(group, "igl") == "1" && Field(group, "tsid").Length == 0 && Field(group, "pgid").Length == 0 && int.TryParse(Field(group, "osvers").Split('.')[0], out var os) && os >= 27
             };
         }).ToArray();
         // Conflicting unidentified services at one endpoint still need independent catalog keys.
@@ -125,7 +146,7 @@ public static class ReceiverAggregator
             return leader with { Id = $"stereo:{group.Key}", Name = leader.GroupName.Length > 0 ? leader.GroupName : leader.Name, Members = members, Aliases = [] };
         })).OrderBy(r => r.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
     }
-    private static string Identity(ServiceRecord service)
+    internal static string Identity(ServiceRecord service)
     {
         if (service.Txt.TryGetValue("deviceid", out var id) && !string.IsNullOrWhiteSpace(id)) return id.Trim();
         var at = service.Instance.IndexOf('@');

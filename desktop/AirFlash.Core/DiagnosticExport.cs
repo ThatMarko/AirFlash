@@ -23,12 +23,16 @@ public static class DiagnosticExport
     }
 
     /// <summary>Build a shareable bundle with the engine summary and counter history from the same request.</summary>
-    public static async Task<string> ComposeAsync(string appVersion, string engineVersion, SessionController controller,
+    public static Task<string> ComposeAsync(string appVersion, string engineVersion, SessionController controller,
         CancellationToken cancellation = default)
+        => ComposeAsync(appVersion, engineVersion, controller, null, cancellation);
+
+    internal static async Task<string> ComposeAsync(string appVersion, string engineVersion, SessionController controller,
+        IDiscoveryDiagnostics? discovery, CancellationToken cancellation)
     {
         ArgumentNullException.ThrowIfNull(controller);
         var capture = await controller.CaptureDiagnosticsAsync(cancellation).ConfigureAwait(false);
-        return Compose(appVersion, engineVersion, capture.Summary, capture.CounterHistory);
+        return Compose(appVersion, engineVersion, capture.Summary, capture.CounterHistory, discovery?.SnapshotDiagnostics());
     }
 
     /// <summary>Build a bundle from runtime information and a redacted snapshot.</summary>
@@ -36,9 +40,9 @@ public static class DiagnosticExport
         => Compose(appVersion, engineVersion, snapshot, null);
 
     /// <summary>Build a bundle from runtime information, a redacted snapshot, and
-    /// optional recent numeric counter changes.</summary>
+    /// optional recent counter changes and discovery activity.</summary>
     internal static string Compose(string appVersion, string engineVersion, JsonElement? snapshot,
-        IReadOnlyList<PlaybackCounterDelta>? counterHistory)
+        IReadOnlyList<PlaybackCounterDelta>? counterHistory = null, DiscoveryDiagnosticsSnapshot? discovery = null)
     {
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
@@ -81,6 +85,22 @@ public static class DiagnosticExport
                 }
                 writer.WriteEndArray();
             }
+            if (discovery is not null)
+            {
+                const DiscoveryDemand allowed = DiscoveryDemand.Panel | DiscoveryDemand.Receivers | DiscoveryDemand.Startup | DiscoveryDemand.SoftwareStereo;
+                // Treat optional providers as an input boundary. Only typed state
+                // and fixed-format pseudonyms enter this shareable export.
+                var history = (discovery.History ?? []).TakeLast(DiscoveryDiagnosticsSnapshot.HistoryCapacity)
+                    .Where(entry => Enum.IsDefined(entry.Event) && Enum.IsDefined(entry.Reason) && Enum.IsDefined(entry.ServiceType))
+                    .Select(entry => entry with
+                    {
+                        Demand = entry.Demand & allowed,
+                        ServiceToken = SafeToken(entry.ServiceToken), DeviceToken = SafeToken(entry.DeviceToken),
+                        StereoToken = SafeToken(entry.StereoToken), EndpointToken = SafeToken(entry.EndpointToken)
+                    }).ToArray();
+                writer.WritePropertyName("discovery");
+                JsonSerializer.Serialize(writer, discovery with { Demand = discovery.Demand & allowed, History = history }, AppSettings.JsonOptions);
+            }
             writer.WriteEndObject();
         }
         return System.Text.Encoding.UTF8.GetString(buffer.ToArray());
@@ -93,6 +113,8 @@ public static class DiagnosticExport
             if (counters?.TryGetValue(name, out var value) == true && value > 0) selected.Add(name, value);
         return selected;
     }
+
+    private static string? SafeToken(string? token) => token is { Length: 64 } && token.All(char.IsAsciiHexDigit) ? token : null;
 
     public static string Write(string directory, string content)
     {

@@ -10,9 +10,11 @@ public static class ReceiverIdentity
         var mac = text.Replace(":", "", StringComparison.Ordinal).Replace("-", "", StringComparison.Ordinal);
         return mac.Length == 12 && mac.All(Uri.IsHexDigit) ? mac.ToLowerInvariant() : text;
     }
+    internal static string NormalizeHost(string address) =>
+        IPAddress.TryParse(address, out var ip) ? ip.ToString() : address.Trim().ToLowerInvariant();
     public static string Endpoint(string address, int port)
     {
-        var host = IPAddress.TryParse(address, out var ip) ? ip.ToString() : address.Trim().ToLowerInvariant();
+        var host = NormalizeHost(address);
         return host.Contains(':') ? $"[{host}]:{port}" : $"{host}:{port}";
     }
     public static bool TryEndpoint(string value, out string address, out int port)
