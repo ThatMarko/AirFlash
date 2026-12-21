@@ -226,6 +226,7 @@ public sealed class AppSettings : ObservableObject
         {
             if (string.IsNullOrWhiteSpace(group.Id) || !group.Id.StartsWith("software:", StringComparison.Ordinal)
                 || !groupIds.Add(group.Id) || string.IsNullOrWhiteSpace(group.Name) || !SampleRates.Contains(group.SampleRate)
+                || group.GroupMode is not ("software_stereo" or "multi_room")
                 || group.Members is null || group.Members.Any(member => member is null))
                 return L.Get("Invalid software stereo group.");
             if (group.IsMultiRoom)

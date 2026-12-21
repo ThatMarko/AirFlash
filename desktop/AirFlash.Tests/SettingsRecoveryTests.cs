@@ -561,6 +561,18 @@ public sealed class SettingsRecoveryTests
         Assert.Null(reopened.LoadWarning);
     }
 
+    [Fact]
+    public void OmittedGroupModeKeepsLegacyStereoMembers()
+    {
+        using var fixture = new Fixture();
+        File.WriteAllText(fixture.Path, """{"schema_version":4,"software_groups":[{"id":"software:one","left_id":"left","right_id":"right"}]}""");
+        var store = new SettingsStore(fixture.Path);
+        var group = Assert.Single(store.Load().SoftwareGroups);
+        Assert.Null(store.LoadWarning);
+        Assert.Equal("software_stereo", group.GroupMode);
+        Assert.Equal(new[] { "left", "right" }, group.MemberIds);
+    }
+
     public static TheoryData<string> InvalidConfigurations => new()
     {
         "[]", "null", "42",
@@ -579,6 +591,9 @@ public sealed class SettingsRecoveryTests
         """{"schema_version":2,"receivers":{"one":{"sample_rate":"96000"}}}""",
         """{"schema_version":2,"receivers":{"one":{"sample_rate":44100}}}""",
         """{"schema_version":5,"software_groups":[{"id":null,"left_id":"left","right_id":"right"}]}""",
+        """{"schema_version":5,"software_groups":[{"id":"software:one","left_id":"left","right_id":"right","group_mode":null}]}""",
+        """{"schema_version":5,"software_groups":[{"id":"software:one","left_id":"left","right_id":"right","group_mode":""}]}""",
+        """{"schema_version":5,"software_groups":[{"id":"software:one","left_id":"left","right_id":"right","group_mode":"unknown"}]}""",
         """{"schema_version":5,"software_groups":[{"id":"software:one","group_mode":"multi_room","members":null}]}""",
         """{"schema_version":5,"software_groups":[{"id":"software:one","group_mode":"multi_room","members":[{"receiver_id":"first"},null]}]}""",
         """{"schema_version":5,"software_groups":[{"id":"software:one","left_id":"left","right_id":"right","members":null}]}""",
