@@ -472,5 +472,8 @@
   "Cannot resolve IPv4 address: {0} ({1})": "Impossibile risolvere l’indirizzo IPv4: {0} ({1})",
   "Now Playing deferred to the next session: {0}": "Now Playing rinviato alla prossima sessione: {0}",
   "Now Playing poll failed: {0}": "Interrogazione di Now Playing non riuscita: {0}",
-  "The audio engine exited with code {0} (0x{1}).": "Il motore audio è terminato con codice {0} (0x{1})."
+  "The audio engine exited with code {0} (0x{1}).": "Il motore audio è terminato con codice {0} (0x{1}).",
+  "Windows volume": "Volume di Windows",
+  "Control HomePod volume with the Windows volume": "Controlla il volume di HomePod con il volume di Windows",
+  "Volume keys, volume knobs and the Windows volume slider set the HomePod volume while streaming. The volume of the default playback device is followed.": "I tasti del volume, le manopole del volume e il cursore del volume di Windows impostano il volume di HomePod durante la trasmissione. Viene seguito il volume del dispositivo di riproduzione predefinito."
 }

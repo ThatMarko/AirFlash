@@ -472,5 +472,8 @@
   "Cannot resolve IPv4 address: {0} ({1})": "IPv4 주소를 확인할 수 없습니다: {0} ({1})",
   "Now Playing deferred to the next session: {0}": "Now Playing을 다음 세션으로 미뤘습니다: {0}",
   "Now Playing poll failed: {0}": "Now Playing 폴링에 실패했습니다: {0}",
-  "The audio engine exited with code {0} (0x{1}).": "오디오 엔진이 코드 {0}(0x{1})로 종료되었습니다."
+  "The audio engine exited with code {0} (0x{1}).": "오디오 엔진이 코드 {0}(0x{1})로 종료되었습니다.",
+  "Windows volume": "Windows 볼륨",
+  "Control HomePod volume with the Windows volume": "Windows 볼륨으로 HomePod 볼륨 조절",
+  "Volume keys, volume knobs and the Windows volume slider set the HomePod volume while streaming. The volume of the default playback device is followed.": "스트리밍 중에는 볼륨 키, 볼륨 노브, Windows 볼륨 슬라이더로 HomePod 볼륨을 설정합니다. 기본 재생 장치의 볼륨을 따릅니다."
 }
