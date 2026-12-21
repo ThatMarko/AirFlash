@@ -506,6 +506,44 @@ public sealed class SessionSettingsContextTests
     }
 
     [Fact]
+    public async Task GroupEditDuringOpenMapsTheOriginalVolumeScopeToTheCurrentMember()
+    {
+        var left = Legacy();
+        var manual = Legacy("192.0.2.11", 7010) with { Id = "manual-right", IsManual = true };
+        var discovered = manual with { Id = "discovered-right", IsManual = false };
+        var settings = Settings(left);
+        settings.ManualReceivers.Add(new(manual.Id, manual.Name, manual.Address, manual.Port));
+        settings.SoftwareGroups.Add(new() { Id = "software:fixture", LeftId = left.Id, RightId = manual.Id });
+        var group = SoftwareStereo.Resolve([left, manual], settings).Single();
+        var initial = new Connection();
+        var entered = Signal();
+        using var release = new ManualResetEventSlim();
+        var factory = new Factory(initial)
+        {
+            BeforeOpen = () => { entered.TrySetResult(); if (!release.Wait(Limit)) throw new TimeoutException(); }
+        };
+        await using var controller = TestSessionController.Create(factory, new Audio(), timing: Timing);
+        await controller.StartAsync(group, settings);
+        try
+        {
+            await entered.Task.WaitAsync(Limit);
+            var incoming = settings.Clone();
+            incoming.SoftwareGroups[0].RightId = discovered.Id;
+            var edited = SoftwareStereo.Resolve([left, discovered], incoming).Single();
+            Assert.True(await controller.TryUpdateSettingsAsync(incoming, controller.Capture(),
+                new([edited], new Dictionary<string, string>(), changedMemberships: [group.Id])).WaitAsync(Limit));
+        }
+        finally { release.Set(); }
+        await SnapshotAsync(controller, snapshot => snapshot.State == PlaybackState.Streaming);
+        initial.Emit(new { @event = "device_volume", host = manual.Address, volume = 27, available = true, status = "confirmed", sequence = 0 });
+        await SnapshotAsync(controller, snapshot => snapshot.MemberVolumes?.Count > 0);
+        var volume = Assert.Single(controller.Snapshot.MemberVolumes!);
+        Assert.Equal(discovered.Id, volume.Key);
+        Assert.Equal(27, volume.Value.Actual);
+        Assert.Equal(1, factory.OpenCount);
+    }
+
+    [Fact]
     public async Task SameEndpointGroupEditReplacesWarmDiscoveryBeforeTheNextEndpointRestart()
     {
         var left = Legacy();
@@ -675,12 +713,14 @@ public sealed class SessionSettingsContextTests
     }
     private sealed class Factory(params Connection[] connections) : IEngineFactory
     {
+        public Action? BeforeOpen { get; init; }
         private readonly ConcurrentQueue<Connection> _next = new(connections);
         private int _openCount;
         public int OpenCount => Volatile.Read(ref _openCount);
         public IEngineConnection Open()
         {
             Interlocked.Increment(ref _openCount);
+            BeforeOpen?.Invoke();
             return _next.TryDequeue(out var connection) ? connection : throw new IOException("Unexpected synthetic engine start.");
         }
     }

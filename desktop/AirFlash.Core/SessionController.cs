@@ -1469,7 +1469,22 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 lock (_sync) _adaptive.BeginAttempt(_settings.Latency(receiver));
                 try
                 {
-                    lock (_sync) { if (epoch == _generation) { _diagnostics = _diagnostics with { Transport = null, Warnings = [], Negotiated = [], ClockStatus = null, WarningHistory = [], PeerInfo = [] }; _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear(); foreach (var member in receiver.Members) _memberHosts[member.Id] = member.IsGroup ? member.Id : hosts[member.Id]; _volumeEdit?.Cancel(); _snapshot = _snapshot with { Metrics = null }; } }
+                    lock (_sync)
+                    {
+                        if (epoch == _generation)
+                        {
+                            _diagnostics = _diagnostics with { Transport = null, Warnings = [], Negotiated = [], ClockStatus = null, WarningHistory = [], PeerInfo = [] };
+                            _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear();
+                            foreach (var member in receiver.Members)
+                                _memberHosts[member.Id] = member.IsGroup ? member.Id : hosts[member.Id];
+                            // Keep this attempt's transport scopes, even if the logical
+                            // member changed while resolving or opening the engine.
+                            if (_receiver is { } current && !ReferenceEquals(receiver, current))
+                                RemapReceiverIdentities(receiver, current);
+                            _volumeEdit?.Cancel();
+                            _snapshot = _snapshot with { Metrics = null };
+                        }
+                    }
                     Publish(epoch, PlaybackState.Connecting, retryFault is not null ? L.Format("Reconnecting ({0}/{1})", attempts, settings.MaxReconnectAttempts) : L.Get("Connecting…"), failure: retryFault, isRetrying: retryFault is not null);
                     var deadline = DateTime.UtcNow + _timing.Connect;
                     await connection.SendAsync(session, "hello", null, cancellation).ConfigureAwait(false);
