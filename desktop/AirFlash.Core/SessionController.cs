@@ -898,7 +898,13 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                 lock (_sync)
                 {
                     if (_admissionClosed || _automaticIntent != expected.AutomaticIntent) return false;
-                    if (edited) RemapReceiverIdentities(previous!, next!);
+                    if (edited)
+                    {
+                        RemapReceiverIdentities(previous!, next!);
+                        // A new member ID can keep the same transport. A later
+                        // endpoint restart must not reuse the pre-edit group.
+                        _discoveredReceiver = next;
+                    }
                     _receiver = next; _settings = settings.Clone(); ++_equalizerSequence;
                 }
                 await ApplyLocalMuteAsync().ConfigureAwait(false);

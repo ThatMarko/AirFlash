@@ -506,6 +506,40 @@ public sealed class SessionSettingsContextTests
     }
 
     [Fact]
+    public async Task SameEndpointGroupEditReplacesWarmDiscoveryBeforeTheNextEndpointRestart()
+    {
+        var left = Legacy();
+        var manual = Legacy("192.0.2.11", 7010) with { Id = "manual-right", IsManual = true };
+        var discovered = manual with { Id = "discovered-right", IsManual = false };
+        var settings = Settings(left);
+        settings.ManualReceivers.Add(new(manual.Id, manual.Name, manual.Address, manual.Port));
+        settings.SoftwareGroups.Add(new() { Id = "software:fixture", LeftId = left.Id, RightId = manual.Id, SampleRate = "48000" });
+        var group = SoftwareStereo.Resolve([left, manual], settings).Single();
+        var first = new Connection(); var second = new Connection(); var factory = new Factory(first, second);
+        await using var controller = TestSessionController.Create(factory, new Audio(), timing: Timing);
+        await StartAsync(controller, first, group, settings);
+        await controller.RefreshReceiverAsync(group, controller.Snapshot, new Dictionary<string, string>());
+
+        var incoming = settings.Clone();
+        incoming.SoftwareGroups[0].RightId = discovered.Id;
+        var edited = SoftwareStereo.Resolve([left, discovered], incoming).Single();
+        Assert.True(await controller.TryUpdateSettingsAsync(incoming, controller.Capture(),
+            new([edited], new Dictionary<string, string>(), changedMemberships: [group.Id])));
+        Assert.Equal(1, factory.OpenCount);
+        Assert.Contains(controller.Snapshot.Receiver!.Members, m => m.Id == discovered.Id);
+
+        var owner = controller.Capture();
+        Assert.True(await controller.TryRestartForEndpointAsync(incoming, owner.Owner, owner.AutomaticIntent));
+        await second.Started.Task.WaitAsync(Limit);
+        await SnapshotAsync(controller, snapshot => snapshot.State == PlaybackState.Streaming);
+        Assert.Equal(2, factory.OpenCount);
+        var right = Start(second).GetProperty("peers")[1];
+        Assert.Equal(discovered.Address, right.Text("host"));
+        Assert.Equal(discovered.Port, right.Integer("port"));
+        Assert.Contains(controller.Snapshot.Receiver!.Members, m => m.Id == discovered.Id && !m.IsManual);
+    }
+
+    [Fact]
     public async Task ExplicitAvailableManualMemberReplacementAdoptsNewTransportWithoutRestoringTheOldMember()
     {
         var left = Legacy(); var right = Legacy("192.0.2.11", 7010); var settings = Settings(left);
