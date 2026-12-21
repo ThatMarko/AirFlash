@@ -1534,7 +1534,10 @@ mod schedule_tests {
             } else {
                 assert!(signals.is_empty());
             }
-            assert_eq!(association.load(std::sync::atomic::Ordering::Acquire), ended);
+            assert_eq!(
+                association.load(std::sync::atomic::Ordering::Acquire),
+                ended
+            );
         }
     }
     #[test]

@@ -2597,6 +2597,14 @@ fn require_free_receivers(
                 .collect::<Vec<_>>()
         });
         cancel.check()?;
+        // A free member cannot authorize a group start on its own. Keep its
+        // evidence distinct from the decision across all members.
+        let allowed = round == 1
+            && reports.iter().all(|report| {
+                report
+                    .as_ref()
+                    .is_ok_and(|r| r.outcome == preemption::ProbeOutcome::Free)
+            });
         let mut blocked: Option<(IpAddr, &'static str)> = None;
         for (peer, report) in peers.iter().zip(reports) {
             let free = report
@@ -2629,7 +2637,7 @@ fn require_free_receivers(
                 "outcome":outcome,
                 "probe_error":probe_error,
                 "reason":if free { Json::Null } else { json!(reason) },
-                "automatic_recovery_allowed":free && round == 1,"recovered":free,
+                "automatic_recovery_allowed":allowed,"recovered":free,
                 "message":match &report {
                     Ok(r) => format!("Automatic start ownership check: {} ({})", r.outcome.name(), r.status_flags_state.name()),
                     Err(e) => format!("Automatic start ownership check failed: {e:#}"),
@@ -6160,6 +6168,63 @@ mod tests {
         );
         drop(member);
         server.join().unwrap();
+    }
+    #[test]
+    fn automatic_session_stops_after_busy_or_cancelled_first_round() {
+        let busy = preemption::RECEIVER_SESSION_ACTIVE;
+        for (first, next) in [(busy, 0), (busy, busy), (0, 0)] {
+            let (addr, server) = status_probe_server_seq(vec![Some(first), Some(next)]);
+            let mut options = summary_options("guard", "single", 100);
+            options.intent = StartIntent::Automatic;
+            options.peers[0].port = addr.port();
+            let stop = Cancellation::default();
+            let equalizer =
+                crate::equalizer::Control::new(options.equalizer, options.sample_rate).unwrap();
+            let events = std::sync::Mutex::new(Vec::new());
+            let result = run_session(
+                options,
+                stop.clone(),
+                Default::default(),
+                crate::volume::Control::default(),
+                equalizer,
+                |event| {
+                    if event["code"] == "automatic_start_probe" {
+                        events.lock().unwrap().push(event);
+                        if first == 0 {
+                            stop.cancel();
+                        }
+                    }
+                },
+                (Clock::new(), None),
+            );
+            let error = result.unwrap_err();
+            if first == 0 {
+                assert!(matches!(
+                    error.downcast_ref::<crate::rtsp::WireError>(),
+                    Some(crate::rtsp::WireError::Cancelled)
+                ));
+            } else {
+                let fault = error.downcast::<Fault>().unwrap();
+                assert_eq!(fault.reason.as_deref(), Some("busy_elsewhere"));
+                assert!(!fault.retryable);
+            }
+            let events = events.into_inner().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["round"], 1);
+            assert_eq!(events[0]["automatic_recovery_allowed"], false);
+
+            // The scripted server accepts only GET /info. Its second response
+            // must still be available to this independent observer.
+            let report = preemption::probe_report(
+                addr,
+                &Cancellation::default(),
+                preemption::PROBE_TIMEOUT,
+                false,
+            )
+            .unwrap();
+            assert_eq!(report.status_flags, Some(next));
+            server.join().unwrap();
+        }
     }
     #[test]
     fn automatic_start_requires_two_free_rounds_for_every_receiver() {
@@ -10569,6 +10634,12 @@ mod tests {
             assert_eq!(fault.reason.as_deref(), Some(reason));
             assert!(fault.message.contains(reason), "{}", fault.message);
             let events = emitted.lock().unwrap();
+            assert_eq!(events.len(), 4);
+            assert!(
+                events
+                    .iter()
+                    .all(|event| event["automatic_recovery_allowed"] == false)
+            );
             let warning = events
                 .iter()
                 .find(|event| {
