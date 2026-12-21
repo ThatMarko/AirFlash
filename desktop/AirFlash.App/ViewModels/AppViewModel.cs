@@ -230,20 +230,14 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         _discovery.SetInterface(_settings.DiscoveryInterfaceId);
         Session = new(factory, audio, AppPaths.Log);
         Session.Changed += SessionChanged;
-        // A receiver's own buttons arrive as transport commands; forward them to the
-        // media keys so the app that is playing reacts, without touching the stream.
+        // Player controls go to Windows. Relative volume and mute act on the AirFlash stream.
         _nowPlayingStop = new();
         var nowPlayingSource = new AirFlash.App.Metadata.SmtcNowPlayingSource(AppPaths.Log, () => Session.PlayerArtworkGeneration);
-        Session.RemoteCommandReceived += command =>
-        {
-            if (command.Name is "play" or "pause")
-            {
-                _ = nowPlayingSource.ExecuteAsync(command, _nowPlayingStop.Token);
-                return;
-            }
-            if (command.VirtualKey is not { } key) return;
-            _dispatcher.BeginInvoke(() => AirFlash.App.Input.MediaKeys.Press(key, AppPaths.Log));
-        };
+        AirFlash.App.Input.RemoteCommandRouting.Connect(Session, () => !_closing && !_resetting,
+            action => _dispatcher.BeginInvoke(action),
+            key => AirFlash.App.Input.MediaKeys.Press(key, AppPaths.Log),
+            (command, current) => _ = nowPlayingSource.ExecuteAsync(command, current, _nowPlayingStop.Token),
+            delta => MasterVolume += delta, current => _ = ToggleRemoteMuteAsync(current));
         // Now Playing is polled from SMTC and pushed only when it actually changed;
         // the engine turns it into the receiver's SET_PARAMETER payloads.
         NowPlaying = new NowPlayingPump(nowPlayingSource, log: AppPaths.Log);
@@ -280,10 +274,17 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         _discoverySearchTimer.Stop();
         StopCommand = new(() => StopAsync(), ShowError, () => !_disposing && !IsStopping && (_snapshot.IsActive || Session.NeedsCleanup));
         ReconnectCommand = new(() => _snapshot.Receiver is { } receiver ? ToggleAsync(receiver) : Task.CompletedTask, ShowError, () => CanReconnect);
-        MuteCommand = new(async () => { await Session.SetMutedAsync(!Session.Muted); Notify(nameof(Muted)); Notify(nameof(MuteLabel)); }, ShowError);
+        MuteCommand = new(async () => { await Session.SetMutedAsync(!Session.Muted); NotifyMuteChanged(); }, ShowError);
         MergeManualReceivers();
         RefreshLatencyChoices();
     }
+    private async Task ToggleRemoteMuteAsync(Func<bool> current)
+    {
+        try { if (await Session.TryToggleRemoteMuteAsync(current)) NotifyMuteChanged(); }
+        catch (Exception error) { ShowError(error); }
+    }
+    private void NotifyMuteChanged() { Notify(nameof(Muted)); Notify(nameof(MuteLabel)); }
+
     public void Start()
     {
         _startup = StartAsync();

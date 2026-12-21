@@ -771,6 +771,224 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public async Task RemoteAudioReportsAreObservationsOnly()
+    {
+        var process = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
+        var observed = new ConcurrentQueue<RemoteCommand>();
+        var actions = new ConcurrentQueue<string>();
+        controller.RemoteCommandReceived += observed.Enqueue;
+        AirFlash.App.Input.RemoteCommandRouting.Connect(controller, () => true,
+            action => action(), key => actions.Enqueue($"key {key}"), (command, _) => actions.Enqueue(command.Name),
+            delta => actions.Enqueue($"volume {delta}"), _ => actions.Enqueue("mute"));
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        process.EmitData(new { @event = "remote_command", volume = 0.4 });
+        process.EmitData(new { @event = "remote_command", commands = new[] { "unsupported", "pause" } });
+        await Until(() => actions.Contains("pause"));
+        Assert.Equal(["pause"], actions);
+        Assert.Equal([new RemoteCommand("volume", 0.4), new("unsupported"), new("pause")], observed);
+        Assert.False(controller.Muted);
+        Assert.DoesNotContain(process.Commands, command => command.Command is "set_gain" or "set_device_volume");
+    }
+
+    [Fact]
+    public async Task RemoteAudioControlsChangeStreamGainWithoutTouchingTheEndpointOrDevice()
+    {
+        var process = new FakeConnection();
+        var audio = new FakeAudio();
+        await using var controller = new SessionController(new FakeFactory(process), audio, sessionRecords: _ => { });
+        var jobs = Channel.CreateUnbounded<Action>();
+        var settings = Settings();
+        settings.MuteWhileStreaming = false;
+        var volume = settings.MasterVolume;
+        Task<bool>? toggled = null;
+        var other = new ConcurrentQueue<string>();
+        AirFlash.App.Input.RemoteCommandRouting.Connect(controller, () => true,
+            action => jobs.Writer.TryWrite(action), key => other.Enqueue($"key {key}"), (command, _) => other.Enqueue(command.Name),
+            delta => volume += delta, current => toggled = controller.TryToggleRemoteMuteAsync(current));
+        await controller.StartAsync(Pod(), settings);
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        process.EmitData(new { @event = "remote_command", volume = 0.85, commands = new[] { "volume_up", "mute", "volume_down", "mute" } });
+        var limit = TimeSpan.FromSeconds(3);
+        async Task Dispatch() => (await jobs.Reader.ReadAsync().AsTask().WaitAsync(limit))();
+        await Dispatch();
+        Assert.Equal(settings.MasterVolume + 5, volume);
+        await Dispatch();
+        Assert.True(await toggled!.WaitAsync(limit));
+        Assert.True(controller.Muted);
+        await Dispatch();
+        Assert.Equal(settings.MasterVolume, volume);
+        await Dispatch();
+        Assert.True(await toggled!.WaitAsync(limit));
+        Assert.False(controller.Muted);
+        Assert.Equal([0d, settings.Gain("a")], process.Commands.Where(c => c.Command == "set_gain").Select(c => c.Parameters.Number("gain")!.Value));
+        Assert.Empty(other);
+        Assert.Equal(0, audio.MuteCalls);
+        Assert.DoesNotContain(process.Commands, c => c.Command == "set_device_volume");
+    }
+
+    [Theory]
+    [InlineData("intent")]
+    [InlineData("shutdown")]
+    [InlineData("standby")]
+    [InlineData("stop")]
+    public async Task RemoteAudioMuteRechecksAuthorityAfterWaitingForTheControlQueue(string change)
+    {
+        var process = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
+        var queued = new TaskCompletionSource<Action>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var enabled = true;
+        Task<bool>? pending = null;
+        AirFlash.App.Input.RemoteCommandRouting.Connect(controller, () => enabled,
+            action => queued.TrySetResult(action), _ => { }, (_, _) => { }, _ => { },
+            current => pending = controller.TryToggleRemoteMuteAsync(current));
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var entered = process.GainEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = process.GainGate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        var holding = controller.SetMutedAsync(false);
+        var stop = Task.CompletedTask;
+        var limit = TimeSpan.FromSeconds(3);
+        try
+        {
+            await entered.Task.WaitAsync(limit);
+            process.EmitData(new { @event = "remote_command", commands = new[] { "mute" } });
+            (await queued.Task.WaitAsync(limit))();
+            Assert.NotNull(pending);
+            Assert.False(pending.IsCompleted);
+            switch (change)
+            {
+                case "intent": controller.InvalidateAutomaticRequests(); break;
+                case "shutdown": enabled = false; break;
+                case "standby":
+                    process.Emit("standby");
+                    await Until(() => controller.Snapshot.State == PlaybackState.Standby);
+                    break;
+                case "stop": stop = controller.StopAsync(); break;
+            }
+        }
+        finally { release.TrySetResult(); }
+        await Task.WhenAll(holding, stop).WaitAsync(limit);
+        Assert.False(await pending.WaitAsync(limit));
+        Assert.False(controller.Muted);
+        Assert.Single(process.Commands, c => c.Command == "set_gain");
+    }
+
+    [Fact]
+    public async Task RemoteCommandsRequireTheStreamingSessionAndMatchingPeer()
+    {
+        var process = new FakeConnection(autoReady: false);
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
+        var delivered = new ConcurrentQueue<string>();
+        AirFlash.App.Input.RemoteCommandRouting.Connect(controller, () => true, action => action(),
+            key => delivered.Enqueue($"key {key}"), (command, current) => { if (current()) delivered.Enqueue(command.Name); },
+            delta => delivered.Enqueue($"volume {delta}"), _ => delivered.Enqueue("mute"));
+        await controller.StartAsync(Pod(), Settings());
+        await process.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var shuffle = new { @event = "remote_command", receiver_id = "a", host = "127.0.0.1", commands = new[] { "shuffle_next" } };
+        process.EmitData(shuffle);
+        process.Emit("streaming");
+        process.EmitData(shuffle, "wrong-session");
+        process.EmitData(shuffle with { receiver_id = "b" });
+        process.EmitData(shuffle with { host = "192.0.2.1" });
+        process.EmitData(new { @event = "remote_command", host = 3, commands = new[] { "shuffle_next" } });
+        process.EmitData(shuffle with { commands = ["unknown", "shuffle_next"] });
+        process.Emit("standby");
+        process.EmitData(shuffle);
+        process.Emit("resuming");
+        process.EmitData(shuffle);
+        process.Emit("streaming");
+        process.EmitData(shuffle with { commands = ["repeat_next"] });
+        await Until(() => delivered.Contains("repeat_next"));
+        Assert.Equal(["shuffle_next", "repeat_next"], delivered);
+    }
+
+    [Fact]
+    public async Task RemoteCommandsQueuedBeforeStopCannotReachThePlayer()
+    {
+        var process = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
+        var jobs = Channel.CreateUnbounded<Action>();
+        var delivered = new List<int>();
+        AirFlash.App.Input.RemoteCommandRouting.Connect(controller, () => true,
+            action => jobs.Writer.TryWrite(action), delivered.Add, (_, _) => { }, delivered.Add, _ => delivered.Add(0));
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        process.EmitData(new { @event = "remote_command", commands = new[] { "next", "mute", "volume_up" } });
+        var pending = new List<Action>();
+        while (pending.Count < 3)
+            pending.Add(await jobs.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3)));
+        var stop = controller.StopAsync();
+        foreach (var action in pending) action();
+        await stop;
+        Assert.Empty(delivered);
+    }
+
+    [Theory]
+    [InlineData("standby")]
+    [InlineData("reconnect")]
+    [InlineData("intent")]
+    [InlineData("epoch")]
+    [InlineData("shutdown")]
+    [InlineData("same transport")]
+    public async Task RemoteCommandsBelongToTheTransportThatReportedThem(string change)
+    {
+        var first = new FakeConnection { SupportsAdaptiveLead = change != "standby" };
+        var second = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(first, second), new FakeAudio(),
+            timing: SessionTiming.Default with { Retry = TimeSpan.Zero }, sessionRecords: _ => { });
+        var jobs = Channel.CreateUnbounded<Action>();
+        var delivered = new List<string>();
+        var enabled = true;
+        var observed = new ConcurrentQueue<string>();
+        controller.RemoteCommandReceived += command => observed.Enqueue(command.Name);
+        AirFlash.App.Input.RemoteCommandRouting.Connect(controller, () => enabled,
+            action => jobs.Writer.TryWrite(action), key => delivered.Add($"key {key:X}"),
+            (command, current) => jobs.Writer.TryWrite(() => { if (current()) delivered.Add(command.Name); }),
+            delta => delivered.Add($"volume {delta}"), _ => delivered.Add("mute"));
+        string[] commands = ["next", "pause", "shuffle_next", "repeat_next", "volume_down", "mute"];
+        string[] expected = ["key B0", "pause", "shuffle_next", "repeat_next", $"volume {-5}", "mute"];
+        async Task<Action> Capture(FakeConnection process)
+        {
+            process.EmitData(new { @event = "remote_command", commands });
+            var queued = new List<Action>();
+            foreach (var _ in commands)
+                queued.Add(await jobs.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3)));
+            return () => { foreach (var job in queued) job(); };
+        }
+
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var previous = await Capture(first);
+        switch (change)
+        {
+            case "standby":
+                first.Emit("standby"); first.Emit("resuming"); first.Emit("streaming");
+                break;
+            case "reconnect":
+                first.EmitData(new { @event = "error", code = "timeline_expired", retryable = true });
+                await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+                break;
+            case "intent": controller.InvalidateAutomaticRequests(); break;
+            case "epoch": first.EmitData(new { @event = "transport_metrics", session_epoch = 2 }); break;
+            case "same transport": first.Emit("streaming"); break;
+        }
+        // The fresh callbacks prove the event loop has finished processing the transition.
+        var current = await Capture(change == "reconnect" ? second : first);
+        enabled = change != "shutdown";
+        previous();
+        if (change == "same transport") Assert.Equal(expected, delivered);
+        else Assert.Empty(delivered);
+        delivered.Clear();
+        enabled = true;
+        current();
+        Assert.Equal(expected, delivered);
+        Assert.Equal(commands.Concat(commands), observed);
+    }
+
+    [Fact]
     public async Task ClockStartupFailureRetainsPerPeerDiagnosticsAndEnginePathInLog()
     {
         var process = new FakeConnection(autoReady: false);
