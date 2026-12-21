@@ -2375,6 +2375,7 @@ fn send_packets(
     let mut next_sync = start;
     let mut silence_packets = 0u64;
     let mut recovery_left = 0u64;
+    let mut first_live_pull = options.duration_ms == 0;
     emit(with_lead(
         json!({"event":"streaming","members":members.len(),"clock_id":clock_id,"first_send_unix_ns":clock.now_ns(),"first_send_qpc_ns":crate::wasapi::qpc_ns(),"requested_latency_ms":options.latency_ms,"sample_rate":rate,"measured_latency_ms":null,"qualified":false}),
         &lead,
@@ -2589,7 +2590,9 @@ fn send_packets(
             schedule.max_lateness_us = schedule.max_lateness_us.max(late.as_micros());
             telemetry.observe_lateness(late.as_secs_f64() * 1000.0);
             if let Some(source) = &live {
-                telemetry.capture_age.observe(source.sample_age_ms());
+                if let Some(age) = source.queued_capture_age_ms() {
+                    telemetry.capture_age.observe(age);
+                }
                 // Slow outer loop: sustained lateness trims the capture resampler.
                 source.report_lateness(late.as_secs_f64() * 1000.0);
             }
@@ -2761,6 +2764,8 @@ fn send_packets(
                 let current_gain = f32::from_bits(gain.load(Ordering::Relaxed));
                 let (packet, marker) = if recovery_left > 0 {
                     source.silence_packet(current_gain)?
+                } else if std::mem::take(&mut first_live_pull) {
+                    source.first_live_packet(current_gain, crate::wasapi::qpc_ns())?
                 } else {
                     source.packet(current_gain)?
                 };
@@ -6598,6 +6603,10 @@ mod tests {
         // Further capture must not change the event or the baseline for this interval.
         source.packet(0.0).unwrap();
         assert_eq!(event["event"], "capture_metrics");
+        assert_eq!(
+            event["metrics"].get("capture_to_send_p95_ms"),
+            Some(&Json::Null)
+        );
         assert_eq!(event["metrics"]["underrun_packets"], 1);
         assert_eq!(source.metrics().underrun_packets, 2);
         assert_eq!(
