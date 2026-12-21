@@ -87,7 +87,12 @@ public sealed class ProcessEngineConnection : ICorrelatedEngineConnection
         try
         {
             await _writer.WaitAsync(linked.Token).ConfigureAwait(false);
-            try { await _process.StandardInput.WriteLineAsync(request.AsMemory(), linked.Token).ConfigureAwait(false); await _process.StandardInput.FlushAsync(linked.Token).ConfigureAwait(false); }
+            try
+            {
+                linked.Token.ThrowIfCancellationRequested();
+                await _process.StandardInput.WriteLineAsync(request.AsMemory(), linked.Token).ConfigureAwait(false);
+                await _process.StandardInput.FlushAsync(linked.Token).ConfigureAwait(false);
+            }
             finally { _writer.Release(); }
         }
         catch (OperationCanceledException error) when (_ioStop.IsCancellationRequested && !cancellation.IsCancellationRequested)
@@ -136,7 +141,7 @@ public sealed class ProcessEngineConnection : ICorrelatedEngineConnection
     {
         using var drainStop = new CancellationTokenSource();
         Task? output = null;
-        var exited = false;
+        var ownsWriter = false;
         try
         {
             await _ioStop.CancelAsync().ConfigureAwait(false);
@@ -152,7 +157,11 @@ public sealed class ProcessEngineConnection : ICorrelatedEngineConnection
                 if (!_process.HasExited) { _log?.Invoke("Engine shutdown deadline exceeded; terminating the owned engine process."); _process.Kill(true); }
                 await _process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
             }
-            exited = true;
+            // Closing the pipe interrupts a blocked command, but process exit can
+            // precede the completion of StreamWriter's asynchronous operation.
+            // Retain the connection for a disposal retry if it is still in use.
+            ownsWriter = await _writer.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+            if (!ownsWriter) throw new TimeoutException("Engine input writer did not settle after exit.");
             var drains = Task.WhenAll(output, _stderr, _exit);
             _ = drains.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
             try { await drains.WaitAsync(TimeSpan.FromSeconds(1)).ConfigureAwait(false); }
@@ -167,13 +176,17 @@ public sealed class ProcessEngineConnection : ICorrelatedEngineConnection
         {
             await drainStop.CancelAsync().ConfigureAwait(false);
             if (output is not null) _ = output.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
-            if (exited)
+            if (ownsWriter)
             {
-                // Accessed Process streams are caller-owned. Close them even
-                // when output draining reached its own deadline.
-                foreach (var stream in new IDisposable[] { _process.StandardInput, _process.StandardOutput, _process.StandardError })
-                    try { stream.Dispose(); } catch (Exception error) when (error is IOException or ObjectDisposedException) { }
-                _process.Dispose();
+                try
+                {
+                    // Accessed Process streams are caller-owned. Close them even
+                    // when output draining reached its own deadline.
+                    foreach (var stream in new IDisposable[] { _process.StandardInput, _process.StandardOutput, _process.StandardError })
+                        try { stream.Dispose(); } catch (Exception error) when (error is IOException or ObjectDisposedException) { }
+                    _process.Dispose();
+                }
+                finally { _writer.Release(); }
             }
         }
     }
