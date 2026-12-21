@@ -46,6 +46,7 @@ internal static class UiSmoke
             try
             {
                 await VerifyMonitorCountersAsync(checks);
+                await VerifyDiscoveryExportAsync(checks);
                 App.WriteOutput(args, new { ok = true, checks });
                 return 0;
             }
@@ -637,6 +638,33 @@ internal static class UiSmoke
         finally { panel.ShutdownPanel(); }
     }
 
+    private static async Task VerifyDiscoveryExportAsync(List<string> checks)
+    {
+        var discovery = new MockDiscovery();
+        await using var app = new AppViewModel(new MemoryStore(), discovery, new MockAutostart(),
+            new MockAudio(), new MockFactory(), Application.Current.Dispatcher);
+        app.Start();
+        await app.Startup;
+        app.SetPanelVisible(true); app.SetReceiversPageVisible(false);
+        var starts = discovery.Starts;
+        app.SetReceiversPageVisible(true);
+        var demand = discovery.SnapshotDiagnostics().Demand;
+        Check((demand & (DiscoveryDemand.Panel | DiscoveryDemand.Receivers)) == (DiscoveryDemand.Panel | DiscoveryDemand.Receivers)
+            && discovery.Starts == starts, "discovery diagnostics observe changed demand without restarting an already requested browse", checks);
+        app.SetReceiversPageVisible(false);
+        const string name = "NeverExportFixture._airplay._tcp.local", address = "192.0.2.211";
+        discovery.RecordResolutionForDiagnostics(new(name, "_airplay._tcp.local", address, 7000,
+            new Dictionary<string, string> { ["deviceid"] = "AA:BB:CC:DD:EE:77", ["tsid"] = "NeverExportStereo" }));
+        var path = await app.ExportDiagnosticsAsync();
+        using var bundle = JsonDocument.Parse(await File.ReadAllTextAsync(path));
+        var history = bundle.RootElement.GetProperty("discovery").GetProperty("history");
+        Check(history.EnumerateArray().Any(entry => entry.Text("event") == "ResolveSucceeded" && entry.Text("service_token").Length == 64),
+            "saved diagnostics include the optional discovery provider's history", checks);
+        var text = bundle.RootElement.ToString();
+        Check(!text.Contains(name, StringComparison.Ordinal) && !text.Contains(address, StringComparison.Ordinal)
+            && !text.Contains("NeverExportStereo", StringComparison.Ordinal), "saved discovery diagnostics redact service, endpoint and stereo identities", checks);
+    }
+
     private static async Task VerifyMonitorCountersAsync(List<string> checks)
     {
         var factory = new MockFactory { PeriodicMetrics = false };
@@ -808,8 +836,31 @@ internal static class UiSmoke
         public Task MuteAsync(string? endpointId) => FailMute ? Task.FromException(new IOException("mock mute failed")) : Task.CompletedTask;
         public Task RestoreAsync() { Restores++; return Task.CompletedTask; }
     }
-    internal sealed class MockDiscovery : IDiscoveryService
+    internal sealed class MockDiscovery : IDiscoveryService, IDiscoveryDiagnostics
     {
+        private readonly object _diagnosticLock = new();
+        private readonly DiscoveryHistory _history = new();
+        private DiscoveryDemand _demand;
+        public void RecordDemand(DiscoveryDemand demand)
+        {
+            lock (_diagnosticLock)
+            {
+                if (_demand == demand) return;
+                _demand = demand;
+                _history.Record(DateTimeOffset.UtcNow, TimeSpan.Zero, Starts + Stops, DiscoveryTraceEvent.DemandChanged,
+                    DiscoveryTraceReason.None, demand, Items.Count);
+            }
+        }
+        public void RecordResolutionForDiagnostics(ServiceRecord record)
+        {
+            lock (_diagnosticLock) _history.Record(DateTimeOffset.UtcNow, TimeSpan.Zero, Starts + Stops,
+                DiscoveryTraceEvent.ResolveSucceeded, DiscoveryTraceReason.None, _demand, Items.Count, record: record);
+        }
+        public DiscoveryDiagnosticsSnapshot SnapshotDiagnostics()
+        {
+            lock (_diagnosticLock) return new(Starts + Stops, _demand, Running, Running, true, Items.Count, Items.Count,
+                0, 0, _history.Recorded, _history.Overwritten, _history.Snapshot());
+        }
         public event Action<bool>? RunningChanged;
         public bool Running { get; private set; }
         public int Starts { get; private set; }
