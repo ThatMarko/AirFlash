@@ -5,6 +5,7 @@ namespace AirFlash.Core;
 // is frozen by the caller under its settings gate and is never persisted.
 public sealed class SessionSettingsContext
 {
+    private readonly Receiver[] _roots;
     private readonly Receiver[] _catalog;
     private readonly Dictionary<string, string> _migrations;
     private readonly HashSet<string> _clearedOptions;
@@ -13,15 +14,17 @@ public sealed class SessionSettingsContext
     public SessionSettingsContext(IEnumerable<Receiver> catalog, IReadOnlyDictionary<string, string> migrations,
         IEnumerable<string>? clearedOptions = null, IEnumerable<string>? changedMemberships = null)
     {
-        _catalog = catalog.SelectMany(receiver => receiver.IsGroup ? receiver.Peers.Append(receiver) : [receiver])
-            .Select(receiver => receiver with { Members = receiver.Members.ToArray() }).ToArray();
+        _roots = catalog.Select(receiver => receiver with { Members = receiver.Members.ToArray() }).ToArray();
+        _catalog = _roots.SelectMany(receiver => receiver.IsGroup ? receiver.Peers.Append(receiver) : [receiver]).ToArray();
         _migrations = migrations.ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
         _clearedOptions = (clearedOptions ?? []).ToHashSet(StringComparer.Ordinal);
         _changedMemberships = (changedMemberships ?? []).ToHashSet(StringComparer.Ordinal);
     }
 
     internal bool MembershipChanged(string id) => _changedMemberships.Contains(id);
-    internal Receiver? EditedGroup(string id) => _catalog.FirstOrDefault(r => r.IsSoftwareGroup && r.Id == id);
+    internal Receiver? EditedGroup(string id) => _roots.FirstOrDefault(r => r.IsSoftwareGroup && r.Id == id);
+    internal Receiver ResolveMembers(string id, AppSettings settings)
+        => SoftwareStereo.Resolve(_roots, settings).First(group => group.Id == id);
 
     // Never recreate a retired options record from a volume confirmation.
     // If the migration cannot be verified, leave both preferences untouched.

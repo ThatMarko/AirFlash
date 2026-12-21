@@ -868,7 +868,18 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     if (Snapshot.State == PlaybackState.Pairing)
                         return await StopGroupAsync().ConfigureAwait(false);
                     next = context!.EditedGroup(software.Id);
-                    if (next is not { Complete: true, Online: true })
+                    // A catalog may contain just the physical receivers. Resolve
+                    // edits against that frozen input without reviving a group
+                    // the caller explicitly marked unavailable.
+                    if (next is null)
+                    {
+                        next = context.ResolveMembers(software.Id, settings);
+                        if (!next.Complete || !next.Online)
+                            return await StopGroupAsync(L.Get(next.IsMultiRoom
+                                ? "Multi-room groups require distinct independent receivers."
+                                : "Stereo groups require two distinct independent receivers.")).ConfigureAwait(false);
+                    }
+                    else if (!next.Complete || !next.Online)
                         return await StopGroupAsync().ConfigureAwait(false);
                 }
                 else
