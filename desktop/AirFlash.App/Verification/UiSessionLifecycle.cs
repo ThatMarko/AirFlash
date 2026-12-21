@@ -310,13 +310,22 @@ internal static class UiSessionLifecycle
             Check(fixture.Store.Saved.ReadOptions(selected.Id).CustomBufferMs == 444 && !pin.Cancelled
                 && fixture.Store.Saved.MasterVolume == 37 && fixture.Store.SaveCalls == saves,
                 "an older queued Apply persists the draft while the newer Pair remains active", checks);
+            fixture.App.MasterVolume = 38;
+            await fixture.App.FlushVolumeAsync().WaitAsync(Limit);
             pin.Release.TrySetResult("1234");
             await playback.StartSent.Task.WaitAsync(Limit);
             await StateAsync(fixture, PlaybackState.Streaming);
             var start = playback.Commands.Single(command => command.Name == "start").Parameters;
             Check(fixture.App.Session.Capture().Owner == pairedOwner && start.Integer("latency_ms") == 333
-                && start.Number("gain") == .37,
+                && start.Number("gain") == .38,
                 "an Apply queued before Pair cannot rewrite the new pairing owner's playback settings", checks);
+            playback.Emit(new { @event = "device_volume", host = selected.Address, volume = 26, sequence = 0, status = "confirmed", available = true });
+            await StateAsync(fixture, snapshot => snapshot.DeviceVolume?.Actual == 26);
+            await DrainAsync();
+            await fixture.App.FlushVolumeAsync().WaitAsync(Limit);
+            Check(fixture.Store.Saved.ReadOptions(selected.Id).LastVolume == 26 && fixture.Engine.OpenCount == 2
+                && fixture.App.Session.Snapshot.TargetLatency == 333 && !playback.Disposed,
+                "a confirmed speaker volume saves without replaying a superseded latency change", checks);
         }
         finally
         {

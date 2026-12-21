@@ -30,7 +30,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private (long Owner, int Level)? _systemVolumeLevel;
     private long? _systemVolumeOwner;
     private long _systemVolumeRevision;
-    private readonly HashSet<string> _editedBeforeVolumeSync = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, long> _manualVolumeEdits = new(StringComparer.Ordinal);
     private readonly DispatcherTimer _autoTimer;
     private readonly DispatcherTimer _startupDiscoveryTimer;
     private readonly DispatcherTimer _discoverySearchTimer;
@@ -205,7 +205,18 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public bool CanEditGlobalLatency => !_closing && !_resetting && !IsStopping && !(_snapshot.State is PlaybackState.Connecting or PlaybackState.Streaming or PlaybackState.Standby && Session.UsesDeviceLatency(_settings.LatencyMode));
     public string GlobalLatencyHint => IsStopping ? L.Get("Disconnecting…") : CanEditGlobalLatency ? "" : L.Get("This device uses its receiver latency mode. Adjust it in Settings → Receivers.");
     public ObservableCollection<StreamChoice> LatencyChoices { get; } = [];
-    public string LatencyMode { get => _settings.LatencyMode; set { if (!CanEditGlobalLatency || value == _settings.LatencyMode || value is null) return; _settings.LatencyMode = value; VolumeChanged(); Notify(); RefreshGlobalLatency(); } }
+    private long? _panelLatencyOwner;
+    public string LatencyMode
+    {
+        get => _settings.LatencyMode;
+        set
+        {
+            if (!CanEditGlobalLatency || value == _settings.LatencyMode || value is null) return;
+            _settings.LatencyMode = value;
+            _panelLatencyOwner = Session.Capture().Owner;
+            VolumeChanged(); Notify(); RefreshGlobalLatency();
+        }
+    }
     private void RefreshGlobalLatency() { Notify(nameof(CanEditGlobalLatency)); Notify(nameof(GlobalLatencyHint)); }
     internal void RefreshLatencyChoices() => StreamChoice.Update(LatencyChoices, Choices.LatenciesFor(_settings.CustomBufferMs));
     public AsyncCommand StopCommand { get; }
@@ -593,9 +604,13 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             _settings = SettingsMerge.Merge(baseline, live, reconciliation.Settings);
             TrackRetiredVolumeIds(reconciliation);
             _volumeDirty = revision != _editRevision;
-            if (volumeWasDirty && !_volumeDirty && !_closing && !_resetting
-                && await Session.ApplySavedMasterVolumeAsync(savedOwner, reconciliation.Settings.MasterVolume))
-                _savedGainPending = false;
+            var applyLatency = _panelLatencyOwner == savedOwner.Owner;
+            if (!_volumeDirty) _panelLatencyOwner = null;
+            if (volumeWasDirty && !_volumeDirty && !_closing && !_resetting)
+                _savedGainPending = applyLatency
+                    ? !await Session.TryUpdateSettingsAsync(reconciliation.Settings, savedOwner,
+                        SessionSettingsContext.ForPanel(reconciliation.Receivers, reconciliation.Migrations, true))
+                    : !await Session.ApplySavedMasterVolumeAsync(savedOwner, reconciliation.Settings.MasterVolume);
             Notify(nameof(Settings)); SettingsChanged?.Invoke();
             var migrated = reconciliation.Migrations.Where(p => p.Key != p.Value && (originalSettings.Receivers.ContainsKey(p.Key) || currentSnapshot.Receiver?.Id == p.Key)).ToArray();
             if (migrated.Length > 0) AppPaths.Log("Receiver identity migrated: " + System.Text.Json.JsonSerializer.Serialize(migrated));
@@ -709,7 +724,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         var title = StatusTitle; var detail = StatusDetail; var errors = ErrorDetails; var hint = ActionHint;
         var previous = _snapshot;
         _snapshot = snapshot;
-        if (previous.Generation != snapshot.Generation) _editedBeforeVolumeSync.Clear();
+        if (previous.Generation != snapshot.Generation) _manualVolumeEdits.Clear();
         RememberSessionVolume(snapshot);
         SyncSystemVolume(snapshot);
         if (Session.RequiresManualReconnect) _autoSuppressed = true;
@@ -983,10 +998,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     {
         // Neither a previous Windows read nor a queued notification should
         // undo a later slider move or unmute a receiver the user just muted.
-        DiscardPendingSystemVolume();
-        if (_settings.FollowSystemVolume && _snapshot.Receiver?.IsSoftwareGroup == true
-            && !SystemVolume.Ready(_snapshot) && ReceiverVolume(id).Available)
-            _editedBeforeVolumeSync.Add(id);
+        if (_settings.FollowSystemVolume && ReceiverVolume(id).Available)
+            _manualVolumeEdits[id] = Volatile.Read(ref _systemVolumeRevision);
         return Session.SetDeviceVolumeAsync(id, value);
     }
     /// <summary>
@@ -1056,7 +1069,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         {
             if (_closing || _resetting || !_settings.FollowSystemVolume || owner != Session.Capture().Owner
                 || revision != Volatile.Read(ref _systemVolumeRevision)) return;
-            _editedBeforeVolumeSync.Clear();
+            // A notification already queued when Mute was pressed cannot
+            // undo it. A later Windows change may control that member again.
+            foreach (var edit in _manualVolumeEdits.Where(pair => pair.Value < revision).ToArray())
+                _manualVolumeEdits.Remove(edit.Key);
             _systemVolumeLevel = (owner, level);
             // Throttle bursts while the user is still turning the knob.
             if (!_systemVolumeTimer.IsEnabled) _systemVolumeTimer.Start();
@@ -1068,8 +1084,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         var current = Session.Capture();
         if (pending.Owner != current.Owner || current.Snapshot.Generation != current.Owner) return;
         foreach (var id in SystemVolume.Targets(current.Snapshot, pending.Level))
-            if (!_editedBeforeVolumeSync.Contains(id)) _ = SetFollowedVolumeAsync(id, pending.Level);
-        _editedBeforeVolumeSync.Clear();
+            if (!_manualVolumeEdits.ContainsKey(id)) _ = SetFollowedVolumeAsync(id, pending.Level);
     }
     private async Task SetFollowedVolumeAsync(string id, int level)
     {
@@ -1087,7 +1102,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private void SyncSystemVolume(SessionSnapshot snapshot)
     {
         if (!_settings.FollowSystemVolume || snapshot.State is not (PlaybackState.Streaming or PlaybackState.Standby))
-            _editedBeforeVolumeSync.Clear();
+            _manualVolumeEdits.Clear();
         if (!_settings.FollowSystemVolume || !SystemVolume.Ready(snapshot))
         {
             _systemVolumeOwner = null;
@@ -1127,13 +1142,13 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             if (_resetting || _resetCompleted || (!_volumeDirty && !_savedGainPending)) return;
             var owner = Session.Capture();
             var current = _settings.Clone();
-            var context = CaptureSessionSettingsContext();
+            var context = SessionSettingsContext.ForPanel(AllReceivers, ReceiverMigrations, _panelLatencyOwner == owner.Owner);
             var savingPanelEdit = _volumeDirty;
             if (savingPanelEdit)
             {
                 var revision = _editRevision;
                 using (UiPerformance.Measure("settings.persist")) await SaveSettingsAsync(current);
-                if (revision == _editRevision) _volumeDirty = false;
+                if (revision == _editRevision) { _volumeDirty = false; _panelLatencyOwner = null; }
                 _savedGainPending = true;
             }
             // A retry only owns the saved gain. Replaying the whole draft could
@@ -1209,6 +1224,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
                 foreach (var removed in baseline.Receivers.Keys.Except(draft.Receivers.Keys)) _settings.Receivers.Remove(removed);
                 if (volumeWasDirty) _savedGainPending = true;
                 _volumeDirty = revision != _editRevision;
+                if (!_volumeDirty) _panelLatencyOwner = null;
                 if (before.DiscoveryInterfaceId != _settings.DiscoveryInterfaceId) _discovery.SetInterface(_settings.DiscoveryInterfaceId);
                 var oldCatalog = AllReceivers;
                 MergeManualReceivers(); RefreshReceivers();
@@ -1268,7 +1284,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             await _audio.RestoreAsync();
             await _autostart.SetAsync(false);
             await _store.ResetAsync(); cleared = true;
-            _settings = new(); _volumeDirty = false; _savedGainPending = false; _editRevision++;
+            _settings = new(); _volumeDirty = false; _savedGainPending = false; _panelLatencyOwner = null; _editRevision++;
             ReceiverMigrations = new Dictionary<string, string>(); _retiredVolumeIds.Clear(); _autoAttempted.Clear();
             _discovery.SetInterface(_settings.DiscoveryInterfaceId);
             _known.Clear(); MergeManualReceivers(); RefreshReceivers();

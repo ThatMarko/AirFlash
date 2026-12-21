@@ -220,10 +220,12 @@ internal static class UiRegression
         await RunIdentityRegressionAsync(checks, directory);
         await VerifyPromotionDuringPairAsync(checks, pairDuringSave: false);
         await VerifyPromotionDuringPairAsync(checks, pairDuringSave: true);
+        await VerifyLatencyDuringDiscoverySaveAsync(checks);
         await VerifySystemVolumeAsync(checks);
         await VerifyReceiverVolumeIntentAsync(checks);
         await VerifyGroupVolumeSyncAsync(checks, muteFirst: false);
         await VerifyGroupVolumeSyncAsync(checks, muteFirst: true);
+        await VerifyGroupVolumeSyncAsync(checks, muteFirst: true, delayRead: true);
         await RunAutoConnectIdentityRegressionAsync(checks);
         await RunDiscoveryDemandRegressionAsync(checks);
         await RunStereoIdentityRegressionAsync(checks, directory);
@@ -459,7 +461,7 @@ internal static class UiRegression
         finally { read.TrySetResult(null); }
     }
 
-    private static async Task VerifyGroupVolumeSyncAsync(List<string> checks, bool muteFirst)
+    private static async Task VerifyGroupVolumeSyncAsync(List<string> checks, bool muteFirst, bool delayRead = false)
     {
         var store = new UiSmoke.MemoryStore();
         var settings = store.Load();
@@ -468,7 +470,8 @@ internal static class UiRegression
         store.Save(settings);
         var group = SoftwareStereo.Resolve([new("a", "A", "192.0.2.10"), new("b", "B", "192.0.2.11")], settings).Single();
         var reads = 0;
-        var audio = new UiSmoke.MockAudio { ReadVolume = () => { ++reads; return Task.FromResult<int?>(39); } };
+        var read = new TaskCompletionSource<int?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var audio = new UiSmoke.MockAudio { ReadVolume = () => { ++reads; return read.Task; } };
         var engine = new UiSmoke.MockFactory { PeriodicMetrics = false, ReportInitialVolume = false };
         await using var app = new AppViewModel(store, new UiSmoke.MockDiscovery(), new UiSmoke.MockAutostart(), audio,
             engine, Application.Current.Dispatcher, isolatedVerification: true);
@@ -479,12 +482,21 @@ internal static class UiRegression
         Report(group.Members[0].Address);
         await Until(() => app.ReceiverVolume("a").Available);
         Check(reads == 0, "initial Windows volume waits for the second speaker to report", checks);
-        if (muteFirst)
+        try
         {
-            await app.ToggleReceiverMuteAsync("a");
-            await Until(() => app.ReceiverVolume("a") is { Actual: 0, Status: "confirmed" });
+            if (delayRead)
+            {
+                Report(group.Members[1].Address);
+                await Until(() => reads == 1);
+            }
+            if (muteFirst)
+            {
+                await app.ToggleReceiverMuteAsync("a");
+                await Until(() => app.ReceiverVolume("a") is { Actual: 0, Status: "confirmed" });
+            }
+            if (!delayRead) Report(group.Members[1].Address);
         }
-        Report(group.Members[1].Address);
+        finally { read.TrySetResult(39); }
         await Until(() => app.ReceiverVolume("b") is { Actual: 39, Status: "confirmed" }
             && app.ReceiverVolume("a").Status == "confirmed");
         Check(app.ReceiverVolume("a").Actual == (muteFirst ? 0 : 39)
@@ -493,9 +505,57 @@ internal static class UiRegression
                 : "a single Windows volume read synchronizes both speakers", checks);
         if (muteFirst)
         {
+            var sequence = app.ReceiverVolume("b").Sequence;
+            void Availability(bool available) => engine.EmitEvent!(new { @event = "device_volume",
+                host = group.Members[1].Address, sequence, volume = 39, status = "confirmed", available });
+            Availability(false);
+            await Until(() => !app.ReceiverVolume("b").Available);
+            Availability(true);
+            await Until(() => app.ReceiverVolume("b").Available);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.Session.Snapshot.MemberVolumes!["a"] is { Actual: 0, Target: null },
+                "a temporary volume availability change cannot unmute the other speaker", checks);
             audio.ChangeVolume(47);
             await Until(() => group.Members.All(m => app.ReceiverVolume(m.Id) is { Actual: 47, Status: "confirmed" }));
         }
+    }
+
+    private static async Task VerifyLatencyDuringDiscoverySaveAsync(List<string> checks)
+    {
+        var active = new Receiver("active", "Active", "192.0.2.20");
+        var promoted = new Receiver("aabbccddee01", "Other", "192.0.2.10") { DeviceId = "aabbccddee01" };
+        var store = new UiSmoke.MemoryStore();
+        var settings = store.Load();
+        settings.LatencyMode = "normal";
+        settings.Options(active.Id).LastVolume = 28;
+        settings.Options("192.0.2.10:7000").Hidden = true;
+        store.Save(settings);
+        var discovery = new UiSmoke.MockDiscovery { Items = [active, promoted] };
+        var engine = new UiSmoke.MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, discovery, new UiSmoke.MockAutostart(), new UiSmoke.MockAudio(),
+            engine, Application.Current.Dispatcher, isolatedVerification: true);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var restarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Session.Changed += state =>
+        {
+            if (state.State != PlaybackState.Streaming) return;
+            if (state.TargetLatency == 500) restarted.TrySetResult();
+            else started.TrySetResult();
+        };
+        await app.Session.StartAsync(active, settings);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.CatalogChanged += () => saved.TrySetResult();
+        app.LatencyMode = "buffered";
+        discovery.Publish();
+        await saved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await restarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await app.FlushVolumeAsync();
+        if (engine.CreatedCount != 2 || store.Saves != 1 || !store.Saved.ReadOptions(promoted.Id).Hidden
+            || store.Saved.LatencyMode != "buffered" || app.Session.Snapshot.TargetLatency != 500)
+            throw new InvalidOperationException("Discovery must save and apply the pending latency change exactly once.");
+        checks.Add("an unrelated receiver promotion preserves the pending panel latency edit");
     }
 
     private static async Task VerifySystemVolumeAsync(List<string> checks)

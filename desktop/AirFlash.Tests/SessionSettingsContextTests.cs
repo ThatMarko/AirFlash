@@ -505,6 +505,31 @@ public sealed class SessionSettingsContextTests
         Assert.Equal(new[] { 10, 200, ambiguous ? 30 : 300 }, members.Select(member => member.OffsetMs));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SessionProjectionPanelSaveCannotReapplyAnOlderReceiverDraft(bool latencyEdited)
+    {
+        var speaker = new Receiver("speaker", "Speaker", "192.0.2.10");
+        var owned = new AppSettings { MasterVolume = 11, LatencyMode = "normal" };
+        owned.Options(speaker.Id).CustomBufferMs = 333;
+        var saved = owned.Clone();
+        saved.MasterVolume = 38;
+        saved.LatencyMode = "custom";
+        saved.CustomBufferMs = 175;
+        saved.Options(speaker.Id).LastVolume = 26;
+        saved.Options(speaker.Id).CustomBufferMs = 444;
+        var context = SessionSettingsContext.ForPanel([speaker], new Dictionary<string, string>(), latencyEdited);
+        var live = context.Project(saved, owned, speaker);
+        Assert.Equal(38, live.MasterVolume);
+        Assert.Equal(26, live.ReadOptions(speaker.Id).LastVolume);
+        Assert.Equal(333, live.ReadOptions(speaker.Id).CustomBufferMs);
+        Assert.Equal(latencyEdited ? "custom" : "normal", live.LatencyMode);
+        Assert.Equal(latencyEdited ? 175 : owned.CustomBufferMs, live.CustomBufferMs);
+        Assert.Equal(444, saved.ReadOptions(speaker.Id).CustomBufferMs);
+        Assert.Equal(11, owned.MasterVolume);
+    }
+
     [Fact]
     public async Task GroupEditDuringOpenMapsTheOriginalVolumeScopeToTheCurrentMember()
     {
@@ -535,9 +560,13 @@ public sealed class SessionSettingsContextTests
         }
         finally { release.Set(); }
         await SnapshotAsync(controller, snapshot => snapshot.State == PlaybackState.Streaming);
+        initial.Emit(new { @event = "negotiated", host = manual.Address, receiver_id = manual.Id, codec = "alac" });
         initial.Emit(new { @event = "device_volume", host = manual.Address, volume = 27, available = true, status = "confirmed", sequence = 0 });
         await SnapshotAsync(controller, snapshot => snapshot.MemberVolumes?.Count > 0);
         var volume = Assert.Single(controller.Snapshot.MemberVolumes!);
+        var negotiated = Assert.Single(controller.Snapshot.Diagnostics!.Negotiated!);
+        Assert.Equal(discovered.Id, negotiated.Text("receiver_id"));
+        Assert.Equal("alac", negotiated.Text("codec"));
         Assert.Equal(discovered.Id, volume.Key);
         Assert.Equal(27, volume.Value.Actual);
         Assert.Equal(1, factory.OpenCount);
