@@ -18,6 +18,7 @@ internal static class UiAutomaticAdmission
             await VerifyAsync(change, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: false, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: true, checks);
+        await VerifyLatencyDuringDiscoverySaveAsync(checks);
         await VerifyDelayedSettingsAsync(checks, volumeOnly: true, replace: false);
         await VerifyDelayedSettingsAsync(checks, volumeOnly: true);
         await VerifyDelayedSettingsAsync(checks, volumeOnly: false);
@@ -103,6 +104,44 @@ internal static class UiAutomaticAdmission
             throw new InvalidOperationException("Playback was readmitted during Quit.");
         checks.Add(queued ? "Quit preserves Apply queued behind a volume save without restarting playback"
             : "Quit preserves the pending save and Stop without admitting replacement playback");
+    }
+
+    private static async Task VerifyLatencyDuringDiscoverySaveAsync(List<string> checks)
+    {
+        var active = new Receiver("active", "Active", "192.0.2.20");
+        var promoted = new Receiver("aabbccddee01", "Other", "192.0.2.10") { DeviceId = "aabbccddee01" };
+        var store = new MemoryStore();
+        var settings = store.Load();
+        settings.LatencyMode = "normal";
+        settings.Options(active.Id).LastVolume = 28;
+        settings.Options("192.0.2.10:7000").Hidden = true;
+        store.Save(settings);
+        var discovery = new MockDiscovery { Items = [active, promoted] };
+        var engine = new MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(),
+            engine, Application.Current.Dispatcher);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var restarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Session.Changed += state =>
+        {
+            if (state.State != PlaybackState.Streaming) return;
+            if (state.TargetLatency == 500) restarted.TrySetResult();
+            else started.TrySetResult();
+        };
+        await app.Session.StartAsync(active, settings);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.CatalogChanged += () => saved.TrySetResult();
+        app.LatencyMode = "buffered";
+        discovery.Publish();
+        await saved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await restarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await app.FlushVolumeAsync();
+        if (engine.CreatedCount != 2 || store.Saves != 1 || !store.Saved.ReadOptions(promoted.Id).Hidden
+            || store.Saved.LatencyMode != "buffered" || app.Session.Snapshot.TargetLatency != 500)
+            throw new InvalidOperationException("Discovery must save and apply the pending latency change exactly once.");
+        checks.Add("an unrelated receiver promotion preserves the pending panel latency edit");
     }
 
     private static async Task VerifyDelayedSettingsAsync(List<string> checks, bool volumeOnly, bool replace = true)
