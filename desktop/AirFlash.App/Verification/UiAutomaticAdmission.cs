@@ -117,7 +117,13 @@ internal static class UiAutomaticAdmission
             engine, Application.Current.Dispatcher);
         var started = Signal();
         app.Session.Changed += state => { if (state.State == PlaybackState.Streaming) started.TrySetResult(); };
-        await app.Session.StartAsync(receiver, app.Settings.Clone());
+        var live = app.Settings.Clone();
+        if (!replace)
+        {
+            live.Options(receiver.Id).LatencyMode = "custom";
+            live.Options(receiver.Id).CustomBufferMs = 333;
+        }
+        await app.Session.StartAsync(receiver, live);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var entered = store.SaveEntered = Signal();
         var release = store.SaveGate = Signal();
@@ -149,7 +155,7 @@ internal static class UiAutomaticAdmission
         if (volumeOnly)
         {
             await app.FlushVolumeAsync();
-            if (store.Saves != 1 || !Gained())
+            if (store.Saves != 1 || !Gained() || (!replace && (engine.CreatedCount != 1 || app.Session.Snapshot.TargetLatency != 333)))
                 throw new InvalidOperationException("A current retry must apply the saved gain without saving twice.");
         }
         if (replace && (engine.CreatedCount != 2 || app.Session.Snapshot.Receiver?.Port != 7010 || app.Session.Snapshot.TargetLatency != 333))
