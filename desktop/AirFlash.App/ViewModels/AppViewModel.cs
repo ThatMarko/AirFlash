@@ -606,7 +606,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             TrackRetiredVolumeIds(reconciliation);
             _volumeDirty = revision != _editRevision;
             var applyLatency = _panelLatencyOwner == savedOwner.Owner;
-            if (!_volumeDirty) _panelLatencyOwner = null;
+            if (!_volumeDirty && !applyLatency) _panelLatencyOwner = null;
             if (volumeWasDirty && !_volumeDirty && !_closing && !_resetting)
             {
                 if (applyLatency) pendingLatency = savedOwner;
@@ -667,8 +667,13 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         // A latency restart advances the generation. Promote the active ID
         // first, so the new worker starts with the canonical receiver.
         if (pendingLatency is { } pending && !_volumeDirty && !_closing && !_resetting)
+        {
+            // A gain edit during the refresh defers both fields to the next
+            // flush. Consume this latency request only when applying it.
+            _panelLatencyOwner = null;
             _savedGainPending = !await UpdateSavedSettingsAsync(reconciliation.Settings, pending,
                 SessionSettingsContext.ForPanel(list, ReceiverMigrations, true));
+        }
         ScheduleAutoConnect();
     }
     /// <summary>

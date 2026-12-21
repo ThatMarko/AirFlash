@@ -222,6 +222,7 @@ internal static class UiRegression
         await VerifyPromotionDuringPairAsync(checks, pairDuringSave: true);
         await VerifyLatencyDuringDiscoverySaveAsync(checks, promoteActive: false);
         await VerifyLatencyDuringDiscoverySaveAsync(checks, promoteActive: true);
+        await VerifyLatencyDuringDiscoverySaveAsync(checks, promoteActive: true, editGain: true);
         await VerifySupersededLatencyAsync(checks, duringRestart: false);
         await VerifySupersededLatencyAsync(checks, duringRestart: true);
         await VerifySystemVolumeAsync(checks);
@@ -572,7 +573,7 @@ internal static class UiRegression
             : "a superseded panel save cannot restart playback");
     }
 
-    private static async Task VerifyLatencyDuringDiscoverySaveAsync(List<string> checks, bool promoteActive)
+    private static async Task VerifyLatencyDuringDiscoverySaveAsync(List<string> checks, bool promoteActive, bool editGain = false)
     {
         var active = promoteActive ? new Receiver("192.0.2.10:7000", "Speaker", "192.0.2.10")
             : new Receiver("active", "Active", "192.0.2.20");
@@ -599,18 +600,27 @@ internal static class UiRegression
         await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        app.CatalogChanged += () => saved.TrySetResult();
+        app.CatalogChanged += () =>
+        {
+            if (editGain) app.MasterVolume = 37;
+            saved.TrySetResult();
+        };
         app.LatencyMode = "buffered";
         discovery.Publish();
         await saved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        if (editGain) await app.FlushVolumeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await restarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await app.FlushVolumeAsync();
-        if (engine.CreatedCount != 2 || store.Saves != 1 || !store.Saved.ReadOptions(promoted.Id).Hidden
+        if (engine.CreatedCount != 2 || store.Saves != (editGain ? 2 : 1) || !store.Saved.ReadOptions(promoted.Id).Hidden
             || store.Saved.LatencyMode != "buffered" || app.Session.Snapshot.TargetLatency != 500)
             throw new InvalidOperationException("Discovery must save and apply the pending latency change exactly once.");
         if (promoteActive && app.Session.Snapshot.Receiver?.Id != promoted.Id)
             throw new InvalidOperationException("The latency restart must use the promoted identity.");
-        checks.Add(promoteActive ? "the panel restarts with the promoted receiver"
+        if (editGain && (store.Saved.MasterVolume != 37 ||
+            engine.Commands.Last(c => c.Text("command") == "start").GetProperty("params").Number("gain") != .37))
+            throw new InvalidOperationException("An edit during promotion must retain both gain and latency.");
+        checks.Add(editGain ? "a gain edit during discovery keeps the saved latency"
+            : promoteActive ? "the panel restarts with the promoted receiver"
             : "an unrelated receiver promotion preserves the pending panel latency edit");
     }
 
