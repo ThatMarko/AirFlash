@@ -220,7 +220,10 @@ internal static class UiRegression
         await RunIdentityRegressionAsync(checks, directory);
         await VerifyPromotionDuringPairAsync(checks, pairDuringSave: false);
         await VerifyPromotionDuringPairAsync(checks, pairDuringSave: true);
-        await VerifyLatencyDuringDiscoverySaveAsync(checks);
+        await VerifyLatencyDuringDiscoverySaveAsync(checks, promoteActive: false);
+        await VerifyLatencyDuringDiscoverySaveAsync(checks, promoteActive: true);
+        await VerifySupersededLatencyAsync(checks, duringRestart: false);
+        await VerifySupersededLatencyAsync(checks, duringRestart: true);
         await VerifySystemVolumeAsync(checks);
         await VerifyReceiverVolumeIntentAsync(checks);
         await VerifyGroupVolumeSyncAsync(checks, muteFirst: false);
@@ -439,20 +442,25 @@ internal static class UiRegression
             engine, Application.Current.Dispatcher, isolatedVerification: true);
         try
         {
-            await app.Session.StartAsync(new Receiver("speaker", "Speaker", "192.0.2.10"), settings);
+            const string original = "192.0.2.10:7000";
+            const string promoted = "aabbccddee01";
+            await app.Session.StartAsync(new Receiver(original, "Speaker", "192.0.2.10"), settings);
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            await app.ToggleReceiverMuteAsync("speaker");
-            await Until(() => app.ReceiverVolume("speaker") is { Actual: 0, Status: "confirmed" });
+            await app.ToggleReceiverMuteAsync(original);
+            await Until(() => app.ReceiverVolume(original) is { Actual: 0, Status: "confirmed" });
+            await app.Session.RefreshReceiverAsync(new Receiver(promoted, "Speaker", "192.0.2.10") { DeviceId = promoted },
+                app.Session.Snapshot, new Dictionary<string, string> { [original] = promoted });
+            await Until(() => app.Snapshot.Receiver?.Id == promoted);
             read.SetResult(67);
             await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
             Check(app.Session.Snapshot.DeviceVolume is { Actual: 0, Target: null },
-                "a delayed Windows read cannot unmute a receiver", checks);
+                "a delayed Windows read cannot unmute a receiver after promotion", checks);
             audio.ChangeVolume(77);
             // The notification is still in the dispatcher queue when the slider moves.
-            await app.SetReceiverVolumeAsync("speaker", 23);
-            await Until(() => app.ReceiverVolume("speaker") is { Actual: 23, Status: "confirmed" });
+            await app.SetReceiverVolumeAsync(promoted, 23);
+            await Until(() => app.ReceiverVolume(promoted) is { Actual: 23, Status: "confirmed" });
             audio.ChangeVolume(42);
-            await Until(() => app.ReceiverVolume("speaker") is { Actual: 42, Status: "confirmed" });
+            await Until(() => app.ReceiverVolume(promoted) is { Actual: 42, Status: "confirmed" });
             var written = engine.Commands.Where(c => c.Text("command") == "set_device_volume")
                 .Select(c => c.GetProperty("params").Integer("volume")).ToArray();
             Check(written.SequenceEqual(new long?[] { 0, 23, 42 }),
@@ -520,9 +528,54 @@ internal static class UiRegression
         }
     }
 
-    private static async Task VerifyLatencyDuringDiscoverySaveAsync(List<string> checks)
+    private static async Task VerifySupersededLatencyAsync(List<string> checks, bool duringRestart)
     {
         var active = new Receiver("active", "Active", "192.0.2.20");
+        var store = new UiSmoke.MemoryStore();
+        var settings = store.Load();
+        settings.LatencyMode = "normal";
+        settings.Options(active.Id).LastVolume = 28;
+        store.Save(settings);
+        var engine = new UiSmoke.MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, new UiSmoke.MockDiscovery(), new UiSmoke.MockAutostart(), new UiSmoke.MockAudio(),
+            engine, Application.Current.Dispatcher, isolatedVerification: true);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var limit = TimeSpan.FromSeconds(5);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var updated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Session.Changed += state =>
+        {
+            if (state.State != PlaybackState.Streaming) return;
+            if (state.TargetLatency == 120) updated.TrySetResult();
+            else started.TrySetResult();
+        };
+        await app.Session.StartAsync(active, settings);
+        await started.Task.WaitAsync(limit);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        if (duringRestart) { engine.StopEntered = entered; engine.StopGate = release; }
+        else { store.SaveEntered = entered; store.SaveGate = release; }
+        app.LatencyMode = "buffered";
+        var first = app.FlushVolumeAsync();
+        try
+        {
+            await entered.Task.WaitAsync(limit);
+            app.LatencyMode = "realtime";
+        }
+        finally { release.TrySetResult(); }
+        await first.WaitAsync(limit);
+        await app.FlushVolumeAsync().WaitAsync(limit);
+        await updated.Task.WaitAsync(limit);
+        if (engine.CreatedCount != (duringRestart ? 3 : 2) || store.Saved.LatencyMode != "realtime")
+            throw new InvalidOperationException("A second panel edit must reach playback without an obsolete restart.");
+        checks.Add(duringRestart ? "latency changes follow a pending settings restart"
+            : "a superseded panel save cannot restart playback");
+    }
+
+    private static async Task VerifyLatencyDuringDiscoverySaveAsync(List<string> checks, bool promoteActive)
+    {
+        var active = promoteActive ? new Receiver("192.0.2.10:7000", "Speaker", "192.0.2.10")
+            : new Receiver("active", "Active", "192.0.2.20");
         var promoted = new Receiver("aabbccddee01", "Other", "192.0.2.10") { DeviceId = "aabbccddee01" };
         var store = new UiSmoke.MemoryStore();
         var settings = store.Load();
@@ -530,7 +583,7 @@ internal static class UiRegression
         settings.Options(active.Id).LastVolume = 28;
         settings.Options("192.0.2.10:7000").Hidden = true;
         store.Save(settings);
-        var discovery = new UiSmoke.MockDiscovery { Items = [active, promoted] };
+        var discovery = new UiSmoke.MockDiscovery { Items = promoteActive ? [promoted] : [active, promoted] };
         var engine = new UiSmoke.MockFactory { PeriodicMetrics = false };
         await using var app = new AppViewModel(store, discovery, new UiSmoke.MockAutostart(), new UiSmoke.MockAudio(),
             engine, Application.Current.Dispatcher, isolatedVerification: true);
@@ -555,7 +608,10 @@ internal static class UiRegression
         if (engine.CreatedCount != 2 || store.Saves != 1 || !store.Saved.ReadOptions(promoted.Id).Hidden
             || store.Saved.LatencyMode != "buffered" || app.Session.Snapshot.TargetLatency != 500)
             throw new InvalidOperationException("Discovery must save and apply the pending latency change exactly once.");
-        checks.Add("an unrelated receiver promotion preserves the pending panel latency edit");
+        if (promoteActive && app.Session.Snapshot.Receiver?.Id != promoted.Id)
+            throw new InvalidOperationException("The latency restart must use the promoted identity.");
+        checks.Add(promoteActive ? "the panel restarts with the promoted receiver"
+            : "an unrelated receiver promotion preserves the pending panel latency edit");
     }
 
     private static async Task VerifySystemVolumeAsync(List<string> checks)

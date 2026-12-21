@@ -30,7 +30,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private (long Owner, int Level)? _systemVolumeLevel;
     private long? _systemVolumeOwner;
     private long _systemVolumeRevision;
-    private readonly Dictionary<string, long> _manualVolumeEdits = new(StringComparer.Ordinal);
+    private readonly Dictionary<(long Owner, string Address, int Port), long> _manualVolumeEdits = new();
     private readonly DispatcherTimer _autoTimer;
     private readonly DispatcherTimer _startupDiscoveryTimer;
     private readonly DispatcherTimer _discoverySearchTimer;
@@ -589,6 +589,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         await MigrateMixedGroupsAsync(list);
         var currentSnapshot = Session.Snapshot;
         var discoverySession = currentSnapshot;
+        SessionCapture? pendingLatency = null;
         var originalSettings = _settings.Clone();
         var reconciliation = ReceiverCatalog.Reconcile(list, _settings, currentSnapshot.Receiver?.Id);
         if (!SettingsMerge.Equal(_settings, reconciliation.Settings))
@@ -607,10 +608,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             var applyLatency = _panelLatencyOwner == savedOwner.Owner;
             if (!_volumeDirty) _panelLatencyOwner = null;
             if (volumeWasDirty && !_volumeDirty && !_closing && !_resetting)
-                _savedGainPending = applyLatency
-                    ? !await Session.TryUpdateSettingsAsync(reconciliation.Settings, savedOwner,
-                        SessionSettingsContext.ForPanel(reconciliation.Receivers, reconciliation.Migrations, true))
-                    : !await Session.ApplySavedMasterVolumeAsync(savedOwner, reconciliation.Settings.MasterVolume);
+            {
+                if (applyLatency) pendingLatency = savedOwner;
+                else _savedGainPending = !await Session.ApplySavedMasterVolumeAsync(savedOwner, reconciliation.Settings.MasterVolume);
+            }
             Notify(nameof(Settings)); SettingsChanged?.Invoke();
             var migrated = reconciliation.Migrations.Where(p => p.Key != p.Value && (originalSettings.Receivers.ContainsKey(p.Key) || currentSnapshot.Receiver?.Id == p.Key)).ToArray();
             if (migrated.Length > 0) AppPaths.Log("Receiver identity migrated: " + System.Text.Json.JsonSerializer.Serialize(migrated));
@@ -663,6 +664,11 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             if (currentSnapshot.State != PlaybackState.Pairing && discovered.TryGetValue(id, out var next) && next.Complete)
                 await Session.RefreshReceiverAsync(next, discoverySession, ReceiverMigrations);
         }
+        // A latency restart advances the generation. Promote the active ID
+        // first, so the new worker starts with the canonical receiver.
+        if (pendingLatency is { } pending && !_volumeDirty && !_closing && !_resetting)
+            _savedGainPending = !await UpdateSavedSettingsAsync(reconciliation.Settings, pending,
+                SessionSettingsContext.ForPanel(list, ReceiverMigrations, true));
         ScheduleAutoConnect();
     }
     /// <summary>
@@ -994,12 +1000,20 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         }
         else await SetReceiverVolumeAsync(id, 0);
     }
+    private static (long Owner, string Address, int Port)? VolumeTarget(SessionSnapshot snapshot, string id)
+    {
+        // The active transport survives an ID promotion. A native pair has
+        // one volume control, while a software group has one per member.
+        if (snapshot.Receiver is not { } receiver) return null;
+        var target = receiver.IsSoftwareGroup ? receiver.Members.FirstOrDefault(m => m.Id == id) : receiver;
+        return target is null ? null : (snapshot.Generation, target.Address, target.Port);
+    }
     public Task SetReceiverVolumeAsync(string id, int value)
     {
         // Neither a previous Windows read nor a queued notification should
         // undo a later slider move or unmute a receiver the user just muted.
-        if (_settings.FollowSystemVolume && ReceiverVolume(id).Available)
-            _manualVolumeEdits[id] = Volatile.Read(ref _systemVolumeRevision);
+        if (_settings.FollowSystemVolume && ReceiverVolume(id).Available && VolumeTarget(_snapshot, id) is { } target)
+            _manualVolumeEdits[target] = Volatile.Read(ref _systemVolumeRevision);
         return Session.SetDeviceVolumeAsync(id, value);
     }
     /// <summary>
@@ -1084,7 +1098,8 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         var current = Session.Capture();
         if (pending.Owner != current.Owner || current.Snapshot.Generation != current.Owner) return;
         foreach (var id in SystemVolume.Targets(current.Snapshot, pending.Level))
-            if (!_manualVolumeEdits.ContainsKey(id)) _ = SetFollowedVolumeAsync(id, pending.Level);
+            if (VolumeTarget(current.Snapshot, id) is { } target && !_manualVolumeEdits.ContainsKey(target))
+                _ = SetFollowedVolumeAsync(id, pending.Level);
     }
     private async Task SetFollowedVolumeAsync(string id, int level)
     {
@@ -1125,6 +1140,19 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         catch (Exception error) { AppPaths.Log("System volume read failed: " + error); }
     }
     private bool _savedGainPending;
+    private async Task<bool> UpdateSavedSettingsAsync(AppSettings settings, SessionCapture owner, SessionSettingsContext context)
+    {
+        if (!await Session.TryUpdateSettingsAsync(settings, owner, context)) return false;
+        // A new edit can arrive while the previous settings restart joins
+        // its worker. Follow that restart only while user intent is unchanged.
+        if (_panelLatencyOwner is { } edit && edit >= owner.Owner)
+        {
+            var current = Session.Capture();
+            if (current.AutomaticIntent == owner.AutomaticIntent && current.Owner > edit && current.Snapshot.IsActive)
+                _panelLatencyOwner = current.Owner;
+        }
+        return true;
+    }
     private void ScheduleVolumeRetry()
     {
         if (_controlledScheduling || _closing || _resetting || (!_volumeDirty && (!_savedGainPending || Session.NeedsCleanup))) return;
@@ -1153,10 +1181,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             }
             // A retry only owns the saved gain. Replaying the whole draft could
             // overwrite a newer Pair, even when it kept the same generation.
-            if (!_closing)
+            if (!_closing && !_volumeDirty)
             {
                 var applied = savingPanelEdit
-                    ? await Session.TryUpdateSettingsAsync(current, owner, context)
+                    ? await UpdateSavedSettingsAsync(current, owner, context)
                     : !owner.Snapshot.IsActive || await Session.ApplySavedMasterVolumeAsync(owner, current.MasterVolume);
                 if (applied) _savedGainPending = false;
             }
@@ -1255,7 +1283,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
                                 .Select(group => group.Id))
                             .ToArray();
                         var context = CaptureSessionSettingsContext(baseline.Receivers.Keys.Except(draft.Receivers.Keys), changedMemberships);
-                        if (await Session.TryUpdateSettingsAsync(merged, owner, context)) _savedGainPending = false;
+                        if (await UpdateSavedSettingsAsync(merged, owner, context)) _savedGainPending = false;
                     }
                 }
             }
