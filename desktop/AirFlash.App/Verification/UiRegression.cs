@@ -298,8 +298,11 @@ internal static class UiRegression
             await Pump();
             Check(UiSmoke.Descendants(window).OfType<Button>().Single(button => ReferenceEquals(button.Command, editor.SwapCommand)).IsEnabled, "software swap button is enabled again after applying", checks);
             await app.SetReceiverVolumeAsync("b", 61);
-            await Until(() => app.ReceiverVolume("b").Display == 61);
-            Check(app.ReceiverVolume("a").Display == 28 && app.ReceiverVolume("b").Status == "confirmed", "software hardware volume writes only selected member and preserves confirmation", checks);
+            await Until(() => app.ReceiverVolume("b") is { Status: "confirmed", Actual: 61 });
+            var write = engine.Commands.Single(command => command.Text("command") == "set_device_volume").GetProperty("params");
+            Check(app.ReceiverVolume("a").Display == 28 && app.ReceiverVolume("b").Display == 61
+                && write.Text("host") == app.Snapshot.Receiver!.Members.Single(member => member.Id == "b").Address
+                && write.Integer("volume") == 61, "software hardware volume writes only selected member and preserves confirmation", checks);
             window.PageScroll.ScrollToVerticalOffset(300); await Pump();
             UiSmoke.Render(window, Path.Combine(directory, "settings-software-stereo.png"), 1);
             panel.ShowPanel(); await Pump();
@@ -428,7 +431,7 @@ internal static class UiRegression
         var audio = new UiSmoke.MockAudio { ReadVolume = () => { entered.TrySetResult(); return read.Task; } };
         var engine = new UiSmoke.MockFactory { PeriodicMetrics = false };
         await using var app = new AppViewModel(store, new UiSmoke.MockDiscovery(), new UiSmoke.MockAutostart(), audio,
-            engine, Application.Current.Dispatcher);
+            engine, Application.Current.Dispatcher, isolatedVerification: true);
         try
         {
             await app.Session.StartAsync(new Receiver("speaker", "Speaker", "192.0.2.10"), settings);
@@ -457,7 +460,7 @@ internal static class UiRegression
         var discovery = new UiSmoke.MockDiscovery { Items = [promoted] };
         var engine = new UiSmoke.MockFactory { PeriodicMetrics = false };
         await using var app = new AppViewModel(store, discovery, new UiSmoke.MockAutostart(), new UiSmoke.MockAudio(),
-            engine, Application.Current.Dispatcher);
+            engine, Application.Current.Dispatcher, isolatedVerification: true);
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
