@@ -2938,6 +2938,20 @@ fn group_ownership_uncertain(members: &[Member]) -> bool {
     })
 }
 
+// A control worker can observe a TEARDOWN while another member drains.
+// Recheck the whole group's ownership before each buffered write.
+fn service_final_drain(
+    members: &mut [Member],
+    mut service: impl FnMut(&mut Member) -> bool,
+) -> bool {
+    for index in 0..members.len() {
+        if group_ownership_uncertain(members) || !service(&mut members[index]) {
+            return false;
+        }
+    }
+    true
+}
+
 fn close_group(members: &mut [Member]) {
     // Feedback may exit before it processes ownership evidence already read
     // by another control worker. Join all feedback workers, then collect it.
@@ -3748,14 +3762,13 @@ fn send_packets(
                                 .unwrap_or(0),
                         );
                     let deadline = final_drain_deadline(desired_until, started);
-                    while Instant::now() < deadline && !group_ownership_uncertain(members) {
+                    while Instant::now() < deadline {
                         if cancel.is_cancelled() && !cancel_at_entry {
                             break;
                         }
-                        if members
-                            .iter_mut()
-                            .any(|m| m.media.service_buffered(Instant::now()).is_err())
-                        {
+                        if !service_final_drain(members, |m| {
+                            m.media.service_buffered(Instant::now()).is_ok()
+                        }) {
                             break;
                         }
                         let now = Instant::now();
@@ -4531,8 +4544,7 @@ fn clock_may_resume(timer: &PtpMaster, members: &[Member], pending: bool) -> boo
             .iter()
             .filter(|m| m.compat.uses_ptp())
             .all(|m| timer.ready(m.peer.host))
-        && members.iter().all(|m| !m.ownership_uncertain)
-        && members.iter().all(|m| !m.health.ownership_uncertain())
+        && !group_ownership_uncertain(members)
 }
 /// Event-channel rebuild budget. Each attempt is a fresh TCP connection with the
 /// same key; audio is never touched.
@@ -4978,8 +4990,20 @@ mod tests {
         )
     }
     fn status_probe_server_fields(responses: Vec<Option<Value>>) -> (SocketAddr, JoinHandle<()>) {
+        let (address, worker, _) = counted_status_probe_server(responses);
+        (address, worker)
+    }
+    fn counted_status_probe_server(
+        responses: Vec<Option<Value>>,
+    ) -> (
+        SocketAddr,
+        JoinHandle<()>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        let requests = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = requests.clone();
         let worker = thread::spawn(move || {
             for status_flags in responses {
                 loop {
@@ -4992,6 +5016,7 @@ mod tests {
                         continue;
                     };
                     assert!(request.first.starts_with("GET /info"));
+                    count.fetch_add(1, Ordering::Relaxed);
                     let mut body = Dictionary::new();
                     if let Some(flags) = status_flags.clone() {
                         body.insert("statusFlags".into(), flags);
@@ -5013,7 +5038,7 @@ mod tests {
                 }
             }
         });
-        (address, worker)
+        (address, worker, requests)
     }
     // Exercises the production media loop and TEARDOWN against two localhost
     // RTSP/UDP peers, with a synthetic capture queue and no HAP/audio devices.
@@ -5538,6 +5563,105 @@ mod tests {
         assert!(hosts.iter().all(|host| timer.ready(*host)));
     }
     #[test]
+    fn a_recent_exchange_without_a_mapping_pauses_the_group_before_sync() {
+        verify_missing_receiver_mapping(false);
+    }
+
+    #[test]
+    fn losing_a_mapping_during_group_sync_starts_the_same_ownership_check() {
+        verify_missing_receiver_mapping(true);
+    }
+
+    fn verify_missing_receiver_mapping(during_sync: bool) {
+        let hosts = ["127.0.0.1".parse().unwrap(), "127.0.0.2".parse().unwrap()];
+        let timer = followed_test_clock(&hosts);
+        let (mut members, peers): (Vec<_>, Vec<_>) = hosts
+            .iter()
+            .map(|&host| {
+                let (mut member, receiver, server) = local_member();
+                member.peer.host = host;
+                member.compat = crate::profile::CompatProfile::derive(
+                    &dictionary(vec![]),
+                    &Profile {
+                        timing: Timing::Ptp,
+                        ..Default::default()
+                    },
+                    &[],
+                    44100,
+                    true,
+                )
+                .unwrap();
+                member
+                    .media
+                    .connect_audio(receiver.local_addr().unwrap())
+                    .unwrap();
+                (member, (receiver, server))
+            })
+            .unzip();
+        let cancel = Cancellation::default();
+        let events = std::sync::Mutex::new(Vec::new());
+        let jump = |host| {
+            timer.replay_exchange(host, 3, 11_000_000, Instant::now());
+            assert!(!timer.ready(host));
+        };
+        let result = send_packets(
+            &summary_options("", "native_stereo", 2000),
+            &cancel,
+            &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            crate::volume::Control::default(),
+            None,
+            &crate::standby::Control::default(),
+            &Clock::new(),
+            None,
+            &mut members,
+            Some(&timer),
+            &[],
+            None,
+            &|event| {
+                if event["event"] == "streaming" {
+                    replay_ready_clock(&timer, &hosts, 0, 1_000_000);
+                    // Only the first member has published a mapping it can freeze.
+                    timer.timeline(hosts[0], 1_000_000_000).unwrap();
+                    jump(hosts[0]);
+                    if !during_sync {
+                        jump(hosts[1]);
+                    }
+                } else if during_sync && event["code"] == "clock_frozen" {
+                    // The first sync has passed the group availability check.
+                    jump(hosts[1]);
+                } else if event["code"] == "recovery_original_fault" {
+                    cancel.cancel();
+                }
+                events.lock().unwrap().push(event);
+            },
+        );
+        assert!(matches!(result, Ok(StreamEnd::Finished)), "{result:?}");
+        assert!(cancel.is_cancelled());
+        let events = events.into_inner().unwrap();
+        assert_eq!(
+            events.iter().any(|e| e["code"] == "clock_frozen"),
+            during_sync
+        );
+        let loss = events
+            .iter()
+            .find(|e| e["code"] == "recovery_original_fault")
+            .unwrap();
+        assert_eq!(loss["fault_code"], "clock_lost");
+        assert_eq!(loss["host"], hosts[1].to_string());
+        for member in &members {
+            assert_eq!(member.media.metrics.packets_sent, 0);
+            assert_eq!(
+                member.health.take_preemption_signals(),
+                vec![preemption::Signal::ClockLost]
+            );
+        }
+        drop(members);
+        for (_receiver, server) in peers {
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn offset_jump_within_grace_keeps_media_and_does_not_probe_ownership() {
         let (mut member, receiver, server) = local_member();
         member.compat = crate::profile::CompatProfile::derive(
@@ -5911,6 +6035,10 @@ mod tests {
         );
         assert!(members[0].health.try_clear_ownership_uncertain());
         assert!(clock_may_resume(&timer, &members, true));
+        // RTSP has parsed the receiver's TEARDOWN but the feedback worker
+        // has not yet published the signal to Health.
+        members[0].receiver_ended.store(true, Ordering::Release);
+        assert!(!clock_may_resume(&timer, &members, true));
         drop(members);
         drop(receiver);
         server.join().unwrap();
@@ -5967,6 +6095,29 @@ mod tests {
     }
 
     #[test]
+    fn final_drain_stops_between_members_when_a_receiver_ends_the_session() {
+        let (first, _left, left_server) = local_member();
+        let (second, _right, right_server) = local_member();
+        let mut members = [first, second];
+        let mut serviced = 0;
+        assert!(service_final_drain(&mut members, |_| {
+            serviced += 1;
+            true
+        }));
+        assert_eq!(serviced, 2);
+        serviced = 0;
+        assert!(!service_final_drain(&mut members, |member| {
+            serviced += 1;
+            member.receiver_ended.store(true, Ordering::Release);
+            true
+        }));
+        assert_eq!(serviced, 1);
+        drop(members);
+        left_server.join().unwrap();
+        right_server.join().unwrap();
+    }
+
+    #[test]
     fn clock_failure_with_a_held_session_waits_for_timing_instead_of_yielding_ownership() {
         let (mut member, receiver, server) = local_member();
         member.compat = crate::profile::CompatProfile::derive(
@@ -6005,7 +6156,7 @@ mod tests {
             &Cancellation::default(),
             &std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0.0f32.to_bits())),
             crate::volume::Control::default(),
-            None,
+            Some(&crate::live::tests::source()),
             &crate::standby::Control::default(),
             &clock,
             None,
@@ -6020,6 +6171,7 @@ mod tests {
         assert!(!members[0].ownership_uncertain);
         assert!(!members[0].health.ownership_uncertain());
         let events = events.lock().unwrap();
+        assert!(!events.iter().any(|e| e["event"] == "timeline_drained"));
         assert!(
             events
                 .iter()
@@ -6637,11 +6789,12 @@ mod tests {
     #[test]
     fn an_unexpected_teardown_with_a_free_receiver_is_a_transport_fault() {
         // The control symptom only triggers a probe. The fake receiver's fresh
-        // `/info` connections say statusFlags=0, so the confirmed verdict is a
-        // reclaim on a different connection rather than a fault. Q34 only
+        // `/info` connections say statusFlags=0. The old connection is closed
+        // and a new attempt would need its own admission. Q34 only
         // consults statusFlags while the RTP side is unhealthy, so the poll
         // happens after the media-health window has expired.
-        let (probe_addr, probe_server) = status_probe_server_seq(vec![Some(0), Some(0)]);
+        let (probe_addr, probe_server, requests) =
+            counted_status_probe_server(vec![Some(Value::Integer(0u64.into())); 2]);
         let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (mut member, worker, methods) =
             local_member_with_health(receiver.local_addr().unwrap(), None, Health::default());
@@ -6669,9 +6822,28 @@ mod tests {
             let events = emitted.lock().unwrap();
             assert!(
                 !events.iter().any(|event| event["code"] == "preempted"),
-                "one probe is not enough to reclaim"
+                "one probe is not enough to confirm a free receiver"
             );
         }
+        // An intervening symptom belongs in the confirmation evidence without
+        // advancing the deadline or sending an extra request.
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        let before = emitted.lock().unwrap().len();
+        member
+            .health
+            .preemption_signal(preemption::Signal::ClockLost);
+        let (pending, _) = member.poll_preemption(
+            &Cancellation::default(),
+            now + Duration::from_millis(1),
+            &|json| seen.lock().unwrap().push(json),
+        );
+        assert!(matches!(pending, PreemptionPoll::Waiting));
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        assert_eq!(emitted.lock().unwrap().len(), before);
+        assert_eq!(
+            member.preemption.scheduled(),
+            Some(now + preemption::CONFIRM_DELAY)
+        );
         let (poll, _) = member.poll_preemption(
             &Cancellation::default(),
             now + preemption::CONFIRM_DELAY,
@@ -6690,15 +6862,19 @@ mod tests {
                 .unwrap()
                 .finish_session("rtsp://127.0.0.1/test")
                 .is_err(),
-            "a poisoned connection must never carry the reclaim's TEARDOWN"
+            "a poisoned connection must never carry another TEARDOWN"
         );
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
         {
             let events = emitted.lock().unwrap();
-            let evidence = events
+            let mut reports = events
                 .iter()
-                .find(|event| event["code"] == "preemption_evidence")
-                .expect("the control symptom must be logged as evidence");
-            assert_eq!(evidence["signals"][0], "unexpected_teardown");
+                .filter(|event| event["code"] == "preemption_evidence");
+            let evidence = reports.next().expect("the original control symptom");
+            assert_eq!(evidence["signals"], json!(["unexpected_teardown"]));
+            let confirmation = reports.next().expect("the intervening clock loss");
+            assert_eq!(confirmation["signals"], json!(["clock_lost"]));
+            assert!(reports.next().is_none());
             assert!(evidence["policy"].is_string());
             assert!(evidence["rtp_healthy"].is_boolean());
             assert!(evidence["packets_prepared"].is_number());
