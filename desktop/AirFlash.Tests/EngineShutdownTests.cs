@@ -72,10 +72,39 @@ public sealed class EngineShutdownTests
         await Hello(connection);
         await connection.SendAsync("shutdown", "start", null, CancellationToken.None);
         var pending = connection.SendAsync("shutdown", "set_now_playing", new { text = new string('x', 131072) }, CancellationToken.None);
-        await connection.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.False(pending.IsCompleted);
+        var queued = connection.SendAsync("shutdown", "set_volume", null, CancellationToken.None);
+        Assert.False(queued.IsCompleted);
+        var disposal = connection.DisposeAsync().AsTask();
+        Assert.Same(disposal, connection.DisposeAsync().AsTask());
+        await disposal.WaitAsync(TimeSpan.FromSeconds(4));
         var failure = await Record.ExceptionAsync(() => pending);
         Assert.True(failure is IOException or ObjectDisposedException, failure?.ToString());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => queued);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            connection.SendAsync("shutdown", "start", null, CancellationToken.None));
         Assert.Single(log, line => line.Contains("deadline exceeded"));
+    }
+    [Fact]
+    public async Task ShutdownRetainsExitedProcessUntilItsInputWriterSettles()
+    {
+        var log = new ConcurrentQueue<string>();
+        await using var connection = Open("[Environment]::Exit(0)", log);
+        await Hello(connection);
+        // Keep ownership past process exit, even when the OS completes pipe I/O immediately.
+        var writer = (SemaphoreSlim)typeof(ProcessEngineConnection).GetField("_writer",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(connection)!;
+        await writer.WaitAsync();
+        try
+        {
+            var failure = await Assert.ThrowsAsync<EngineShutdownException>(() =>
+                connection.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Same(connection, failure.Connection);
+            Assert.IsType<TimeoutException>(failure.InnerException);
+        }
+        finally { writer.Release(); }
+        await connection.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.Single(log, line => line.Contains("process-exit code=0"));
     }
     [Fact]
     public async Task AFailedEngineExitStillReleasesItsPipes()
