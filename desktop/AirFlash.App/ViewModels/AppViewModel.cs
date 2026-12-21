@@ -354,7 +354,12 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     private void UpdateDiscoveryDemand()
     {
         if (!_started || _closing || _resetting) return;
-        var requested = _panelVisible || _receiversPageVisible || _startupDiscovery || _snapshot.IsActive && _snapshot.Receiver?.IsSoftwareGroup == true;
+        var demand = (_panelVisible ? DiscoveryDemand.Panel : DiscoveryDemand.None)
+            | (_receiversPageVisible ? DiscoveryDemand.Receivers : DiscoveryDemand.None)
+            | (_startupDiscovery ? DiscoveryDemand.Startup : DiscoveryDemand.None)
+            | (_snapshot.IsActive && _snapshot.Receiver?.IsSoftwareGroup == true ? DiscoveryDemand.SoftwareStereo : DiscoveryDemand.None);
+        if (_discovery is IDiscoveryDiagnostics diagnostics) diagnostics.RecordDemand(demand);
+        var requested = demand != DiscoveryDemand.None;
         if (requested == _discoveryRequested) return;
         _discoveryRequested = requested;
         if (requested)
@@ -1045,7 +1050,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     /// <summary>Write the current engine's redacted diagnostic bundle into the log folder.</summary>
     public async Task<string> ExportDiagnosticsAsync()
     {
-        var bundle = await DiagnosticExport.ComposeAsync(AppPaths.DisplayVersion, EngineVersion, Session).ConfigureAwait(false);
+        var bundle = await DiagnosticExport.ComposeAsync(AppPaths.DisplayVersion, EngineVersion, Session, _discovery as IDiscoveryDiagnostics, default).ConfigureAwait(false);
         var path = DiagnosticExport.Write(AppPaths.LogDirectory, bundle);
         AppPaths.Log($"Diagnostics exported to {path}");
         return path;

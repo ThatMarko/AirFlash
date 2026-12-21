@@ -125,7 +125,7 @@ public static class ReceiverAggregator
             return leader with { Id = $"stereo:{group.Key}", Name = leader.GroupName.Length > 0 ? leader.GroupName : leader.Name, Members = members, Aliases = [] };
         })).OrderBy(r => r.Name, StringComparer.CurrentCultureIgnoreCase).ToArray();
     }
-    private static string Identity(ServiceRecord service)
+    internal static string Identity(ServiceRecord service)
     {
         if (service.Txt.TryGetValue("deviceid", out var id) && !string.IsNullOrWhiteSpace(id)) return id.Trim();
         var at = service.Instance.IndexOf('@');
