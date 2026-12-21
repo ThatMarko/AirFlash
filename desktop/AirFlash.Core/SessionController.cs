@@ -831,18 +831,22 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     private bool OwnsDiscoverySnapshot(SessionSnapshot expected) => !NeedsCleanup && expected.Generation == _generation && expected.Receiver?.Id == _receiver?.Id
         && _receiver is not null && _snapshot.State is not (PlaybackState.Idle or PlaybackState.Pairing);
+    private static JsonElement CurrentNegotiation(JsonElement item, Receiver attempt, Receiver? current)
+    {
+        if (current is null || ReferenceEquals(attempt, current)) return item;
+        var id = item.Text("receiver_id");
+        var old = attempt.Peers.FirstOrDefault(peer => peer.Id == id);
+        if (old is null) return item;
+        var matches = current.Peers.Where(p => p.Address == old.Address && p.Port == old.Port).Take(2).ToArray();
+        if (matches.Length != 1 || matches[0].Id == id) return item;
+        var fields = item.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone());
+        fields["receiver_id"] = JsonSerializer.SerializeToElement(matches[0].Id);
+        return JsonSerializer.SerializeToElement(fields);
+    }
     private void RemapReceiverIdentities(Receiver previous, Receiver receiver)
     {
-        var identities = previous.Peers.Select(old => (Old: old, Current: receiver.Peers.FirstOrDefault(p => p.Address == old.Address && p.Port == old.Port)))
-            .Where(p => p.Current is not null && p.Current.Id != p.Old.Id).ToDictionary(p => p.Old.Id, p => p.Current!.Id);
-        if (identities.Count > 0 && _diagnostics.Negotiated is { } negotiated)
-            _diagnostics = _diagnostics with { Negotiated = negotiated.Select(item =>
-            {
-                if (!identities.TryGetValue(item.Text("receiver_id"), out var id)) return item;
-                var fields = item.EnumerateObject().ToDictionary(p => p.Name, p => p.Value.Clone());
-                fields["receiver_id"] = JsonSerializer.SerializeToElement(id);
-                return JsonSerializer.SerializeToElement(fields);
-            }).ToArray() };
+        if (_diagnostics.Negotiated is { } negotiated)
+            _diagnostics = _diagnostics with { Negotiated = negotiated.Select(item => CurrentNegotiation(item, previous, receiver)).ToArray() };
 
         if (!previous.IsSoftwareGroup || !receiver.IsSoftwareGroup) return;
         foreach (var member in receiver.Peers)
@@ -1389,7 +1393,17 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         if (kind == "negotiated")
                         {
-                            lock (_sync) { if (epoch != _generation) continue; _diagnostics = _diagnostics with { Negotiated = (_diagnostics.Negotiated ?? []).Where(n => item.Text("receiver_id").Length > 0 ? n.Text("receiver_id") != item.Text("receiver_id") : n.Text("host") != item.Text("host")).Append(item.Clone()).ToArray() }; }
+                            lock (_sync)
+                            {
+                                if (epoch != _generation) continue;
+                                // The engine reports the ID sent at start. The UI
+                                // may already own another ID for that endpoint.
+                                var reported = CurrentNegotiation(item.Clone(), receiver, _receiver);
+                                var reportedId = reported.Text("receiver_id");
+                                var others = (_diagnostics.Negotiated ?? []).Where(n => reportedId.Length > 0
+                                    ? n.Text("receiver_id") != reportedId : n.Text("host") != reported.Text("host"));
+                                _diagnostics = _diagnostics with { Negotiated = others.Append(reported).ToArray() };
+                            }
                             // The handshake alone does not prove that the receiver can render
                             // the stream; this line records the codec, transport, timing and
                             // clock role needed to diagnose a silent session.

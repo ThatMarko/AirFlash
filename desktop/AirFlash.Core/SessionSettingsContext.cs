@@ -9,6 +9,12 @@ public sealed class SessionSettingsContext
     private readonly Dictionary<string, string> _migrations;
     private readonly HashSet<string> _clearedOptions;
     private readonly HashSet<string> _changedMemberships;
+    private bool PanelOnly { get; init; }
+    private bool ApplyPanelLatency { get; init; }
+
+    public static SessionSettingsContext ForPanel(IEnumerable<Receiver> catalog,
+        IReadOnlyDictionary<string, string> migrations, bool latencyEdited)
+        => new(catalog, migrations) { PanelOnly = true, ApplyPanelLatency = latencyEdited };
 
     public SessionSettingsContext(IEnumerable<Receiver> catalog, IReadOnlyDictionary<string, string> migrations,
         IEnumerable<string>? clearedOptions = null, IEnumerable<string>? changedMemberships = null)
@@ -34,6 +40,22 @@ public sealed class SessionSettingsContext
 
     internal AppSettings Project(AppSettings incoming, AppSettings owned, Receiver? receiver)
     {
+        if (PanelOnly && receiver is not null)
+        {
+            // The persisted draft can belong to an earlier Apply. A panel save
+            // only owns gain, confirmed volumes and an explicit latency choice.
+            var panel = owned.Clone();
+            panel.MasterVolume = incoming.MasterVolume;
+            if (ApplyPanelLatency)
+            {
+                panel.LatencyMode = incoming.LatencyMode;
+                panel.CustomBufferMs = incoming.CustomBufferMs;
+            }
+            foreach (var target in receiver.Members.Append(receiver))
+                if (VolumeId(target, incoming) is { } id && incoming.ReadOptions(id).LastVolume is > 0 and var volume)
+                    panel.Options(target.Id).LastVolume = volume;
+            return panel;
+        }
         var effective = incoming.Clone();
         if (receiver is null) return effective;
         foreach (var active in receiver.Peers.Concat(receiver.Members).Append(receiver).DistinctBy(item => item.Id))
