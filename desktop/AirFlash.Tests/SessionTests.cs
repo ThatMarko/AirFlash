@@ -801,6 +801,31 @@ public sealed class SessionTests
             line.Contains("airflash-engine.exe") && line.Contains("waiting_sync_pair"));
     }
 
+    [Theory]
+    [InlineData("auto", null, true)]
+    [InlineData("ptp", null, false)]
+    [InlineData("follow", null, true)]
+    [InlineData("auto", "AppleTV6,2", false)]
+    [InlineData("follow", "AppleTV6,2", true)]
+    public async Task SessionStartUsesTheResolvedModelAndHonorsExplicitTiming(string timing, string? preferredModel, bool followsClock)
+    {
+        var receiver = ReceiverClockRoleTests.MergedReceiver(preferredModel);
+        var connection = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(connection), new FakeAudio(), sessionRecords: _ => { });
+        var settings = Settings();
+        settings.MuteWhileStreaming = false;
+        settings.Options(receiver.Id).Timing = timing;
+
+        await controller.StartAsync(receiver, settings);
+        await connection.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        var start = Assert.Single(connection.Commands, command => command.Command == "start").Parameters;
+        var peer = Assert.Single(start.GetProperty("peers").EnumerateArray());
+        Assert.Equal(receiver.Id, peer.Text("receiver_id"));
+        var profile = peer.GetProperty("profile");
+        Assert.Equal(followsClock, profile.GetProperty("follow_receiver_clock").GetBoolean());
+        Assert.Equal(timing == "follow" ? "ptp" : timing, profile.Text("timing"));
+    }
+
     [Fact]
     public async Task NegotiatedReceiverProfileIsLoggedWithClockRole()
     {
