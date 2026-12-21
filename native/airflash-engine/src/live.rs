@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     fs::File,
     io::Write,
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -1223,10 +1224,12 @@ impl Pipeline {
         self.slow_chunks = 0;
         self.started = Instant::now();
     }
-    /// Direct path: copy the chunk and apply at most one clock correction. The
-    /// returned flag says whether every frame is still the untouched 16-bit
-    /// capture value, which is what lets the packetiser skip the dither.
-    fn direct_chunk(&mut self, input: &[Vec<f32>], correction: f64) -> (Vec<[f32; 2]>, bool) {
+    /// Copy the chunk and return the output range that still needs dither.
+    fn direct_chunk(
+        &mut self,
+        input: &[Vec<f32>],
+        correction: f64,
+    ) -> (Vec<[f32; 2]>, Range<usize>) {
         let frames = input[0].len();
         self.debt += correction * frames as f64;
         let direction = if self.debt >= 1.0 {
@@ -1246,11 +1249,19 @@ impl Pipeline {
             self.slips += 1;
         }
         let mut out = Vec::with_capacity(frames + 1);
-        match slip {
+        let interpolated = match slip {
             Some(slip) => apply_slip(input, frames, slip, &mut out),
-            None => out.extend((0..frames).map(|i| [input[0][i], input[1][i]])),
-        }
-        (out, self.source_is_pcm16 && slip.is_none())
+            None => {
+                out.extend((0..frames).map(|i| [input[0][i], input[1][i]]));
+                0..0
+            }
+        };
+        let dither = if self.source_is_pcm16 {
+            interpolated
+        } else {
+            0..out.len()
+        };
+        (out, dither)
     }
     /// Give up bit-exactness when the clocks differ too much to absorb with a
     /// slip every second: hand the stream to the resampler for the rest of the
@@ -1325,7 +1336,7 @@ impl Pipeline {
                     });
                 }
             } else {
-                let (frames, clean) = self.direct_chunk(&input, correction);
+                let (frames, dither) = self.direct_chunk(&input, correction);
                 let mut shared = state.lock().unwrap();
                 shared.metrics.bit_exact = true;
                 shared.metrics.slips = self.slips;
@@ -1333,6 +1344,7 @@ impl Pipeline {
                 shared.metrics.slip_interval_s = (self.slips > 0)
                     .then(|| self.started.elapsed().as_secs_f64() / self.slips as f64);
                 for (i, [left, right]) in frames.into_iter().enumerate() {
+                    let clean = !dither.contains(&i);
                     shared.push_frame(Frame {
                         left,
                         right,
@@ -1362,6 +1374,24 @@ fn place_slip(input: &[Vec<f32>], frames: usize, direction: i32) -> Option<Slip>
     if frames < SLIP_WINDOW + 4 {
         return None;
     }
+    let make_slip: fn(usize) -> Slip = if direction > 0 {
+        Slip::Insert
+    } else {
+        Slip::Delete
+    };
+    // Prefer exact stereo silence across the whole interpolation span,
+    // including the extra sample on the left and two on the right used by Hermite.
+    let mut zeros = 0;
+    for i in 0..frames {
+        if input[0][i] == 0.0 && input[1][i] == 0.0 {
+            zeros += 1;
+            if zeros == SLIP_WINDOW + 3 {
+                return Some(make_slip(i - SLIP_WINDOW - 1));
+            }
+        } else {
+            zeros = 0;
+        }
+    }
     let last = frames - SLIP_WINDOW - 2;
     let mut best = (f32::INFINITY, 1usize);
     for n in 1..=last {
@@ -1372,16 +1402,17 @@ fn place_slip(input: &[Vec<f32>], frames: usize, direction: i32) -> Option<Slip>
             best = (score, n);
         }
     }
-    Some(if direction > 0 {
-        Slip::Insert(best.1)
-    } else {
-        Slip::Delete(best.1)
-    })
+    Some(make_slip(best.1))
 }
 
 /// Copy `frames` stereo frames, inserting or deleting exactly one frame inside
-/// the window at `slip`. Everything outside the window is untouched.
-fn apply_slip(input: &[Vec<f32>], frames: usize, slip: Slip, out: &mut Vec<[f32; 2]>) {
+/// the window at `slip`. Return the output range at fractional sample positions.
+fn apply_slip(
+    input: &[Vec<f32>],
+    frames: usize,
+    slip: Slip,
+    out: &mut Vec<[f32; 2]>,
+) -> Range<usize> {
     let (start, produced) = match slip {
         Slip::Insert(start) => (start, SLIP_WINDOW + 1),
         Slip::Delete(start) => (start, SLIP_WINDOW - 1),
@@ -1394,6 +1425,8 @@ fn apply_slip(input: &[Vec<f32>], frames: usize, slip: Slip, out: &mut Vec<[f32;
         out.push(hermite(input, index, (position - whole) as f32));
     }
     out.extend((start + SLIP_WINDOW..frames).map(|i| [input[0][i], input[1][i]]));
+    // j == 0 has no fractional offset and reproduces the original sample.
+    start + 1..start + produced
 }
 
 /// Catmull-Rom interpolation; `frac == 0` returns `input[index]` exactly.
@@ -2773,8 +2806,11 @@ pub(crate) mod tests {
             "1:1 must not build a resampler"
         );
         let input = direct(441);
-        let (out, clean) = pipeline.direct_chunk(&input, 0.0);
-        assert!(clean, "an untouched chunk stays eligible for exact output");
+        let (out, dither) = pipeline.direct_chunk(&input, 0.0);
+        assert!(
+            dither.is_empty(),
+            "an untouched chunk stays eligible for exact output"
+        );
         assert_eq!(out, stereo(&input, 441));
     }
 
@@ -2883,8 +2919,9 @@ pub(crate) mod tests {
                 Slip::Insert(start) | Slip::Delete(start) => start,
             };
             let mut out = Vec::new();
-            apply_slip(&input, frames, slip, &mut out);
+            let interpolated = apply_slip(&input, frames, slip, &mut out);
             let produced = SLIP_WINDOW + usize::from(direction > 0) - usize::from(direction < 0);
+            assert_eq!(interpolated, start + 1..start + produced);
             assert_eq!(
                 out.len(),
                 (frames as i32 + direction) as usize,
@@ -2908,6 +2945,98 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_slip_preserves_isolated_transients_when_stereo_silence_is_available() {
+        for frames in [441, 480] {
+            let mut input = vec![vec![0.0; frames]; 2];
+            input[0][32] = 0.75;
+            input[1][80] = -0.5;
+            for direction in [-1, 1] {
+                let slip = place_slip(&input, frames, direction).unwrap();
+                let mut out = Vec::new();
+                let _ = apply_slip(&input, frames, slip, &mut out);
+                let mut expected = stereo(&input, frames);
+                expected.resize((frames as i32 + direction) as usize, [0.0; 2]);
+                assert_eq!(out, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_slip_keeps_pcm16_codes_outside_the_interpolation_window() {
+        for rate in [44_100, 48_000] {
+            for direction in [-1, 1] {
+                let source = source_with(rate, crate::equalizer::Settings::default());
+                let format = Format {
+                    tag: 1,
+                    channels: 2,
+                    bits: 16,
+                    rate,
+                };
+                let mut pipeline = Pipeline::new(rate, format, true).unwrap();
+                let input = direct(pipeline.chunk);
+                let frames = stereo(&input, pipeline.chunk);
+                let start = match place_slip(&input, pipeline.chunk, direction).unwrap() {
+                    Slip::Insert(i) | Slip::Delete(i) => i,
+                };
+                // Just below a slip. The queue depth determines the sign of the next correction.
+                pipeline.debt = 0.99 * f64::from(direction);
+                let warmup = if direction > 0 { 1 } else { 4 };
+                enqueue(&source, warmup * FRAMES, 0.0);
+                for &[left, right] in &frames {
+                    pipeline.push(0, left, right);
+                }
+                pipeline
+                    .pump(
+                        &source.state,
+                        &source.servo,
+                        &source.drift,
+                        &mut crate::servo::QueueRegulator::default(),
+                        &mut Instant::now(),
+                    )
+                    .unwrap();
+                assert_eq!(pipeline.slips, 1);
+                for _ in 0..warmup {
+                    source.packet(1.0).unwrap();
+                }
+                let changed = (SLIP_WINDOW as i32 + direction - 1) as usize;
+                let queued = source.state.lock().unwrap();
+                assert_eq!(queued.frames.iter().filter(|f| !f.clean).count(), changed);
+                drop(queued);
+                let mut bytes = source.packet(1.0).unwrap().0;
+                bytes.extend(source.packet(1.0).unwrap().0);
+                for (i, frame) in frames.iter().enumerate() {
+                    if (start + 1..start + SLIP_WINDOW).contains(&i) {
+                        continue;
+                    }
+                    let slot = if i <= start {
+                        i
+                    } else {
+                        (i as i32 + direction) as usize
+                    };
+                    for (channel, &sample) in frame.iter().enumerate() {
+                        let offset = slot * 4 + channel * 2;
+                        let code = crate::continuity::Quantizer::exact(sample);
+                        assert_eq!(bytes[offset..offset + 2], code.to_be_bytes(), "frame {i}");
+                    }
+                }
+                let mut float = Pipeline::new(
+                    rate,
+                    Format {
+                        tag: 3,
+                        bits: 32,
+                        ..format
+                    },
+                    true,
+                )
+                .unwrap();
+                float.debt = 0.99 * f64::from(direction);
+                let (samples, dither) = float.direct_chunk(&input, 0.0002 * f64::from(direction));
+                assert_eq!(dither, 0..samples.len());
+            }
+        }
+    }
+
+    #[test]
     fn the_direct_path_turns_twenty_ppm_into_about_one_slip_per_second() {
         let mut pipeline = Pipeline::new(
             44_100,
@@ -2924,9 +3053,9 @@ pub(crate) mod tests {
         let chunks = 1000; // ten seconds of 10 ms chunks
         let mut produced = 0;
         for _ in 0..chunks {
-            let (out, clean) = pipeline.direct_chunk(&input, 20e-6);
+            let (out, dither) = pipeline.direct_chunk(&input, 20e-6);
             produced += out.len();
-            assert_eq!(out.len(), if clean { 441 } else { 442 });
+            assert_eq!(out.len(), if dither.is_empty() { 441 } else { 442 });
             assert!(pipeline.debt.abs() < 1.0, "debt {}", pipeline.debt);
         }
         let slips = pipeline.slips;
