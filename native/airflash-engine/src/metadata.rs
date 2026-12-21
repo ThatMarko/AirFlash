@@ -271,12 +271,12 @@ impl Worker {
                                 continue;
                             }
                         };
-                        // Check again under the transaction lock so an in-flight
-                        // normal update cannot overwrite the experiment's tags.
+                        // The track or colour test may change while the shared
+                        // RTSP connection is busy with a different operation.
                         if done.is_cancelled() {
                             return;
                         }
-                        if glow.is_active() {
+                        if glow.is_active() || !control.is_current(sequence) {
                             break;
                         }
                         let current = timeline.current();
@@ -316,6 +316,9 @@ impl Worker {
                         }
                         if done.is_cancelled() {
                             return;
+                        }
+                        if glow.is_active() || !control.is_current(sequence) {
+                            break;
                         }
                         let tags = dmap_tags(&now);
                         let pending_art = artwork.as_ref().filter(|art| {
@@ -385,6 +388,12 @@ impl Worker {
                         }
                     }
 
+                    if glow.is_active() || !control.is_current(sequence) {
+                        // Some peers may already have the superseded tags. Bypass
+                        // the progress throttle even if the previous track returns.
+                        last = None;
+                        continue;
+                    }
                     let _ = tx.try_send(json!({
                         "event": "metadata_sent",
                         "title": now.title,
@@ -877,14 +886,11 @@ mod tests {
         receiver.write(response.as_bytes()).unwrap();
     }
 
-    #[test]
-    fn stopping_pending_progress_leaves_teardown_as_the_next_request() {
+    fn metadata_peer_with(control: Control) -> (Worker, Arc<Mutex<Connection>>, Connection) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let connection = connect(listener.local_addr().unwrap());
         let (socket, _) = listener.accept().unwrap();
-        let mut receiver = Connection::from_stream(socket, Cancellation::default()).unwrap();
-        let control = Control::default();
-        control.set(1, sample());
+        let receiver = Connection::from_stream(socket, Cancellation::default()).unwrap();
         let worker = Worker::start(
             peer(&connection),
             control,
@@ -892,6 +898,65 @@ mod tests {
             crate::sound_glow::Control::default(),
         )
         .unwrap();
+        (worker, connection, receiver)
+    }
+
+    fn expect_new_track(worker: &Worker, receiver: &mut Connection, next: &NowPlaying) {
+        let progress = read_request(receiver);
+        assert!(progress.body.starts_with(b"progress: "));
+        reply(receiver, &progress, "200 OK");
+        let tags = read_request(receiver);
+        assert_eq!(tags.body, dmap_tags(next));
+        reply(receiver, &tags, "200 OK");
+        let event = worker.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(event["title"], next.title);
+        assert_eq!(event["tags_updated"], true);
+    }
+
+    #[test]
+    fn clearing_during_progress_skips_unsent_tags_and_allows_a_new_track() {
+        let control = Control::default();
+        control.set(1, sample());
+        let (worker, _connection, mut receiver) = metadata_peer_with(control.clone());
+        let progress = read_request(&mut receiver);
+        assert!(progress.body.starts_with(b"progress: "));
+        // The worker is waiting on this exact response when the player closes.
+        control.set(2, NowPlaying::default());
+        reply(&mut receiver, &progress, "200 OK");
+        assert!(
+            receiver
+                .read_for(Duration::from_millis(250), None)
+                .unwrap()
+                .is_none(),
+            "the old track must not replace the receiver's display"
+        );
+        let mut next = sample();
+        next.title = "New track".into();
+        control.set(3, next.clone());
+        expect_new_track(&worker, &mut receiver, &next);
+    }
+
+    #[test]
+    fn replacing_a_track_during_tags_reports_only_the_current_track() {
+        let control = Control::default();
+        control.set(1, sample());
+        let (worker, _connection, mut receiver) = metadata_peer_with(control.clone());
+        let progress = read_request(&mut receiver);
+        reply(&mut receiver, &progress, "200 OK");
+        let tags = read_request(&mut receiver);
+        assert_eq!(tags.body, dmap_tags(&sample()));
+        let mut next = sample();
+        next.title = "New track".into();
+        control.set(2, next.clone());
+        reply(&mut receiver, &tags, "200 OK");
+        expect_new_track(&worker, &mut receiver, &next);
+    }
+
+    #[test]
+    fn stopping_pending_progress_leaves_teardown_as_the_next_request() {
+        let control = Control::default();
+        control.set(1, sample());
+        let (worker, connection, mut receiver) = metadata_peer_with(control);
         let progress = read_request(&mut receiver);
         assert!(progress.body.starts_with(b"progress: "));
         // Leave progress unanswered. Drop must interrupt its response wait and
