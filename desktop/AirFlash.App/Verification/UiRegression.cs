@@ -222,7 +222,8 @@ internal static class UiRegression
         await VerifyPromotionDuringPairAsync(checks, pairDuringSave: true);
         await VerifySystemVolumeAsync(checks);
         await VerifyReceiverVolumeIntentAsync(checks);
-        await VerifyGroupVolumeSyncAsync(checks);
+        await VerifyGroupVolumeSyncAsync(checks, muteFirst: false);
+        await VerifyGroupVolumeSyncAsync(checks, muteFirst: true);
         await RunAutoConnectIdentityRegressionAsync(checks);
         await RunDiscoveryDemandRegressionAsync(checks);
         await RunStereoIdentityRegressionAsync(checks, directory);
@@ -458,7 +459,7 @@ internal static class UiRegression
         finally { read.TrySetResult(null); }
     }
 
-    private static async Task VerifyGroupVolumeSyncAsync(List<string> checks)
+    private static async Task VerifyGroupVolumeSyncAsync(List<string> checks, bool muteFirst)
     {
         var store = new UiSmoke.MemoryStore();
         var settings = store.Load();
@@ -478,10 +479,23 @@ internal static class UiRegression
         Report(group.Members[0].Address);
         await Until(() => app.ReceiverVolume("a").Available);
         Check(reads == 0, "initial Windows volume waits for the second speaker to report", checks);
+        if (muteFirst)
+        {
+            await app.ToggleReceiverMuteAsync("a");
+            await Until(() => app.ReceiverVolume("a") is { Actual: 0, Status: "confirmed" });
+        }
         Report(group.Members[1].Address);
-        await Until(() => group.Members.All(m => app.ReceiverVolume(m.Id) is { Actual: 39, Status: "confirmed" }));
-        Check(reads == 1 && engine.Commands.Count(c => c.Text("command") == "set_device_volume") == 2,
-            "a single Windows volume read synchronizes both speakers", checks);
+        await Until(() => app.ReceiverVolume("b") is { Actual: 39, Status: "confirmed" }
+            && app.ReceiverVolume("a").Status == "confirmed");
+        Check(app.ReceiverVolume("a").Actual == (muteFirst ? 0 : 39)
+            && reads == 1 && engine.Commands.Count(c => c.Text("command") == "set_device_volume") == 2,
+            muteFirst ? "initial group sync preserves an explicit mute while waiting for the second speaker"
+                : "a single Windows volume read synchronizes both speakers", checks);
+        if (muteFirst)
+        {
+            audio.ChangeVolume(47);
+            await Until(() => group.Members.All(m => app.ReceiverVolume(m.Id) is { Actual: 47, Status: "confirmed" }));
+        }
     }
 
     private static async Task VerifySystemVolumeAsync(List<string> checks)

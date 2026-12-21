@@ -302,15 +302,20 @@ internal static class UiSessionLifecycle
             await fixture.App.PairAsync(selected, pin.RequestAsync).WaitAsync(Limit);
             await pin.Entered.Task.WaitAsync(Limit);
             var pairedOwner = fixture.App.Session.Capture().Owner;
+            fixture.App.MasterVolume = 37;
             gate.Release.TrySetResult();
             await Task.WhenAll(first, queued).WaitAsync(Limit);
-            Check(fixture.Store.Saved.ReadOptions(selected.Id).CustomBufferMs == 444 && !pin.Cancelled,
+            var saves = fixture.Store.SaveCalls;
+            await fixture.App.FlushVolumeAsync().WaitAsync(Limit);
+            Check(fixture.Store.Saved.ReadOptions(selected.Id).CustomBufferMs == 444 && !pin.Cancelled
+                && fixture.Store.Saved.MasterVolume == 37 && fixture.Store.SaveCalls == saves,
                 "an older queued Apply persists the draft while the newer Pair remains active", checks);
             pin.Release.TrySetResult("1234");
             await playback.StartSent.Task.WaitAsync(Limit);
             await StateAsync(fixture, PlaybackState.Streaming);
             var start = playback.Commands.Single(command => command.Name == "start").Parameters;
-            Check(fixture.App.Session.Capture().Owner == pairedOwner && start.Integer("latency_ms") == 333,
+            Check(fixture.App.Session.Capture().Owner == pairedOwner && start.Integer("latency_ms") == 333
+                && start.Number("gain") == .37,
                 "an Apply queued before Pair cannot rewrite the new pairing owner's playback settings", checks);
         }
         finally
