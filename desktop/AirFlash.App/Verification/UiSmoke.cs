@@ -1107,6 +1107,7 @@ internal static class UiSmoke
         public bool FailNextDispose;
         public bool PeriodicMetrics = true;
         public bool AutoReady = true;
+        public bool ReportInitialVolume = true;
         public bool SupportsAdaptiveLead;
         public Action<object>? EmitEvent;
         public TaskCompletionSource? VolumeConfirmationGate { get; set; }
@@ -1128,7 +1129,7 @@ internal static class UiSmoke
         private readonly Channel<JsonElement> _events = Channel.CreateUnbounded<JsonElement>();
         private CancellationTokenSource? _metrics;
         private string _host = "";
-        private readonly Dictionary<string, int> _volumes = [];
+        private readonly ConcurrentDictionary<string, int> _volumes = new();
         public Task SendAsync(string session, string command, object? parameters, CancellationToken cancellation)
             => SendCorrelatedAsync(Guid.NewGuid().ToString("N"), session, command, parameters, cancellation);
         public Task SendCorrelatedAsync(string requestId, string session, string command, object? parameters, CancellationToken cancellation)
@@ -1159,8 +1160,9 @@ internal static class UiSmoke
                     else Emit(session, new { @event = "streaming", session_epoch = 1 });
                 }
                 var hosts = data.Text("group_mode") is "software_stereo" or "multi_room" ? data.GetProperty("peers").EnumerateArray().Select(p => p.Text("host")).ToArray() : [_host];
-                foreach (var host in hosts)
-                    Emit(session, new { @event = "device_volume", host, volume = _volumes[host], sequence = 0, status = "confirmed", available = true });
+                if (factory.ReportInitialVolume)
+                    foreach (var host in hosts)
+                        Emit(session, new { @event = "device_volume", host, volume = _volumes[host], sequence = 0, status = "confirmed", available = true });
                 if (!factory.PeriodicMetrics) return Task.CompletedTask;
                 _metrics = new(); var token = _metrics.Token;
                 _ = Task.Run(async () => { try { while (!token.IsCancellationRequested) { Emit(session, new { @event = "capture_metrics", metrics = new { capture_to_send_p95_ms = 10.8, max_queue_age_ms = 11.8, underrun_packets = 0, dropped_frames = 0, input_rate = 48000 } }); Emit(session, new { @event = "transport_metrics", session_uptime_ms = 123456, sender_late_recoveries = 2, skipped_packets = 10, members = new[] { new { host = "192.0.2.1", media = new { packets_sent = 12000, media_send_errors = 1, sync_send_errors = 0, retransmit_requests = 6, retransmits_sent = 5, retransmit_missing = 0, retransmit_expired = 1, retransmit_queue_drops = 0, retransmit_send_errors = 0, receiver_latency_ms = 150, receiver_latency_estimated = true }, health = new { feedback_rtt_ms = 4.2, feedback_failures = 0, feedback_delayed = false } } } }); await Task.Delay(350, token); } } catch (OperationCanceledException) { } }, CancellationToken.None);

@@ -221,6 +221,8 @@ internal static class UiRegression
         await VerifyPromotionDuringPairAsync(checks, pairDuringSave: false);
         await VerifyPromotionDuringPairAsync(checks, pairDuringSave: true);
         await VerifySystemVolumeAsync(checks);
+        await VerifyReceiverVolumeIntentAsync(checks);
+        await VerifyGroupVolumeSyncAsync(checks);
         await RunAutoConnectIdentityRegressionAsync(checks);
         await RunDiscoveryDemandRegressionAsync(checks);
         await RunStereoIdentityRegressionAsync(checks, directory);
@@ -420,6 +422,68 @@ internal static class UiRegression
         }
         finally { await vm.ApplicationCompleted; window.Close(); }
     }
+    private static async Task VerifyReceiverVolumeIntentAsync(List<string> checks)
+    {
+        var store = new UiSmoke.MemoryStore();
+        var settings = store.Load();
+        settings.FollowSystemVolume = true;
+        store.Save(settings);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var read = new TaskCompletionSource<int?>();
+        var audio = new UiSmoke.MockAudio { ReadVolume = () => { entered.TrySetResult(); return read.Task; } };
+        var engine = new UiSmoke.MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, new UiSmoke.MockDiscovery(), new UiSmoke.MockAutostart(), audio,
+            engine, Application.Current.Dispatcher, isolatedVerification: true);
+        try
+        {
+            await app.Session.StartAsync(new Receiver("speaker", "Speaker", "192.0.2.10"), settings);
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await app.ToggleReceiverMuteAsync("speaker");
+            await Until(() => app.ReceiverVolume("speaker") is { Actual: 0, Status: "confirmed" });
+            read.SetResult(67);
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            Check(app.Session.Snapshot.DeviceVolume is { Actual: 0, Target: null },
+                "a delayed Windows read cannot unmute a receiver", checks);
+            audio.ChangeVolume(77);
+            // The notification is still in the dispatcher queue when the slider moves.
+            await app.SetReceiverVolumeAsync("speaker", 23);
+            await Until(() => app.ReceiverVolume("speaker") is { Actual: 23, Status: "confirmed" });
+            audio.ChangeVolume(42);
+            await Until(() => app.ReceiverVolume("speaker") is { Actual: 42, Status: "confirmed" });
+            var written = engine.Commands.Where(c => c.Text("command") == "set_device_volume")
+                .Select(c => c.GetProperty("params").Integer("volume")).ToArray();
+            Check(written.SequenceEqual(new long?[] { 0, 23, 42 }),
+                "manual volume supersedes queued Windows work and later Windows events still follow", checks);
+        }
+        finally { read.TrySetResult(null); }
+    }
+
+    private static async Task VerifyGroupVolumeSyncAsync(List<string> checks)
+    {
+        var store = new UiSmoke.MemoryStore();
+        var settings = store.Load();
+        settings.FollowSystemVolume = true;
+        settings.SoftwareGroups.Add(new() { Id = "software:pair", LeftId = "a", RightId = "b" });
+        store.Save(settings);
+        var group = SoftwareStereo.Resolve([new("a", "A", "192.0.2.10"), new("b", "B", "192.0.2.11")], settings).Single();
+        var reads = 0;
+        var audio = new UiSmoke.MockAudio { ReadVolume = () => { ++reads; return Task.FromResult<int?>(39); } };
+        var engine = new UiSmoke.MockFactory { PeriodicMetrics = false, ReportInitialVolume = false };
+        await using var app = new AppViewModel(store, new UiSmoke.MockDiscovery(), new UiSmoke.MockAutostart(), audio,
+            engine, Application.Current.Dispatcher, isolatedVerification: true);
+        await app.Session.StartAsync(group, settings);
+        await Until(() => app.Snapshot.State == PlaybackState.Streaming);
+        void Report(string host) => engine.EmitEvent!(new { @event = "device_volume", host, sequence = 0,
+            volume = 28, status = "confirmed", available = true });
+        Report(group.Members[0].Address);
+        await Until(() => app.ReceiverVolume("a").Available);
+        Check(reads == 0, "initial Windows volume waits for the second speaker to report", checks);
+        Report(group.Members[1].Address);
+        await Until(() => group.Members.All(m => app.ReceiverVolume(m.Id) is { Actual: 39, Status: "confirmed" }));
+        Check(reads == 1 && engine.Commands.Count(c => c.Text("command") == "set_device_volume") == 2,
+            "a single Windows volume read synchronizes both speakers", checks);
+    }
+
     private static async Task VerifySystemVolumeAsync(List<string> checks)
     {
         var store = new UiSmoke.MemoryStore();

@@ -973,11 +973,17 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (!volume.Available) return;
         if (volume.Display == 0)
         {
-            if (volume.LastNonZero is { } restore) await Session.SetDeviceVolumeAsync(id, restore);
+            if (volume.LastNonZero is { } restore) await SetReceiverVolumeAsync(id, restore);
         }
-        else await Session.SetDeviceVolumeAsync(id, 0);
+        else await SetReceiverVolumeAsync(id, 0);
     }
-    public Task SetReceiverVolumeAsync(string id, int value) => Session.SetDeviceVolumeAsync(id, value);
+    public Task SetReceiverVolumeAsync(string id, int value)
+    {
+        // Neither a previous Windows read nor a queued notification should
+        // undo a later slider move or unmute a receiver the user just muted.
+        DiscardPendingSystemVolume();
+        return Session.SetDeviceVolumeAsync(id, value);
+    }
     /// <summary>
     /// Remember the last confirmed device volume so the next session can restore
     /// it before streaming starts. Zero is the mute state, not a volume, and
@@ -1039,11 +1045,12 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     /// </summary>
     private void OnSystemVolumeChanged(int level)
     {
+        var revision = Interlocked.Increment(ref _systemVolumeRevision);
         var owner = Session.Capture().Owner;
         _dispatcher.BeginInvoke(() =>
         {
-            if (_closing || _resetting || !_settings.FollowSystemVolume || owner != Session.Capture().Owner) return;
-            ++_systemVolumeRevision;
+            if (_closing || _resetting || !_settings.FollowSystemVolume || owner != Session.Capture().Owner
+                || revision != Volatile.Read(ref _systemVolumeRevision)) return;
             _systemVolumeLevel = (owner, level);
             // Throttle bursts while the user is still turning the knob.
             if (!_systemVolumeTimer.IsEnabled) _systemVolumeTimer.Start();
@@ -1058,8 +1065,14 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     }
     private async Task SetFollowedVolumeAsync(string id, int level)
     {
-        try { await SetReceiverVolumeAsync(id, level); }
+        try { await Session.SetDeviceVolumeAsync(id, level); }
         catch (Exception error) { AppPaths.Log("System volume follow failed: " + error); }
+    }
+    private void DiscardPendingSystemVolume()
+    {
+        Interlocked.Increment(ref _systemVolumeRevision);
+        _systemVolumeLevel = null;
+        _systemVolumeTimer.Stop();
     }
     // A new session, or a setting that was just turned on, takes the current
     // Windows volume once the receiver accepts volume changes.
@@ -1068,21 +1081,19 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         if (!_settings.FollowSystemVolume || !SystemVolume.Ready(snapshot))
         {
             _systemVolumeOwner = null;
-            _systemVolumeLevel = null;
-            _systemVolumeTimer.Stop();
-            ++_systemVolumeRevision;
+            DiscardPendingSystemVolume();
             return;
         }
         if (_closing || _resetting || _systemVolume is null || _systemVolumeOwner == snapshot.Generation) return;
         _systemVolumeOwner = snapshot.Generation;
-        _ = ReadSystemVolumeAsync(snapshot.Generation, ++_systemVolumeRevision);
+        _ = ReadSystemVolumeAsync(snapshot.Generation, Interlocked.Increment(ref _systemVolumeRevision));
     }
     private async Task ReadSystemVolumeAsync(long owner, long revision)
     {
         try
         {
             if (await _systemVolume!.GetSystemVolumeAsync() is not { } level
-                || _closing || revision != _systemVolumeRevision) return;
+                || _closing || revision != Volatile.Read(ref _systemVolumeRevision)) return;
             _systemVolumeLevel = (owner, level);
             ApplySystemVolume();
         }

@@ -31,7 +31,8 @@ public static class SystemVolume
         if (snapshot.State is not (PlaybackState.Streaming or PlaybackState.Standby) || snapshot.Receiver is not { } receiver) return [];
         if (receiver.IsSoftwareGroup)
             return snapshot.MemberVolumes is { } members
-                ? members.Where(m => m.Value.Available && m.Value.Display != level).Select(m => m.Key).ToArray()
+                ? receiver.Members.Select(member => member.Id)
+                    .Where(id => members.TryGetValue(id, out var state) && state.Available && state.Display != level).ToArray()
                 : [];
         return snapshot.DeviceVolume is { Available: true } volume && volume.Display != level ? [receiver.Id] : [];
     }
@@ -45,7 +46,8 @@ public static class SystemVolume
     {
         if (snapshot.State is not (PlaybackState.Streaming or PlaybackState.Standby) || snapshot.Receiver is not { } receiver) return false;
         return receiver.IsSoftwareGroup
-            ? snapshot.MemberVolumes is { Count: > 0 } members && members.Values.All(v => v.Available)
+            ? receiver.Members.Length >= 2 && snapshot.MemberVolumes is { } members
+                && receiver.Members.All(member => members.TryGetValue(member.Id, out var state) && state.Available)
             : snapshot.DeviceVolume is { Available: true };
     }
 }

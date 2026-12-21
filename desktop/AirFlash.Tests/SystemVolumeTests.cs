@@ -39,19 +39,46 @@ public sealed class SystemVolumeTests
     [Fact]
     public void SoftwareGroupMembersAllFollowTheSameLevel()
     {
-        var group = new Receiver("software:x", "Pair", "") { IsSoftwareGroup = true };
+        var group = new Receiver("software:x", "Pair", "")
+        {
+            IsSoftwareGroup = true,
+            Members = [new("left", "Left", "192.0.2.1"), new("right", "Right", "192.0.2.2")]
+        };
         var members = new Dictionary<string, DeviceVolumeState>
         {
             ["left"] = Ready50,
-            ["right"] = new(Actual: 30, Available: true, Status: "confirmed"),
-            ["late"] = new()
+            ["retired"] = Ready50
         };
         var snapshot = new SessionSnapshot(PlaybackState.Streaming, group, MemberVolumes: members);
+        Assert.False(SystemVolume.Ready(snapshot));
+        Assert.Equal(new[] { "left" }, SystemVolume.Targets(snapshot, 30));
+        members["right"] = new();
+        Assert.False(SystemVolume.Ready(snapshot));
+        members["right"] = new(Actual: 30, Available: true, Status: "confirmed");
         Assert.Equal(new[] { "left" }, SystemVolume.Targets(snapshot, 30));
         Assert.Equal(new[] { "left", "right" }, SystemVolume.Targets(snapshot, 80).Order());
-        Assert.False(SystemVolume.Ready(snapshot));
-        members["late"] = Ready50;
         Assert.True(SystemVolume.Ready(snapshot));
+        Assert.False(SystemVolume.Ready(snapshot with { Receiver = group with { Members = [] } }));
+    }
+
+    [Fact]
+    public void MultiRoomUsesTheNativePairVolumeInsteadOfItsPhysicalChannels()
+    {
+        var pair = new Receiver("stereo:x", "Pair", "")
+        {
+            Members = [new("a", "Left", "192.0.2.1"), new("b", "Right", "192.0.2.2")]
+        };
+        var rooms = new Receiver("software:x", "Rooms", "")
+        {
+            IsSoftwareGroup = true, GroupMode = "multi_room",
+            Members = [pair, new("c", "Room", "192.0.2.3")]
+        };
+        var volumes = new Dictionary<string, DeviceVolumeState> { ["c"] = Ready50 };
+        var snapshot = new SessionSnapshot(PlaybackState.Standby, rooms, MemberVolumes: volumes);
+        Assert.False(SystemVolume.Ready(snapshot));
+        volumes[pair.Id] = Ready50;
+        Assert.True(SystemVolume.Ready(snapshot));
+        Assert.Equal(new[] { pair.Id, "c" }, SystemVolume.Targets(snapshot, 25));
     }
 
     [Fact]
