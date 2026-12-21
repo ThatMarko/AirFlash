@@ -1176,6 +1176,65 @@ public sealed class SessionTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SessionProjectionKeepsEditedMemberIdentityOnTheNextSettingsRestart(bool editDuringOpen)
+    {
+        var left = Pod();
+        var manual = Pod("manual-right") with { Address = "127.0.0.2", IsManual = true };
+        var discovered = manual with { Id = "discovered-right", IsManual = false };
+        var settings = Settings();
+        settings.ManualReceivers.Add(new(manual.Id, manual.Name, manual.Address, manual.Port));
+        settings.SoftwareGroups.Add(new() { Id = "software:fixture", LeftId = left.Id, RightId = manual.Id, SampleRate = "48000" });
+        var group = SoftwareStereo.Resolve([left, manual], settings).Single();
+        var first = new FakeConnection(); var second = new FakeConnection();
+        using var release = new ManualResetEventSlim();
+        var opening = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = new FakeFactory(first, second)
+        {
+            BeforeOpen = () =>
+            {
+                if (!editDuringOpen) return;
+                opening.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(5))) throw new TimeoutException();
+            }
+        };
+        await using var controller = new SessionController(factory, new FakeAudio(), timing: Fast, sessionRecords: _ => { });
+        var edited = settings.Clone();
+        edited.SoftwareGroups[0].RightId = discovered.Id;
+        var replacement = SoftwareStereo.Resolve([left, discovered], edited).Single();
+        await controller.StartAsync(group, settings);
+        try
+        {
+            if (editDuringOpen) await opening.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            else await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+            await controller.RefreshReceiverAsync(group, controller.Snapshot, new Dictionary<string, string>());
+            Assert.True(await controller.TryUpdateSettingsAsync(edited, controller.CaptureAutomaticRequest(),
+                new([replacement], new Dictionary<string, string>(), changedMemberships: [group.Id])));
+        }
+        finally { release.Set(); }
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Equal(1, factory.OpenCount);
+        Assert.Contains(controller.Snapshot.Receiver!.Members, m => m.Id == discovered.Id);
+        first.EmitData(new { @event = "device_volume", host = manual.Address, volume = 27, available = true, status = "confirmed", sequence = 0 });
+        await Until(() => controller.Snapshot.MemberVolumes?.Count > 0);
+        var volume = Assert.Single(controller.Snapshot.MemberVolumes!);
+        Assert.Equal(discovered.Id, volume.Key);
+        Assert.Equal(27, volume.Value.Actual);
+
+        var changed = edited.Clone();
+        changed.SoftwareGroups[0].SampleRate = "44100";
+        Assert.True(await controller.TryUpdateSettingsAsync(changed, controller.CaptureAutomaticRequest()));
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        Assert.Equal(2, factory.OpenCount);
+        var start = Assert.Single(second.Commands, c => c.Command == "start").Parameters;
+        var right = start.GetProperty("peers")[1];
+        Assert.Equal(discovered.Id, right.Text("receiver_id"));
+        Assert.Equal(discovered.Address, right.Text("host"));
+        Assert.Equal(discovered.Port, right.Integer("port"));
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task SessionProjectionAdoptsEditedRoomsOnlyOutsidePairing(bool pairing)
@@ -3426,7 +3485,13 @@ public sealed class SessionTests
     {
         private readonly ConcurrentQueue<FakeConnection> _processes = new(processes);
         public int OpenCount;
-        public IEngineConnection Open() { Interlocked.Increment(ref OpenCount); return _processes.TryDequeue(out var p) ? p : throw new IOException("unexpected engine spawn"); }
+        public Action? BeforeOpen { get; init; }
+        public IEngineConnection Open()
+        {
+            Interlocked.Increment(ref OpenCount);
+            BeforeOpen?.Invoke();
+            return _processes.TryDequeue(out var p) ? p : throw new IOException("unexpected engine spawn");
+        }
     }
     private sealed record EngineCommand(string Session, string CommandName, JsonElement Parameters) { public string Command => CommandName; }
     private sealed class FakeConnection(bool autoReady = true) : ICorrelatedEngineConnection
