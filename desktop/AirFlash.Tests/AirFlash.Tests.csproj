@@ -20,6 +20,7 @@
     <Compile Include="../AirFlash.App/Services/TrayRegistration.cs" Link="TrayRegistration.cs"/>
     <Compile Include="../AirFlash.App/Verification/DiscoveryCheck.cs" Link="DiscoveryCheck.cs"/>
     <Compile Include="../AirFlash.App/Services/WindowsDiscovery.cs" Link="WindowsDiscovery.cs"/>
+    <Compile Include="../AirFlash.App/Services/DiscoveryFailureAttribution.cs" Link="DiscoveryFailureAttribution.cs"/>
     <Compile Include="../AirFlash.App/Services/DnsServiceApi.cs" Link="DnsServiceApi.cs"/>
     <Compile Include="../AirFlash.App/Services/NativeDnsServiceApi.cs" Link="NativeDnsServiceApi.cs"/>
     <Compile Include="../AirFlash.App/Services/ResolveProcessDnsServiceApi.cs" Link="ResolveProcessDnsServiceApi.cs"/>
