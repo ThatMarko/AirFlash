@@ -218,6 +218,8 @@ internal static class UiRegression
         }
         finally { store.SaveGate?.TrySetResult(); audio.EnumerationGate?.TrySetResult(); await vm.ApplicationCompleted; window.Close(); }
         await RunIdentityRegressionAsync(checks, directory);
+        await VerifyPromotionDuringPairAsync(checks, pairDuringSave: false);
+        await VerifyPromotionDuringPairAsync(checks, pairDuringSave: true);
         await RunAutoConnectIdentityRegressionAsync(checks);
         await RunDiscoveryDemandRegressionAsync(checks);
         await RunStereoIdentityRegressionAsync(checks, directory);
@@ -414,6 +416,59 @@ internal static class UiRegression
         }
         finally { await vm.ApplicationCompleted; window.Close(); }
     }
+    private static async Task VerifyPromotionDuringPairAsync(List<string> checks, bool pairDuringSave)
+    {
+        var legacy = new Receiver("192.0.2.10:7000", "Speaker", "192.0.2.10");
+        var promoted = legacy with { Id = "aabbccddee01", DeviceId = "aabbccddee01" };
+        var store = new UiSmoke.MemoryStore();
+        var settings = store.Load();
+        settings.Options(legacy.Id).LatencyMode = "custom";
+        settings.Options(legacy.Id).CustomBufferMs = 333;
+        store.Save(settings);
+        var discovery = new UiSmoke.MockDiscovery { Items = [promoted] };
+        var engine = new UiSmoke.MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, discovery, new UiSmoke.MockAutostart(), new UiSmoke.MockAudio(),
+            engine, Application.Current.Dispatcher);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            if (pairDuringSave)
+            {
+                store.SaveEntered = entered;
+                store.SaveGate = release;
+                discovery.Publish();
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            await app.Session.PairAsync(legacy, settings, (_, _) => Task.FromResult<string?>(null));
+            await Until(() => engine.EmitEvent is not null);
+            if (!pairDuringSave) discovery.Publish();
+        }
+        finally { release.TrySetResult(); }
+        await Until(() => app.ReceiverMigrations.GetValueOrDefault(legacy.Id) == promoted.Id);
+        discovery.Items = [];
+        discovery.Publish();
+        await Until(() => !app.ReceiverMigrations.ContainsKey(legacy.Id));
+        engine.EmitEvent!(new { @event = "paired" });
+        await Until(() => app.Snapshot.State == PlaybackState.Streaming && app.Snapshot.DeviceVolume?.Status == "confirmed");
+        app.MasterVolume = 37;
+        await app.FlushVolumeAsync();
+        Check(!app.Settings.ReceiverAliases.ContainsKey(legacy.Id) && !app.Settings.Receivers.ContainsKey(legacy.Id)
+            && !store.Saved.Receivers.ContainsKey(legacy.Id) && store.Saved.ReadOptions(promoted.Id).CustomBufferMs == 333
+            && app.Session.Snapshot.Receiver?.Id == legacy.Id && app.Session.Snapshot.TargetLatency == 333 && engine.CreatedCount == 2,
+            pairDuringSave ? "Pair during promotion cannot recreate retired preferences after an empty scan"
+                : "volume confirmation after a pairing migration cannot recreate a retired endpoint or reset its latency", checks);
+        // A restart can reuse the transport that was paired, even with an empty catalog.
+        var previous = engine.EmitEvent;
+        await app.Session.StartAsync(legacy, settings);
+        await Until(() => engine.EmitEvent != previous && ReferenceEquals(app.Snapshot, app.Session.Snapshot)
+            && app.Snapshot.State == PlaybackState.Streaming && app.Snapshot.DeviceVolume?.Status == "confirmed");
+        await app.FlushVolumeAsync();
+        Check(!app.Settings.Receivers.ContainsKey(legacy.Id) && !store.Saved.Receivers.ContainsKey(legacy.Id)
+            && app.Session.Snapshot.TargetLatency == 333 && engine.CreatedCount == 3,
+            "restarting a retained transport preserves the migrated preferences", checks);
+    }
+
     private static async Task RunAutoConnectIdentityRegressionAsync(List<string> checks)
     {
         var store = new UiSmoke.MemoryStore();

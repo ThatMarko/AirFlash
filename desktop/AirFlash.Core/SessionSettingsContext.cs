@@ -20,11 +20,23 @@ public sealed class SessionSettingsContext
         _changedMemberships = (changedMemberships ?? []).ToHashSet(StringComparer.Ordinal);
     }
 
+    internal bool MembershipChanged(string id) => _changedMemberships.Contains(id);
+    internal Receiver? EditedGroup(string id) => _catalog.FirstOrDefault(r => r.IsSoftwareGroup && r.Id == id);
+
+    // Never recreate a retired options record from a volume confirmation.
+    // If the migration cannot be verified, leave both preferences untouched.
+    public string? VolumeId(Receiver active, AppSettings settings)
+    {
+        if (active.IsManual) return active.Id;
+        var target = _migrations.GetValueOrDefault(active.Id, ReceiverIdentity.Resolve(active.Id, settings.ReceiverAliases));
+        return target == active.Id || HasUniqueTransport(active, target) ? target : null;
+    }
+
     internal AppSettings Project(AppSettings incoming, AppSettings owned, Receiver? receiver)
     {
         var effective = incoming.Clone();
         if (receiver is null) return effective;
-        foreach (var active in receiver.Peers.Append(receiver).DistinctBy(item => item.Id))
+        foreach (var active in receiver.Peers.Concat(receiver.Members).Append(receiver).DistinctBy(item => item.Id))
         {
             var target = _migrations.GetValueOrDefault(active.Id, ReceiverIdentity.Resolve(active.Id, incoming.ReceiverAliases));
             var bound = target != active.Id && !active.IsManual && HasUniqueTransport(active, target);

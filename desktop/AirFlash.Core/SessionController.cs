@@ -854,44 +854,66 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
             }
             var old = _settings;
             if (_receiver is { IsSoftwareGroup: true } group && settings.SoftwareGroups.All(g => g.Id != group.Id))
-            {
-                await StopLockedAsync().ConfigureAwait(false);
-                lock (_sync)
-                {
-                    _receiver = null;
-                    if (!IsIntentCurrent(expected.AutomaticIntent)) { Publish(_generation, PlaybackState.Idle); return false; }
-                    _settings = settings.Clone(); Publish(_generation, PlaybackState.Idle);
-                }
-                return true;
-            }
+                return await StopGroupAsync().ConfigureAwait(false);
             var previous = _receiver;
             var next = previous;
+            var edited = false;
             if (previous is { IsSoftwareGroup: true } software)
             {
-                var catalog = software.Members.Concat(settings.ManualReceivers.Select(m => new Receiver(m.Id, m.Name, m.Host, m.Port) { IsManual = true }));
-                next = SoftwareStereo.Resolve(catalog, settings).First(g => g.Id == software.Id);
-                if (!next.Complete || !next.Online)
+                edited = context?.MembershipChanged(software.Id) == true;
+                if (edited)
                 {
-                    await StopLockedAsync().ConfigureAwait(false);
-                    lock (_sync)
-                    {
-                        _receiver = null;
-                        if (!IsIntentCurrent(expected.AutomaticIntent)) { Publish(_generation, PlaybackState.Idle); return false; }
-                        _settings = settings.Clone(); Publish(_generation, PlaybackState.Error, L.Get("Stereo groups require two distinct independent receivers."));
-                    }
-                    return true;
+                    // PairMembersAsync owns the original peer list. Never start
+                    // playback on a different set after those prompts finish.
+                    if (Snapshot.State == PlaybackState.Pairing)
+                        return await StopGroupAsync().ConfigureAwait(false);
+                    next = context!.EditedGroup(software.Id);
+                    if (next is not { Complete: true, Online: true })
+                        return await StopGroupAsync().ConfigureAwait(false);
+                }
+                else
+                {
+                    var catalog = software.Members.Concat(settings.ManualReceivers.Select(m => new Receiver(m.Id, m.Name, m.Host, m.Port) { IsManual = true }));
+                    next = SoftwareStereo.Resolve(catalog, settings).First(g => g.Id == software.Id);
+                    if (!next.Complete || !next.Online)
+                        return await StopGroupAsync(L.Get("Stereo groups require two distinct independent receivers.")).ConfigureAwait(false);
                 }
             }
             if (next is { } receiver && Snapshot.IsActive && Snapshot.State != PlaybackState.Pairing && ConnectionChanges(previous ?? receiver, old, receiver, settings) is { Length: > 0 } changes)
-                return await StartLockedAsync(RestartReceiver(receiver, settings), settings, null, "settings_change", changes, expectedIntent: expected.AutomaticIntent).ConfigureAwait(false);
-            lock (_sync) { _receiver = next; _settings = settings.Clone(); ++_equalizerSequence; }
-            await ApplyLocalMuteAsync().ConfigureAwait(false);
-            await SendGainAsync().ConfigureAwait(false);
-            await SendStandbyAsync().ConfigureAwait(false);
-            await SendEqualizerAsync().ConfigureAwait(false);
-            return true;
+                return await StartLockedAsync(edited ? receiver : RestartReceiver(receiver, settings), settings, null, "settings_change", changes,
+                    expectedIntent: expected.AutomaticIntent).ConfigureAwait(false);
+            else
+            {
+                lock (_sync)
+                {
+                    if (_admissionClosed || _automaticIntent != expected.AutomaticIntent) return false;
+                    if (edited) RemapReceiverIdentities(previous!, next!);
+                    _receiver = next; _settings = settings.Clone(); ++_equalizerSequence;
+                }
+                await ApplyLocalMuteAsync().ConfigureAwait(false);
+                await SendGainAsync().ConfigureAwait(false);
+                await SendStandbyAsync().ConfigureAwait(false);
+                await SendEqualizerAsync().ConfigureAwait(false);
+                if (edited) PublishCurrent(_generation);
+                return true;
+            }
         }
         finally { _serial.Release(); }
+
+        async Task<bool> StopGroupAsync(string? error = null)
+        {
+            await StopLockedAsync().ConfigureAwait(false);
+            bool current;
+            lock (_sync)
+            {
+                _receiver = null;
+                current = !_admissionClosed && _automaticIntent == expected.AutomaticIntent;
+                if (current) _settings = settings.Clone();
+                else error = null;
+            }
+            Publish(_generation, error is null ? PlaybackState.Idle : PlaybackState.Error, error ?? "");
+            return current;
+        }
     }
     public async Task UpdateReceiverAsync(Receiver receiver, AppSettings settings)
         => await TryUpdateReceiverAsync(receiver, settings, Capture()).ConfigureAwait(false);
@@ -1074,7 +1096,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     }
     // An identity migration can persist a panel edit before its normal flush.
     // Only forward the saved gain, never the catalog's transport settings.
-    public async Task<bool> ApplySavedMasterVolumeAsync(long expectedGeneration, int volume)
+    public Task<bool> ApplySavedMasterVolumeAsync(long expectedGeneration, int volume)
+        => ApplySavedMasterVolumeAsync(Capture() with { Owner = expectedGeneration }, volume);
+    public async Task<bool> ApplySavedMasterVolumeAsync(SessionCapture expected, int volume)
     {
         if (volume is < 0 or > 100) throw new ArgumentOutOfRangeException(nameof(volume));
         await _serial.WaitAsync().ConfigureAwait(false);
@@ -1082,7 +1106,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         {
             lock (_sync)
             {
-                if (_admissionClosed || _generation != expectedGeneration || _lifetime is not { IsCancellationRequested: false }
+                if (_admissionClosed || _generation != expected.Owner || _automaticIntent != expected.AutomaticIntent
+                    || _lifetime is not { IsCancellationRequested: false }
                     || NeedsCleanup) return false;
                 if (_settings.MasterVolume == volume) return true;
                 _settings.MasterVolume = volume;
