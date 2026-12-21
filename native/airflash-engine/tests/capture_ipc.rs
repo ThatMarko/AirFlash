@@ -47,6 +47,8 @@ fn capabilities_and_capture_validation_preserve_finite_probe_boundary() {
         "buffered_audio",
         "member_volume",
         "initial_volume",
+        "now_playing",
+        "now_playing_clear",
     ] {
         assert!(capabilities.contains(&json!(capability)));
     }

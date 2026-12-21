@@ -139,6 +139,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private bool _diagnosticStreaming;
     private DiagnosticCapture? _lastDiagnostic;
     private NowPlaying? _nowPlaying;
+    private readonly SemaphoreSlim _nowPlayingWriter = new(1, 1);
+    private long _nowPlayingSampledAt;
+    private bool _canClearNowPlaying, _nowPlayingMayBeSet;
     private readonly object _sync = new();
     private readonly SessionTiming _timing = timing ?? SessionTiming.Default;
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
@@ -779,25 +782,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         try { await connection.SendAsync(session, "set_gain", new { gain = Gain(_receiver) }, CancellationToken.None).ConfigureAwait(false); }
         catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException) { log?.Invoke(L.Format("Volume command deferred to the next session: {0}", error.Message)); }
     }
-    public void ClearNowPlaying()
-    {
-        lock (_sync) _nowPlaying = null;
-    }
+    public void ClearNowPlaying() => _ = PublishNowPlayingAsync(null);
 
     /// <summary>Forward Now Playing to the engine, which turns it into the
     /// receiver's `SET_PARAMETER` progress and DMAP tag payloads.</summary>
     public Task PublishNowPlayingAsync(NowPlaying? now, CancellationToken cancellation = default)
     {
-        if (now is null || now.IsEmpty)
-        {
-            ClearNowPlaying();
-            return Task.CompletedTask;
-        }
+        if (now?.IsEmpty == true) now = null;
         IEngineConnection? connection;
         string? session;
         lock (_sync)
         {
             _nowPlaying = now;
+            _nowPlayingSampledAt = _clock.GetTimestamp();
             connection = _connection;
             session = _sessionId;
         }
@@ -808,30 +805,55 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
     private async Task SendCurrentNowPlayingAsync(IEngineConnection connection, string session,
         NowPlaying? sample, CancellationToken cancellation)
     {
-        NowPlaying now;
+        CancellationToken lifetime;
         lock (_sync)
         {
-            if (!ReferenceEquals(connection, _connection) || session != _sessionId ||
-                _snapshot.State is not (PlaybackState.Streaming or PlaybackState.Standby) ||
-                _nowPlaying is not { } current || sample is not null && !ReferenceEquals(sample, current)) return;
-            now = current;
+            if (!ReferenceEquals(connection, _connection) || session != _sessionId || _lifetime is null) return;
+            lifetime = _lifetime.Token;
         }
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation, lifetime);
         try
         {
-            await connection.SendAsync(session, "set_now_playing", new
+            await _nowPlayingWriter.WaitAsync(timeout.Token).ConfigureAwait(false);
+            try
             {
-                title = now.Title, artist = now.Artist, album = now.Album, genre = now.Genre,
-                duration_ms = now.DurationMs, position_ms = now.PositionMs, playing = now.Playing
-            }, cancellation).ConfigureAwait(false);
-            if (now.ArtworkGeneration.HasValue)
-                await WriteSoundGlowAsync("player_artwork", true, now, cancellation).ConfigureAwait(false);
+                long sampledAt;
+                lock (_sync)
+                {
+                    if (!ReferenceEquals(connection, _connection) || session != _sessionId ||
+                        !ReferenceEquals(sample, _nowPlaying)) return;
+                    // The same engine can rebuild its transport while the UI says Connecting.
+                    // Older engines send a progress reset for an empty track.
+                    if (sample is null)
+                    {
+                        if (!_canClearNowPlaying || !_nowPlayingMayBeSet) return;
+                    }
+                    else
+                    {
+                        if (!_canClearNowPlaying && _snapshot.State is not (PlaybackState.Streaming or PlaybackState.Standby)) return;
+                        _nowPlayingMayBeSet = true;
+                    }
+                    sampledAt = _nowPlayingSampledAt;
+                }
+                timeout.CancelAfter(TimeSpan.FromSeconds(2));
+                await connection.SendAsync(session, "set_now_playing", new
+                {
+                    title = sample?.Title ?? "", artist = sample?.Artist ?? "", album = sample?.Album ?? "", genre = sample?.Genre ?? "",
+                    duration_ms = sample?.DurationMs ?? 0, position_ms = sample?.PositionAfter(_clock.GetElapsedTime(sampledAt)) ?? 0,
+                    playing = sample?.Playing ?? false
+                }, timeout.Token).ConfigureAwait(false);
+                if (sample is null)
+                    lock (_sync) { if (ReferenceEquals(connection, _connection) && session == _sessionId) _nowPlayingMayBeSet = false; }
+            }
+            finally { _nowPlayingWriter.Release(); }
+            if (sample?.ArtworkGeneration is not null)
+                await WriteSoundGlowAsync("player_artwork", true, sample, cancellation).ConfigureAwait(false);
         }
-        catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException)
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested || lifetime.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or ObjectDisposedException or InvalidOperationException or OperationCanceledException)
         {
             log?.Invoke(L.Format("Now Playing deferred to the next session: {0}", error.Message));
         }
-        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
-        catch (OperationCanceledException) { log?.Invoke("Player artwork update deferred."); }
     }
     public async Task<JsonElement?> DiagnosticSnapshotAsync(CancellationToken cancellation = default)
         => (await CaptureDiagnosticsAsync(cancellation).ConfigureAwait(false)).Summary;
@@ -1093,7 +1115,14 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         await connection.SendAsync(session, "start", startParameters, cancellation).ConfigureAwait(false);
                         lock (_sync) { if (epoch == _generation) _snapshot = _snapshot with { StreamRate = sampleRate }; }
-                        lock (_sync) { if (epoch == _generation && ReferenceEquals(_connection, connection)) _equalizerReady = true; }
+                        lock (_sync)
+                        {
+                            if (epoch == _generation && ReferenceEquals(_connection, connection))
+                            {
+                                _equalizerReady = true;
+                                _canClearNowPlaying = EngineHandshake.HasCapability(hello, "now_playing_clear");
+                            }
+                        }
                     }
                     finally { _equalizerWriter.Release(); }
                     await SendStandbyAsync().ConfigureAwait(false);
@@ -1207,7 +1236,9 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             await ApplyLocalMuteAsync().ConfigureAwait(false);
                             log?.Invoke($"Streaming started: {receiver.Id}; target latency {_adaptiveBase} ms; reconnect attempts {attempts}");
                             Publish(epoch, PlaybackState.Streaming);
-                            await SendCurrentNowPlayingAsync(connection, session, null, cancellation).ConfigureAwait(false);
+                            NowPlaying? replay;
+                            lock (_sync) replay = _nowPlaying;
+                            await SendCurrentNowPlayingAsync(connection, session, replay, cancellation).ConfigureAwait(false);
                         }
                         else if (kind == "standby")
                         {
@@ -1569,10 +1600,11 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         public NetworkFailure(string message) : base(message) { }
     }
     private static bool IsAuthenticationFailure(string message) => new[] { "pairing", "srp", "verification", "credentials", "signature", "identity", "authentication" }.Any(word => message.Contains(word, StringComparison.OrdinalIgnoreCase));
-    private void SetConnection(IEngineConnection connection, string session) { lock (_sync) { _connection = connection; _sessionId = session; _equalizerReady = false; _sentStandby = null; ResetSoundGlowConnection(); } }
-    private void ClearConnection(IEngineConnection connection) { lock (_sync) if (ReferenceEquals(_connection, connection)) { _connection = null; _sessionId = null; _equalizerReady = false; _sentStandby = null; ResetSoundGlowConnection(); } }
-    private void ResetSoundGlowConnection()
+    private void SetConnection(IEngineConnection connection, string session) { lock (_sync) { _connection = connection; _sessionId = session; _equalizerReady = false; _sentStandby = null; ResetMediaConnection(); } }
+    private void ClearConnection(IEngineConnection connection) { lock (_sync) if (ReferenceEquals(_connection, connection)) { _connection = null; _sessionId = null; _equalizerReady = false; _sentStandby = null; ResetMediaConnection(); } }
+    private void ResetMediaConnection()
     {
+        _canClearNowPlaying = _nowPlayingMayBeSet = false;
         _soundGlowSupported = _playerArtworkSupported = false;
         _lastArtwork = null;
         ++_artworkGeneration;
