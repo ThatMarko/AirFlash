@@ -459,6 +459,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         await MigrateMixedGroupsAsync(list);
         var currentSnapshot = Session.Snapshot;
         var discoverySession = currentSnapshot;
+        SessionController.AutomaticRequest? pendingLatency = null;
         var originalSettings = _settings.Clone();
         var reconciliation = ReceiverCatalog.Reconcile(list, _settings, currentSnapshot.Receiver?.Id);
         if (!SettingsMerge.Equal(_settings, reconciliation.Settings))
@@ -476,10 +477,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             var applyLatency = _panelLatencyOwner == owner.Generation;
             if (!_volumeDirty) _panelLatencyOwner = null;
             if (volumeWasDirty && !_volumeDirty && !_closing && !_resetting)
-                _savedGainPending = applyLatency
-                    ? !await Session.TryUpdateSettingsAsync(reconciliation.Settings, owner,
-                        SessionSettingsContext.ForPanel(reconciliation.Receivers, reconciliation.Migrations, true))
-                    : !await Session.TryApplySavedMasterVolumeAsync(owner, reconciliation.Settings.MasterVolume);
+            {
+                if (applyLatency) pendingLatency = owner;
+                else _savedGainPending = !await Session.TryApplySavedMasterVolumeAsync(owner, reconciliation.Settings.MasterVolume);
+            }
             Notify(nameof(Settings)); SettingsChanged?.Invoke();
             var migrated = reconciliation.Migrations.Where(p => p.Key != p.Value && (originalSettings.Receivers.ContainsKey(p.Key) || currentSnapshot.Receiver?.Id == p.Key)).ToArray();
             if (migrated.Length > 0) AppPaths.Log("Receiver identity migrated: " + System.Text.Json.JsonSerializer.Serialize(migrated));
@@ -532,6 +533,11 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             if (currentSnapshot.State != PlaybackState.Pairing && discovered.TryGetValue(id, out var next) && next.Complete)
                 await Session.RefreshReceiverAsync(next, discoverySession, ReceiverMigrations);
         }
+        // A latency restart advances the generation. Promote the active ID
+        // first, so the new worker starts with the canonical receiver.
+        if (pendingLatency is { } pending && !_volumeDirty && !_closing && !_resetting)
+            _savedGainPending = !await UpdateSavedSettingsAsync(reconciliation.Settings, pending,
+                SessionSettingsContext.ForPanel(list, ReceiverMigrations, true));
         ScheduleAutoConnect();
     }
     /// <summary>
@@ -924,6 +930,19 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     }
     private void VolumeChanged() { _editRevision++; _volumeDirty = true; _volumeTimer.Stop(); if (!_closing) _volumeTimer.Start(); }
     private bool _savedGainPending;
+    private async Task<bool> UpdateSavedSettingsAsync(AppSettings settings, SessionController.AutomaticRequest owner, SessionSettingsContext context)
+    {
+        if (!await Session.TryUpdateSettingsAsync(settings, owner, context)) return false;
+        // A new edit can arrive while the previous settings restart joins
+        // its worker. Follow that restart only while user intent is unchanged.
+        if (_panelLatencyOwner is { } edit && edit >= owner.Generation)
+        {
+            var current = Session.CaptureAutomaticRequest();
+            if (current.ExplicitIntent == owner.ExplicitIntent && current.Generation > edit && Session.Snapshot.IsActive)
+                _panelLatencyOwner = current.Generation;
+        }
+        return true;
+    }
     private void ScheduleVolumeRetry()
     {
         if (_closing || _resetting || (!_volumeDirty && (!_savedGainPending || Session.NeedsCleanup))) return;
@@ -952,10 +971,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             }
             // A retry only owns the saved gain. Replaying the whole draft could
             // overwrite a newer Pair, even when it kept the same generation.
-            if (!_closing)
+            if (!_closing && !_volumeDirty)
             {
                 var applied = savingPanelEdit
-                    ? await Session.TryUpdateSettingsAsync(current, owner, context)
+                    ? await UpdateSavedSettingsAsync(current, owner, context)
                     : await Session.TryApplySavedMasterVolumeAsync(owner, current.MasterVolume);
                 if (applied) _savedGainPending = false;
             }
@@ -1050,7 +1069,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
                     var context = new SessionSettingsContext(catalog, ReceiverMigrations,
                         baseline.Receivers.Keys.Except(draft.Receivers.Keys), changed.Select(group => group.Id));
                     var edited = changed.FirstOrDefault(group => group.Id == Session.Snapshot.Receiver?.Id);
-                    if (await Session.TryUpdateSettingsAsync(merged, owner, context))
+                    if (await UpdateSavedSettingsAsync(merged, owner, context))
                     {
                         _savedGainPending = false;
                         if (edited is not null && !catalog.Any(r => r.Id == edited.Id && r.Online && r.Complete))

@@ -18,7 +18,10 @@ internal static class UiAutomaticAdmission
             await VerifyAsync(change, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: false, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: true, checks);
-        await VerifyLatencyDuringDiscoverySaveAsync(checks);
+        await VerifyLatencyDuringDiscoverySaveAsync(checks, promoteActive: false);
+        await VerifyLatencyDuringDiscoverySaveAsync(checks, promoteActive: true);
+        await VerifySupersededLatencyAsync(checks, duringRestart: false);
+        await VerifySupersededLatencyAsync(checks, duringRestart: true);
         await VerifyDelayedSettingsAsync(checks, volumeOnly: true, replace: false);
         await VerifyDelayedSettingsAsync(checks, volumeOnly: true);
         await VerifyDelayedSettingsAsync(checks, volumeOnly: false);
@@ -106,9 +109,54 @@ internal static class UiAutomaticAdmission
             : "Quit preserves the pending save and Stop without admitting replacement playback");
     }
 
-    private static async Task VerifyLatencyDuringDiscoverySaveAsync(List<string> checks)
+    private static async Task VerifySupersededLatencyAsync(List<string> checks, bool duringRestart)
     {
         var active = new Receiver("active", "Active", "192.0.2.20");
+        var store = new MemoryStore();
+        var settings = store.Load();
+        settings.LatencyMode = "normal";
+        settings.Options(active.Id).LastVolume = 28;
+        store.Save(settings);
+        var engine = new MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, new MockDiscovery(), new MockAutostart(), new MockAudio(),
+            engine, Application.Current.Dispatcher);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var limit = TimeSpan.FromSeconds(5);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var updated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        app.Session.Changed += state =>
+        {
+            if (state.State != PlaybackState.Streaming) return;
+            if (state.TargetLatency == 120) updated.TrySetResult();
+            else started.TrySetResult();
+        };
+        await app.Session.StartAsync(active, settings);
+        await started.Task.WaitAsync(limit);
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+        if (duringRestart) { engine.StopEntered = entered; engine.StopGate = release; }
+        else { store.SaveEntered = entered; store.SaveGate = release; }
+        app.LatencyMode = "buffered";
+        var first = app.FlushVolumeAsync();
+        try
+        {
+            await entered.Task.WaitAsync(limit);
+            app.LatencyMode = "realtime";
+        }
+        finally { release.TrySetResult(); }
+        await first.WaitAsync(limit);
+        await app.FlushVolumeAsync().WaitAsync(limit);
+        await updated.Task.WaitAsync(limit);
+        if (engine.CreatedCount != (duringRestart ? 3 : 2) || store.Saved.LatencyMode != "realtime")
+            throw new InvalidOperationException("A second panel edit must reach playback without an obsolete restart.");
+        checks.Add(duringRestart ? "latency changes follow a pending settings restart"
+            : "a superseded panel save cannot restart playback");
+    }
+
+    private static async Task VerifyLatencyDuringDiscoverySaveAsync(List<string> checks, bool promoteActive)
+    {
+        var active = promoteActive ? new Receiver("192.0.2.10:7000", "Speaker", "192.0.2.10")
+            : new Receiver("active", "Active", "192.0.2.20");
         var promoted = new Receiver("aabbccddee01", "Other", "192.0.2.10") { DeviceId = "aabbccddee01" };
         var store = new MemoryStore();
         var settings = store.Load();
@@ -116,7 +164,7 @@ internal static class UiAutomaticAdmission
         settings.Options(active.Id).LastVolume = 28;
         settings.Options("192.0.2.10:7000").Hidden = true;
         store.Save(settings);
-        var discovery = new MockDiscovery { Items = [active, promoted] };
+        var discovery = new MockDiscovery { Items = promoteActive ? [promoted] : [active, promoted] };
         var engine = new MockFactory { PeriodicMetrics = false };
         await using var app = new AppViewModel(store, discovery, new MockAutostart(), new MockAudio(),
             engine, Application.Current.Dispatcher);
@@ -141,7 +189,10 @@ internal static class UiAutomaticAdmission
         if (engine.CreatedCount != 2 || store.Saves != 1 || !store.Saved.ReadOptions(promoted.Id).Hidden
             || store.Saved.LatencyMode != "buffered" || app.Session.Snapshot.TargetLatency != 500)
             throw new InvalidOperationException("Discovery must save and apply the pending latency change exactly once.");
-        checks.Add("an unrelated receiver promotion preserves the pending panel latency edit");
+        if (promoteActive && app.Session.Snapshot.Receiver?.Id != promoted.Id)
+            throw new InvalidOperationException("The latency restart must use the promoted identity.");
+        checks.Add(promoteActive ? "the panel restarts with the promoted receiver"
+            : "an unrelated receiver promotion preserves the pending panel latency edit");
     }
 
     private static async Task VerifyDelayedSettingsAsync(List<string> checks, bool volumeOnly, bool replace = true)
