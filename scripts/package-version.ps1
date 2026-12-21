@@ -12,9 +12,14 @@ function Assert-AirFlashNumericVersion {
 }
 
 function Get-AirFlashReleaseArtifactVersion {
-    param([string]$Version, [ValidateSet('stable','preview')][string]$ReleaseChannel = 'stable')
+    [CmdletBinding()]
+    param([string]$Version, [ValidateSet('stable','preview')][string]$ReleaseChannel = 'stable',
+        [string]$PreviewNumber = '1')
 
     Assert-AirFlashNumericVersion $Version
-    if ($ReleaseChannel -eq 'preview') { return "$Version-rc.1" }
+    if ($PreviewNumber -cnotmatch '\A[1-9][0-9]*\z' -or ($ReleaseChannel -ne 'preview' -and $PreviewNumber -ne '1')) {
+        throw 'PreviewNumber must be a canonical positive integer. Only previews can override the default.'
+    }
+    if ($ReleaseChannel -eq 'preview') { return "$Version-rc.$PreviewNumber" }
     return $Version
 }

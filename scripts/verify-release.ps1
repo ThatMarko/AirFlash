@@ -1,19 +1,25 @@
 param([Parameter(Mandatory)][string]$Version, [string]$Directory = 'dist',
-    [ValidateSet('stable','preview')][string]$ReleaseChannel = 'stable')
+    [ValidateSet('stable','preview')][string]$ReleaseChannel = 'stable',
+    [string]$PreviewNumber = '1')
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'package-version.ps1')
-$artifactVersion = Get-AirFlashReleaseArtifactVersion -Version $Version -ReleaseChannel $ReleaseChannel
+$artifactVersion = Get-AirFlashReleaseArtifactVersion -Version $Version -ReleaseChannel $ReleaseChannel -PreviewNumber $PreviewNumber
+$portablePreview = $ReleaseChannel -eq 'preview' -and $PreviewNumber -ne '1'
 $exe = Join-Path $Directory 'AirFlash.exe'
 $msi = Join-Path $Directory "AirFlash-$artifactVersion.msi"
 $info = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $exe))
 $actual = '{0}.{1}.{2}' -f $info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart
 if ($actual -ne $Version) { throw "EXE version mismatch: $actual" }
-$installer = New-Object -ComObject WindowsInstaller.Installer
-$db = $installer.OpenDatabase((Resolve-Path $msi).Path, 0)
-$view = $db.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'ProductVersion'")
-$view.Execute(); $record = $view.Fetch()
-if ($record.StringData(1) -ne $Version) { throw 'MSI version mismatch.' }
-$view.Close()
+$packages = @($exe)
+if (!$portablePreview) {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $db = $installer.OpenDatabase((Resolve-Path $msi).Path, 0)
+    $view = $db.OpenView("SELECT ``Value`` FROM ``Property`` WHERE ``Property`` = 'ProductVersion'")
+    $view.Execute(); $record = $view.Fetch()
+    if ($record.StringData(1) -ne $Version) { throw 'MSI version mismatch.' }
+    $view.Close()
+    $packages += $msi
+}
 
 function Invoke-AirFlashReleaseDiagnostic {
     param(
@@ -68,6 +74,7 @@ $output = Join-Path $Directory 'self-check.json'
 $result = Invoke-AirFlashReleaseDiagnostic -Executable (Resolve-Path $exe).Path -Mode '--self-check' -OutputPath $output `
     -TimeoutMessage 'Application self-check timed out.' -FailureMessage 'Application self-check failed.'
 if (-not $result.ok -or $result.version -ne $Version) { throw 'Self-check version mismatch.' }
+if ($portablePreview -and $result.display_version -cne $artifactVersion) { throw 'Preview label mismatch.' }
 Remove-Item -LiteralPath $output
 $output = Join-Path $Directory 'compat-check.json'
 $result = Invoke-AirFlashReleaseDiagnostic -Executable (Resolve-Path $exe).Path -Mode '--compat-check' -OutputPath $output `
@@ -85,5 +92,5 @@ $null = Invoke-AirFlashReleaseDiagnostic -Executable (Resolve-Path $exe).Path -M
     -TimeoutMessage 'Early diagnostic failure opened a blocking dialog or failed to exit.' `
     -FailureMessage 'Unexpected early diagnostic failure exit: {0}' -ExpectedExitCode 1 -NoReport
 Remove-Item -LiteralPath $invalidOutput
-$hashes = foreach ($file in @($exe,$msi)) { '{0}  {1}' -f (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant(),(Split-Path $file -Leaf) }
+$hashes = foreach ($file in $packages) { '{0}  {1}' -f (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant(),(Split-Path $file -Leaf) }
 $hashes | Set-Content (Join-Path $Directory 'SHA256SUMS.txt') -Encoding ascii

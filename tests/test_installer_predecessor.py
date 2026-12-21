@@ -144,7 +144,8 @@ def test_selects_only_latest_strictly_lower_stable_version(current, releases, ex
             [
                 release("v00.3.0-rc.1", prerelease=True),
                 release("v0.3.0-rc.01", prerelease=True),
-                release("v0.3.0-rc.2", prerelease=True),
+                release("v0.3.0-rc.0", prerelease=True),
+                release("v0.3.0-rc.２", prerelease=True),
                 release("v0.3.0-rc.1.0", prerelease=True),
                 release("v0.3.0", prerelease=True),
                 release("v0.3.0-RC.1", prerelease=True),
@@ -171,10 +172,32 @@ def test_selects_only_latest_strictly_lower_stable_version(current, releases, ex
             [release("v0.3.0-rc.1", prerelease=True, extra={"ignored": 1})],
             "v0.3.0-rc.1",
         ),
+        (
+            "0.7.4",
+            [
+                release("v0.7.3-rc.2", prerelease=True),
+                release("v0.7.3-rc.10", prerelease=True),
+                release("v0.7.4-rc.1", prerelease=True),
+                release("v0.7.3-rc.11", prerelease=True, draft=True),
+            ],
+            "v0.7.3-rc.10",
+        ),
+        ("0.7.4", [release("v0.7.3-rc.2", prerelease=True)] * 2, None),
+        ("0.7.4", [release("v0.7.4-rc.1", prerelease=True)], None),
+        (
+            "0.7.5",
+            [
+                release("v0.7.4-rc.2", prerelease=True, assets=[{"name": "AirFlash.exe"}]),
+                release(
+                    "v0.7.4-rc.1", prerelease=True, assets=[{"name": "AirFlash-0.7.4-rc.1.msi"}]
+                ),
+            ],
+            "v0.7.4-rc.1",
+        ),
         ("0.3.1", [], None),
     ],
 )
-def test_selects_only_latest_strictly_lower_preview_rc1(current, releases, expected):
+def test_selects_only_latest_strictly_lower_preview(current, releases, expected):
     result = subprocess.run(
         [
             PWSH,

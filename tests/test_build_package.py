@@ -139,6 +139,7 @@ try {
             }
             $consumer = & {
                 param($Version, $ReleaseChannel, $Directory, $Assignments)
+                $PreviewNumber = '1'
                 foreach ($assignment in $Assignments) {
                     . ([ScriptBlock]::Create($assignment.Extent.Text))
                 }

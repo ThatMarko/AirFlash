@@ -30,15 +30,27 @@ function Select-AirFlashPreviewPredecessor {
         if ($null -eq $tagProperty -or $tagProperty.Value -isnot [string]) { continue }
         if ($null -eq $draftProperty -or $draftProperty.Value -isnot [bool] -or $draftProperty.Value) { continue }
         if ($null -eq $previewProperty -or $previewProperty.Value -isnot [bool] -or -not $previewProperty.Value) { continue }
-        $match = [regex]::Match($tagProperty.Value, '\Av((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))-rc\.1\z')
+        # A portable-only preview cannot exercise an MSI upgrade. Older fixtures
+        # and minimal API records may have no asset inventory.
+        $assets = $release.PSObject.Properties['assets']
+        if ($null -ne $assets) {
+            $installers = @($assets.Value | Where-Object {
+                $null -ne $_ -and $_.PSObject.Properties['name'] -and $_.name -is [string] -and $_.name -clike 'AirFlash*.msi'
+            })
+            if ($installers.Count -ne 1) { continue }
+        }
+        $match = [regex]::Match($tagProperty.Value, '\Av((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))-rc\.([1-9][0-9]*)\z')
         if (-not $match.Success) { continue }
         [Version]$version = $null
         if ([Version]::TryParse($match.Groups[1].Value, [ref]$version) -and $version -lt $CurrentVersion) {
-            [pscustomobject]@{ Release = $release; Version = $version }
+            [pscustomobject]@{ Release = $release; Version = $version; Sequence = [bigint]$match.Groups[2].Value }
         }
     }
-    $selected = $candidates | Sort-Object Version -Descending | Select-Object -First 1
-    if ($null -ne $selected) { $selected.Release }
+    # MSI only compares the numeric triple. Never upgrade within the same triple.
+    $top = @($candidates | Sort-Object Version, Sequence -Descending | Select-Object -First 2)
+    if ($top.Count -eq 1 -or ($top.Count -eq 2 -and $top[0].Release.tag_name -cne $top[1].Release.tag_name)) {
+        $top[0].Release
+    }
 }
 
 # Resolve only synthetic upgrade fixtures; never relax the package's downgrade rules.
