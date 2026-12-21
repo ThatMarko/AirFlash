@@ -18,6 +18,9 @@ internal static class UiAutomaticAdmission
             await VerifyAsync(change, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: false, checks);
         await VerifyStopAndApplyAsync(stopDuringSave: true, checks);
+        await VerifyDelayedSettingsAsync(checks, volumeOnly: true, replace: false);
+        await VerifyDelayedSettingsAsync(checks, volumeOnly: true);
+        await VerifyDelayedSettingsAsync(checks, volumeOnly: false);
         await VerifyQuitAsync(switching: false, checks);
         await VerifyQuitAsync(switching: false, checks, queued: true);
         await VerifyQuitAsync(switching: true, checks);
@@ -100,6 +103,58 @@ internal static class UiAutomaticAdmission
             throw new InvalidOperationException("Playback was readmitted during Quit.");
         checks.Add(queued ? "Quit preserves Apply queued behind a volume save without restarting playback"
             : "Quit preserves the pending save and Stop without admitting replacement playback");
+    }
+
+    private static async Task VerifyDelayedSettingsAsync(List<string> checks, bool volumeOnly, bool replace = true)
+    {
+        var store = new MemoryStore();
+        var receiver = new Receiver("same-id", "Speaker", "192.0.2.12");
+        var initial = store.Load();
+        initial.Options(receiver.Id).LastVolume = 28;
+        store.Save(initial);
+        var engine = new MockFactory { PeriodicMetrics = false };
+        await using var app = new AppViewModel(store, new MockDiscovery(), new MockAutostart(), new MockAudio(),
+            engine, Application.Current.Dispatcher);
+        var started = Signal();
+        app.Session.Changed += state => { if (state.State == PlaybackState.Streaming) started.TrySetResult(); };
+        await app.Session.StartAsync(receiver, app.Settings.Clone());
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var entered = store.SaveEntered = Signal();
+        var release = store.SaveGate = Signal();
+        var baseline = app.Settings.Clone();
+        var draft = baseline.Clone();
+        draft.MasterVolume = 37;
+        if (volumeOnly) app.MasterVolume = 37;
+        Task save = volumeOnly ? app.FlushVolumeAsync() : app.ApplyAsync(baseline, draft);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (!replace) app.Session.InvalidateAutomaticRequests();
+            else
+            {
+                started = Signal();
+                var replacement = baseline.Clone();
+                replacement.Options(receiver.Id).LatencyMode = "custom";
+                replacement.Options(receiver.Id).CustomBufferMs = 333;
+                await app.Session.StartAsync(receiver with { Port = 7010 }, replacement);
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+        finally { release.TrySetResult(); }
+        await save.WaitAsync(TimeSpan.FromSeconds(5));
+        bool Gained() => engine.Commands.Any(command => command.Text("command") == "set_gain"
+            && command.GetProperty("params").Number("gain") == .37);
+        if (store.Saves != 1 || store.Saved.MasterVolume != 37 || Gained())
+            throw new InvalidOperationException("The delayed save sent a stale gain or lost the saved preference.");
+        if (volumeOnly)
+        {
+            await app.FlushVolumeAsync();
+            if (store.Saves != 1 || !Gained())
+                throw new InvalidOperationException("A current retry must apply the saved gain without saving twice.");
+        }
+        if (replace && (engine.CreatedCount != 2 || app.Session.Snapshot.Receiver?.Port != 7010 || app.Session.Snapshot.TargetLatency != 333))
+            throw new InvalidOperationException("A delayed settings save replaced a newer same-ID session.");
+        checks.Add(volumeOnly ? "a fresh gain update consumes a deferred save once" : "Apply preserves a newer same-ID session");
     }
 
     private static async Task VerifyStopAndApplyAsync(bool stopDuringSave, List<string> checks)
