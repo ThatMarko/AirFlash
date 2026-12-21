@@ -1218,7 +1218,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             {
                 using (UiPerformance.Measure("apply.session"))
                 {
-                    if (!_closing && Session.IsIntentCurrent(owner.AutomaticIntent))
+                    if (!_closing && explicitIntent == owner.AutomaticIntent && Session.IsIntentCurrent(explicitIntent))
                     {
                         var changedMemberships = baseline.SoftwareGroups.Select(group => group.Id)
                             .Except(draft.SoftwareGroups.Select(group => group.Id))

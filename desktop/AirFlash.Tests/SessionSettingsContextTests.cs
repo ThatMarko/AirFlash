@@ -534,6 +534,7 @@ public sealed class SessionSettingsContextTests
         await SnapshotAsync(controller, snapshot => snapshot.State == PlaybackState.Streaming);
         Assert.Equal(2, factory.OpenCount);
         var right = Start(second).GetProperty("peers")[1];
+        Assert.Equal(discovered.Id, right.Text("receiver_id"));
         Assert.Equal(discovered.Address, right.Text("host"));
         Assert.Equal(discovered.Port, right.Integer("port"));
         Assert.Contains(controller.Snapshot.Receiver!.Members, m => m.Id == discovered.Id && !m.IsManual);

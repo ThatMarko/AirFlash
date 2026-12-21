@@ -30,6 +30,7 @@ internal static class UiSessionLifecycle
         await EndpointObservationAcrossPairAsync(checks, observationFinishesAfterPair: false);
         await EndpointObservationAcrossPairAsync(checks, observationFinishesAfterPair: true);
         await EndpointObservationAcrossApplyAsync(checks);
+        await QueuedApplyPreservesNewerPairAsync(checks);
         await IdentitySettingsContinuationAsync(checks, false);
         await IdentitySettingsContinuationAsync(checks, true);
         await LatencyHintUsesPanelDraftAsync(checks);
@@ -273,6 +274,50 @@ internal static class UiSessionLifecycle
             lookup.Release.TrySetResult();
             pin.Release.TrySetResult(null);
             await observation.WaitAsync(Limit);
+        }
+    }
+
+    private static async Task QueuedApplyPreservesNewerPairAsync(List<string> checks)
+    {
+        var selected = Pod("selected");
+        var settings = Settings();
+        settings.Options(selected.Id).LatencyMode = "custom";
+        settings.Options(selected.Id).CustomBufferMs = 333;
+        await using var fixture = await Fixture.CreateAsync(settings, [selected]);
+        var pairing = new ScriptedConnection(false) { CompletePair = true };
+        var playback = new ScriptedConnection();
+        fixture.Engine.Enqueue(pairing);
+        fixture.Engine.Enqueue(playback);
+        var pin = new PendingPin();
+        var baseline = fixture.App.Settings.Clone();
+        var draft = baseline.Clone();
+        draft.Options(selected.Id).CustomBufferMs = 444;
+        var gate = fixture.Store.Hold();
+        var first = fixture.App.ApplyAsync(baseline, baseline.Clone());
+        Task? queued = null;
+        try
+        {
+            await gate.Entered.Task.WaitAsync(Limit);
+            queued = fixture.App.ApplyAsync(baseline, draft);
+            await fixture.App.PairAsync(selected, pin.RequestAsync).WaitAsync(Limit);
+            await pin.Entered.Task.WaitAsync(Limit);
+            var pairedOwner = fixture.App.Session.Capture().Owner;
+            gate.Release.TrySetResult();
+            await Task.WhenAll(first, queued).WaitAsync(Limit);
+            Check(fixture.Store.Saved.ReadOptions(selected.Id).CustomBufferMs == 444 && !pin.Cancelled,
+                "an older queued Apply persists the draft while the newer Pair remains active", checks);
+            pin.Release.TrySetResult("1234");
+            await playback.StartSent.Task.WaitAsync(Limit);
+            await StateAsync(fixture, PlaybackState.Streaming);
+            var start = playback.Commands.Single(command => command.Name == "start").Parameters;
+            Check(fixture.App.Session.Capture().Owner == pairedOwner && start.Integer("latency_ms") == 333,
+                "an Apply queued before Pair cannot rewrite the new pairing owner's playback settings", checks);
+        }
+        finally
+        {
+            gate.Release.TrySetResult();
+            pin.Release.TrySetResult(null);
+            await Task.WhenAll(first, queued ?? Task.CompletedTask).WaitAsync(Limit);
         }
     }
 
