@@ -230,20 +230,13 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         _discovery.SetInterface(_settings.DiscoveryInterfaceId);
         Session = new(factory, audio, AppPaths.Log);
         Session.Changed += SessionChanged;
-        // A receiver's own buttons arrive as transport commands; forward them to the
-        // media keys so the app that is playing reacts, without touching the stream.
+        // Forward the receiver's buttons to the Windows player that owns playback.
         _nowPlayingStop = new();
         var nowPlayingSource = new AirFlash.App.Metadata.SmtcNowPlayingSource(AppPaths.Log, () => Session.PlayerArtworkGeneration);
-        Session.RemoteCommandReceived += command =>
-        {
-            if (command.Name is "play" or "pause")
-            {
-                _ = nowPlayingSource.ExecuteAsync(command, _nowPlayingStop.Token);
-                return;
-            }
-            if (command.VirtualKey is not { } key) return;
-            _dispatcher.BeginInvoke(() => AirFlash.App.Input.MediaKeys.Press(key, AppPaths.Log));
-        };
+        AirFlash.App.Input.RemoteCommandRouting.Connect(Session, () => !_closing && !_resetting,
+            action => _dispatcher.BeginInvoke(action),
+            key => AirFlash.App.Input.MediaKeys.Press(key, AppPaths.Log),
+            (command, current) => _ = nowPlayingSource.ExecuteAsync(command, current, _nowPlayingStop.Token));
         // Now Playing is polled from SMTC and pushed only when it actually changed;
         // the engine turns it into the receiver's SET_PARAMETER payloads.
         NowPlaying = new NowPlayingPump(nowPlayingSource, log: AppPaths.Log);

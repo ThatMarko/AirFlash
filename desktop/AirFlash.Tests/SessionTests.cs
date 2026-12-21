@@ -771,6 +771,84 @@ public sealed class SessionTests
     }
 
     [Fact]
+    public async Task RemoteCommandsQueuedBeforeStopCannotReachThePlayer()
+    {
+        var process = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(process), new FakeAudio(), sessionRecords: _ => { });
+        var jobs = Channel.CreateUnbounded<Action>();
+        var delivered = new List<int>();
+        AirFlash.App.Input.RemoteCommandRouting.Connect(controller, () => true,
+            action => jobs.Writer.TryWrite(action), delivered.Add, (_, _) => { });
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        process.EmitData(new { @event = "remote_command", commands = new[] { "next" } });
+        var pending = await jobs.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+        var stop = controller.StopAsync();
+        pending();
+        await stop;
+        Assert.Empty(delivered);
+    }
+
+    [Theory]
+    [InlineData("standby")]
+    [InlineData("reconnect")]
+    [InlineData("intent")]
+    [InlineData("epoch")]
+    [InlineData("shutdown")]
+    [InlineData("same transport")]
+    public async Task RemoteCommandsBelongToTheTransportThatReportedThem(string change)
+    {
+        var first = new FakeConnection { SupportsAdaptiveLead = change != "standby" };
+        var second = new FakeConnection();
+        await using var controller = new SessionController(new FakeFactory(first, second), new FakeAudio(),
+            timing: SessionTiming.Default with { Retry = TimeSpan.Zero }, sessionRecords: _ => { });
+        var jobs = Channel.CreateUnbounded<Action>();
+        var delivered = new List<string>();
+        var enabled = true;
+        var observed = new ConcurrentQueue<string>();
+        controller.RemoteCommandReceived += command => observed.Enqueue(command.Name);
+        AirFlash.App.Input.RemoteCommandRouting.Connect(controller, () => enabled,
+            action => jobs.Writer.TryWrite(action), key => delivered.Add($"key {key:X}"),
+            (command, current) => jobs.Writer.TryWrite(() => { if (current()) delivered.Add(command.Name); }));
+        async Task<Action> Capture(FakeConnection process)
+        {
+            process.EmitData(new { @event = "remote_command", commands = new[] { "next", "pause" } });
+            var key = await jobs.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+            var media = await jobs.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(3));
+            return () => { key(); media(); };
+        }
+
+        await controller.StartAsync(Pod(), Settings());
+        await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+        var previous = await Capture(first);
+        switch (change)
+        {
+            case "standby":
+                first.Emit("standby"); first.Emit("resuming"); first.Emit("streaming");
+                break;
+            case "reconnect":
+                first.EmitData(new { @event = "error", code = "timeline_expired", retryable = true });
+                await second.Started.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                await Until(() => controller.Snapshot.State == PlaybackState.Streaming);
+                break;
+            case "intent": controller.InvalidateAutomaticRequests(); break;
+            case "epoch": first.EmitData(new { @event = "transport_metrics", session_epoch = 2 }); break;
+            case "same transport": first.Emit("streaming"); break;
+        }
+        // The fresh callbacks prove the event loop has finished processing the transition.
+        var current = await Capture(change == "reconnect" ? second : first);
+        enabled = change != "shutdown";
+        previous();
+        if (change == "same transport") Assert.Equal(["key B0", "pause"], delivered);
+        else Assert.Empty(delivered);
+        delivered.Clear();
+        enabled = true;
+        current();
+        Assert.Equal(["key B0", "pause"], delivered);
+        Assert.Equal(["next", "pause", "next", "pause"], observed);
+    }
+
+    [Fact]
     public async Task ClockStartupFailureRetainsPerPeerDiagnosticsAndEnginePathInLog()
     {
         var process = new FakeConnection(autoReady: false);
