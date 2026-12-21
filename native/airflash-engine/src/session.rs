@@ -2939,7 +2939,7 @@ fn group_ownership_uncertain(members: &[Member]) -> bool {
 }
 
 // A control worker can observe a TEARDOWN while another member drains.
-// Recheck the whole group's ownership before each buffered write.
+// Recheck the whole group's ownership before servicing each member's buffer.
 fn service_final_drain(
     members: &mut [Member],
     mut service: impl FnMut(&mut Member) -> bool,
