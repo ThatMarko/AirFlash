@@ -1004,16 +1004,18 @@ pub struct MediaSchedule {
     pub recoveries: u64,
     pub skipped_packets: u64,
     pub max_lateness_us: u128,
-    /// Extra playout lead accumulated by re-anchoring. The sync anchor must be
-    /// shifted by the same amount, so `seq → rtptime → networkTime` stays linear.
+    /// Recent re-anchor time that may still be recovered from surplus audio.
     pub shift: Duration,
+    /// Elapsed time already incorporated into both pacing and the sync mapping.
+    /// The start instant still measures uptime from the actual session start.
+    settled_shift: Duration,
     /// Receiver buffering requested by the adaptive controller. Unlike recovery
     /// shift, this never delays capture consumption or the send cadence.
     pub playout_lead: Duration,
     /// Re-anchors are bounded so a permanently stalled sender still expires.
     pub reanchored: u64,
     pub reanchor_shift_us: i64,
-    reanchors: VecDeque<Instant>,
+    reanchors: VecDeque<(Instant, u64)>,
     next_relax: Option<Instant>,
     rate: u32,
 }
@@ -1035,6 +1037,7 @@ impl MediaSchedule {
             skipped_packets: 0,
             max_lateness_us: 0,
             shift: Duration::ZERO,
+            settled_shift: Duration::ZERO,
             playout_lead: Duration::ZERO,
             reanchored: 0,
             reanchor_shift_us: 0,
@@ -1048,13 +1051,14 @@ impl MediaSchedule {
     }
     pub fn deadline(&self) -> Instant {
         self.start
+            + self.settled_shift
             + self.shift
             + Duration::from_nanos(self.frames * 1_000_000_000 / self.rate as u64)
     }
     /// The sync anchor moves with the timeline: callers add this to the session's
     /// base network time before publishing `networkTime`.
     pub fn anchor_shift_ns(&self) -> u64 {
-        (self.shift + self.playout_lead).as_nanos() as u64
+        (self.settled_shift + self.shift + self.playout_lead).as_nanos() as u64
     }
     /// The media clock and retransmit expiry use this deadline; pacing uses
     /// `deadline()` instead. Moving both would leave receiver headroom unchanged.
@@ -1132,7 +1136,7 @@ impl MediaSchedule {
         while self
             .reanchors
             .front()
-            .is_some_and(|at| now.saturating_duration_since(*at) >= REANCHOR_WINDOW)
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= REANCHOR_WINDOW)
         {
             self.reanchors.pop_front();
         }
@@ -1153,8 +1157,24 @@ impl MediaSchedule {
         self.shift += apply;
         self.reanchored += 1;
         self.reanchor_shift_us = apply.as_micros() as i64;
-        self.reanchors.push_back(now);
+        self.reanchors.push_back((now, self.frames));
         Some(apply)
+    }
+    /// Once a full recovery window has played without another re-anchor, a
+    /// live source lacking surplus cannot catch up without losing more audio.
+    /// Settle the old phase without changing any send, sync or retry deadline.
+    /// A stalled thread cannot age out its budget by wall time alone.
+    pub(crate) fn settle_live_shift(&mut self, now: Instant, late: Duration) {
+        let Some(&(at, frames)) = self.reanchors.back() else {
+            return;
+        };
+        if late < self.frame_duration()
+            && now.saturating_duration_since(at) >= REANCHOR_WINDOW
+            && self.frames.saturating_sub(frames)
+                >= REANCHOR_WINDOW.as_secs() * u64::from(self.rate)
+        {
+            self.settled_shift += std::mem::take(&mut self.shift);
+        }
     }
     /// Slew the extra lead back to zero one frame per second whenever the sender
     /// is comfortably on time, so a re-anchor does not raise latency forever.
@@ -1642,21 +1662,19 @@ mod schedule_tests {
         let start = Instant::now();
         let mut s = MediaSchedule::new(start, 44_100);
         // Walk the window forward so the count budget never trips.
-        let mut now = start;
-        let mut applied = false;
-        for _ in 0..40 {
-            now += REANCHOR_WINDOW;
-            let late_by = 400; // fewer than MAX_SHIFT ms per step
-            match s.reanchor(now + Duration::from_millis(late_by)) {
-                Some(_) => applied = true,
-                None => {
-                    assert!(s.shift <= MAX_SHIFT);
-                    return;
-                }
+        for _ in 0..4 {
+            s.reanchor(s.deadline() + Duration::from_millis(400))
+                .unwrap();
+            while s.deadline() < s.reanchors.back().unwrap().0 + REANCHOR_WINDOW {
+                s.sent();
             }
         }
-        assert!(applied);
-        panic!("lead must never grow without a ceiling");
+        assert!(s.shift < MAX_SHIFT);
+        assert!(
+            s.reanchor(s.deadline() + Duration::from_millis(400))
+                .is_none()
+        );
+        assert_eq!(s.reanchored, 4);
     }
     #[test]
     fn operator_lead_changes_move_the_anchor_and_stay_bounded() {
