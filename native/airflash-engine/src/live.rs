@@ -3540,6 +3540,133 @@ pub(crate) mod tests {
         assert_eq!(produced, 441 * chunks + slips as usize);
     }
 
+    #[test]
+    fn float_48k_to_44100_keeps_stereo_continuous_and_accounts_for_gaps() {
+        let source = source_with(44_100, crate::equalizer::Settings::default());
+        let format = Format {
+            tag: 3,
+            channels: 2,
+            bits: 32,
+            rate: 48_000,
+        };
+        let mut pipeline = Pipeline::new(44_100, format, true).unwrap();
+        source
+            .state
+            .lock()
+            .unwrap()
+            .metrics
+            .set_input(format, &pipeline, 1);
+        let mut regulator = crate::servo::QueueRegulator::default();
+        let mut last_tick = Instant::now();
+        let mut index = 0u64;
+        // Count time on a synthetic capture clock. No device, sleep or timer drives a pull.
+        let mut feed_tone = |count: usize| {
+            for _ in 0..count {
+                let phase = index as f64 * std::f64::consts::TAU * 440.0 / 48_000.0;
+                let left = phase.sin() as f32 * 0.25;
+                pipeline.push(index * 1_000_000_000 / 48_000, left, -left);
+                index += 1;
+            }
+            pipeline
+                .pump(
+                    &source.state,
+                    &source.servo,
+                    &source.drift,
+                    &mut regulator,
+                    &mut last_tick,
+                )
+                .unwrap();
+            assert!(pipeline.applied_correction_ppm.abs() <= 500.0);
+        };
+
+        // The sender starts after the queue has filled, then consumes one packet
+        // every 352 output frames while 480 input frames arrive every 10 ms.
+        let _interval = source.playback_interval();
+        feed_tone(8 * 480);
+        let (first, _) = source.first_live_packet(1.0, 80_000_000).unwrap();
+        assert_eq!(source.depth().0, queue_target(&source) - FRAMES);
+        let setup = source.metrics().dropped_frames;
+        assert!(setup > 0);
+        let mut previous = i32::from(i16::from_be_bytes(
+            first[first.len() - 4..first.len() - 2].try_into().unwrap(),
+        ));
+        let mut crossings = 0;
+        let mut peak = 0;
+        for slot in 1..=250 {
+            if slot * FRAMES / 441 != (slot - 1) * FRAMES / 441 {
+                feed_tone(480);
+            }
+            let (pcm, _) = source.packet(1.0).unwrap();
+            assert_eq!(pcm.len(), FRAMES * 4);
+            for frame in pcm.chunks_exact(4) {
+                let left = i32::from(i16::from_be_bytes([frame[0], frame[1]]));
+                let right = i32::from(i16::from_be_bytes([frame[2], frame[3]]));
+                assert!((left + right).abs() <= 3);
+                // A quarter-scale 440 Hz sine advances at most 514 PCM codes
+                // per output frame. Allow for clock correction and TPDF dither.
+                assert!((left - previous).abs() <= 525);
+                crossings += i32::from(previous <= 0 && left > 0);
+                peak = peak.max(left.abs());
+                previous = left;
+            }
+        }
+        assert!((876..=880).contains(&crossings));
+        assert!((8100..=8300).contains(&peak));
+        let steady = source.capture_metrics_report();
+        assert!(!steady.metrics.bit_exact);
+        assert_eq!(steady.metrics.input_rate, 48_000);
+        assert_eq!(steady.metrics.dropped_frames, setup);
+        assert_eq!(steady.playback_dropped_frames, 0);
+        assert_eq!(steady.padding.padded_frames, 0);
+
+        // A half-block stays upstream of the resampler during a pause. Only
+        // missing output frames count as padding, even on a partial pull.
+        let available = source.depth().0;
+        feed_tone(240);
+        assert_eq!(source.depth().0, available);
+        let pulls = available.div_ceil(FRAMES) + 1;
+        for _ in 0..pulls {
+            source.packet(1.0).unwrap();
+        }
+        let paused = source.capture_metrics_report();
+        assert_eq!(
+            paused.padding.padded_frames,
+            (pulls * FRAMES - available) as u64
+        );
+        assert_eq!(paused.padding.fully_padded_packets, 1);
+        feed_tone(240);
+        assert!(source.packet(1.0).unwrap().1.is_some());
+        assert_eq!(
+            source.capture_metrics_report().padding.padded_frames,
+            paused.padding.padded_frames
+        );
+
+        // Stalling the sender now overflows a live queue. Stale recovery must
+        // account for the additional trimmed frames exactly once.
+        feed_tone(8 * 480);
+        let stalled = source.capture_metrics_report();
+        assert!(stalled.playback_dropped_frames > 0);
+        let before = source.depth().0;
+        source.discard_stale();
+        let retained = source.depth().0;
+        assert!(retained <= queue_target(&source));
+        let recovered = source.capture_metrics_report();
+        assert_eq!(
+            recovered.playback_dropped_frames,
+            stalled.playback_dropped_frames + (before - retained) as u64
+        );
+        assert_eq!(
+            recovered.metrics.dropped_frames,
+            setup + recovered.playback_dropped_frames
+        );
+        feed_tone(480);
+        assert!(source.packet(1.0).unwrap().1.is_some());
+        assert_eq!(
+            source.capture_metrics_report().padding.padded_frames,
+            paused.padding.padded_frames
+        );
+    }
+
     /// Peak gain of the production resampler at one frequency, measured after the
     /// filter state has settled.
     fn resampled_gain(frequency: f64, in_rate: u32, out_rate: u32) -> f64 {
