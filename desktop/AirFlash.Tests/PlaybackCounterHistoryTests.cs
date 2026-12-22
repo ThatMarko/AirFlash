@@ -63,13 +63,23 @@ public sealed class PlaybackCounterHistoryTests
         Assert.Null(history.ObserveTransport(Receipt, Report(null)));
         var diagnostics = new PlaybackDiagnostics
         {
-            Capture = capture, WarningHistory = [new("clock_frozen", "synthetic-private-host", "clock", "") { ReceivedAt = Receipt }]
+            Capture = capture, StreamRate = 44100,
+            WarningHistory = [new("clock_frozen", "synthetic-private-host", "clock", "") { ReceivedAt = Receipt }],
+            ClockStatus = JsonSerializer.SerializeToElement(new { members = new[] { new
+            {
+                round_trip_ns = 500000, packets = new { last_rejection = "offset_jump", last_round_trip_ns = -700000 }
+            } } })
         };
         var json = DiagnosticExport.Compose("test", "test", null, entries, null, diagnostics);
         Assert.DoesNotContain("synthetic-private", json);
         using var doc = JsonDocument.Parse(json);
         var playback = doc.RootElement.GetProperty("playback_diagnostics");
         var exported = playback.GetProperty("capture");
+        Assert.Equal(44100, playback.Integer("stream_rate"));
+        var clock = playback.GetProperty("clock_status").GetProperty("members")[0];
+        Assert.Equal(500000, clock.Integer("round_trip_ns"));
+        Assert.Equal(-700000, clock.GetProperty("packets").Integer("last_rejected_round_trip_ns"));
+        Assert.Equal(-700000, clock.GetProperty("packets").Integer("last_round_trip_ns"));
         Assert.True(exported.Boolean("resampled"));
         Assert.Equal(70000, exported.Integer("outside_playback_dropped_frames"));
         Assert.Equal(Receipt, playback.GetProperty("warnings")[0].GetProperty("received_at").GetDateTimeOffset());

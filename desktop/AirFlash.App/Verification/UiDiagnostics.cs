@@ -204,13 +204,19 @@ internal static class UiDiagnostics
     private static async Task VerifyFeedbackAsync(SettingsWindow window, AppViewModel app, Factory factory, List<string> checks)
     {
         // Keep the previous successful RTT and error count fixed across the failure and recovery.
-        foreach (var (uptime, degraded) in new[] { (1000, false), (2000, true), (3000, false) })
+        foreach (var (uptime, degraded, delayed, status) in new[]
+        {
+            (1000, false, false, L.Get("Responding")),
+            (2000, false, true, L.Get("Delayed")),
+            (3000, true, true, L.Get("Unavailable")),
+            (4000, true, false, L.Get("Unavailable")),
+            (5000, false, false, L.Get("Responding"))
+        })
         {
             var received = Snapshot(app.Session, item => item.Diagnostics?.Transport?.SessionUptimeMs == uptime);
-            var health = new { feedback_degraded = degraded, feedback_delayed = false, feedback_rtt_ms = 12.5, feedback_failures = 1 };
+            var health = new { feedback_degraded = degraded, feedback_delayed = delayed, feedback_rtt_ms = 12.5, feedback_failures = 1 };
             factory.Latest.Emit(new { @event = "transport_metrics", session_uptime_ms = uptime, members = new[] { new { host = "192.0.2.30", health } } });
             await received; await Pump();
-            var status = degraded ? L.Get("Delayed") : L.Get("Responding");
             var expected = L.Format("Feedback: {0}; last successful response: {1}; failures: {2}", status, $"{12.5:F1} ms", "1");
             var summary = Descendants(window).OfType<TextBlock>().Single(block => block.DataContext is TransportMemberViewModel
                 && System.Windows.Data.BindingOperations.GetBinding(block, TextBlock.TextProperty)?.Path?.Path == "Summary");

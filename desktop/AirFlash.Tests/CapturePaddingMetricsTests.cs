@@ -179,6 +179,7 @@ public sealed class CapturePaddingMetricsTests
         Assert.Equal(44100, current.StreamRate);
         var copied = JsonSerializer.SerializeToElement(current.Diagnostics, AppSettings.JsonOptions);
         var capture = copied.GetProperty("capture");
+        Assert.Equal(44100, copied.Integer("stream_rate"));
         Assert.Equal(48000, capture.Integer("input_rate"));
         Assert.Equal(80000, capture.Integer("dropped_frames"));
         Assert.Equal(0, capture.Integer("playback_dropped_frames"));
@@ -279,12 +280,14 @@ public sealed class CapturePaddingMetricsTests
         await snapshots.NextAsync(s => s.State == PlaybackState.Streaming);
         connection.Emit(new { @event = "clock_status", phase = "ready" });
         connection.Emit(new { @event = "scheduler_status", registered = true });
+        connection.Emit(new { @event = "warning", channel = "feedback", code = "feedback_delayed", recovered = false });
         connection.Emit(new { @event = "transport_metrics", session_epoch = 1, session_uptime_ms = 9000 });
         connection.Capture(new { input_rate = 44100, dropped_frames = 12, playback_dropped_frames = 4 });
         var old = await snapshots.NextAsync(s => s.Metrics?.DroppedFrames == 12);
         Assert.NotNull(old.Diagnostics!.ClockStatus);
         Assert.NotNull(old.Diagnostics.SchedulerStatus);
         Assert.NotNull(old.Diagnostics.Transport);
+        Assert.Equal("feedback_delayed", Assert.Single(old.Diagnostics.Warnings!).Code);
         connection.Emit(new { @event = "resuming" });
         var pending = await snapshots.NextAsync(s => s.State == PlaybackState.Connecting);
         Assert.Null(pending.Metrics);
@@ -295,8 +298,47 @@ public sealed class CapturePaddingMetricsTests
         Assert.Null(fresh.Diagnostics.Transport);
         Assert.Null(fresh.Diagnostics.SchedulerStatus);
         Assert.Null(fresh.Diagnostics.ClockStatus);
+        Assert.Empty(fresh.Diagnostics.Warnings!);
+        Assert.Equal("feedback_delayed", Assert.Single(fresh.Diagnostics.WarningHistory!).Code);
         Assert.Equal(48000, fresh.StreamRate);
         Assert.Equal(4UL, old.Diagnostics.Capture!.PlaybackDroppedFrames);
+    }
+
+    [Fact]
+    public async Task StandbyRetiresTransportWarningsButKeepsTheContinuingCaptureWorkersWarning()
+    {
+        var connection = new Connection();
+        await using var controller = TestSessionController.Create(new Factory(connection), new Audio(), timing: Timing);
+        using var snapshots = new Snapshots(controller);
+        await controller.StartAsync(Receiver(), Settings(48000));
+        await snapshots.NextAsync(s => s.State == PlaybackState.Streaming);
+        connection.Emit(new { @event = "warning", channel = "capture", code = "synthetic_capture", recovered = false });
+        connection.Emit(new { @event = "warning", channel = "clock", code = "clock_frozen", recovered = false });
+        connection.Emit(new { @event = "standby", reason = "silence" });
+        var waiting = await snapshots.NextAsync(s => s.State == PlaybackState.Standby);
+        Assert.Equal(48000, waiting.StreamRate); // Equalizer previews retain the configured rate.
+        Assert.Null(waiting.Diagnostics!.StreamRate);
+        Assert.Equal("capture", Assert.Single(waiting.Diagnostics!.Warnings!).Channel);
+        connection.Emit(new { @event = "resuming" });
+        connection.Emit(new { @event = "streaming" });
+        var resumed = await snapshots.NextAsync(s => s.State == PlaybackState.Streaming);
+        Assert.Equal(48000, resumed.Diagnostics!.StreamRate);
+        Assert.Equal("capture", Assert.Single(resumed.Diagnostics!.Warnings!).Channel);
+        Assert.Equal(2, resumed.Diagnostics.WarningHistory!.Count);
+        connection.Emit(new { @event = "warning", channel = "capture", code = "synthetic_capture", recovered = true });
+        var recovered = await snapshots.NextAsync(s => s.Diagnostics?.WarningHistory?.Count == 3);
+        Assert.Empty(recovered.Diagnostics!.Warnings!);
+
+        connection.Emit(new { @event = "standby", reason = "silence" });
+        connection.Emit(new { @event = "warning", channel = "capture", code = "capture_rebind_exhausted", recovered = false });
+        var exhausted = await snapshots.NextAsync(s => s.Diagnostics?.WarningHistory?.Count == 4);
+        Assert.Equal(PlaybackState.Standby, exhausted.State);
+        Assert.Single(exhausted.Diagnostics!.Warnings!);
+        connection.Emit(new { @event = "resuming" });
+        connection.Emit(new { @event = "streaming" });
+        var replaced = await snapshots.NextAsync(s => s.State == PlaybackState.Streaming);
+        Assert.Empty(replaced.Diagnostics!.Warnings!);
+        Assert.Equal("capture_rebind_exhausted", replaced.Diagnostics.WarningHistory![^1].Code);
     }
 
     [Fact]

@@ -140,7 +140,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public string MonitorPaddedFrames => _snapshot.Metrics?.PaddedFrames?.ToString() ?? "—";
     public string MonitorFullyPaddedPackets => _snapshot.Metrics?.FullyPaddedPackets?.ToString() ?? "—";
     public string MonitorRate => _snapshot.Metrics is { InputRate: > 0 } m ? $"{m.InputRate:N0} Hz" : "—";
-    public string MonitorStreamRate => _snapshot.StreamRate is { } rate and > 0 ? $"{rate:N0} Hz · 16-bit" : "—";
+    public string MonitorStreamRate => _snapshot.Diagnostics?.StreamRate is { } rate and > 0 ? $"{rate:N0} Hz · 16-bit" : "—";
     public string MonitorCorrections => _snapshot.Metrics?.Slips?.ToString() ?? "—";
     // The engine's bit_exact flag describes rate conversion. Float input, gain,
     // EQ and fades can still require quantization on the direct path.
@@ -148,7 +148,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     {
         get
         {
-            if (_snapshot.Metrics is not { InputFormat: { Length: > 0 } input } metrics) return "—";
+            if (_snapshot.Diagnostics?.StreamRate is null || _snapshot.Metrics is not { InputFormat: { Length: > 0 } input } metrics) return "—";
             var path = metrics.BitExact switch { true => L.Get("no resampling"), false => L.Get("resampled"), null => L.Get("Unknown") };
             return $"{input} → {path} → {MonitorStreamRate}";
         }
@@ -1493,8 +1493,9 @@ public sealed class TransportMemberViewModel(MemberTransportMetrics metrics) : O
     public void Update(MemberTransportMetrics value) { if (Metrics == value) return; Metrics = value; Notify(nameof(Summary)); }
     public string Host => Metrics.Host;
     private static string Count(long? value) => value?.ToString() ?? "—";
-    private string FeedbackStatus => Metrics.FeedbackDegraded == true || Metrics.FeedbackDelayed == true
-        ? L.Get("Delayed") : Metrics.FeedbackRttMs is not null ? L.Get("Responding") : "—";
+    private string FeedbackStatus => Metrics.FeedbackDegraded == true ? L.Get("Unavailable")
+        : Metrics.FeedbackDelayed == true ? L.Get("Delayed")
+        : Metrics.FeedbackRttMs is not null ? L.Get("Responding") : "—";
     public string Summary => string.Join("\n", new[]
     {
         L.Format("Packets sent: {0}; send errors: {1}; sync errors: {2}", Count(Metrics.PacketsSent), Count(Metrics.SendErrors), Count(Metrics.SyncErrors)),

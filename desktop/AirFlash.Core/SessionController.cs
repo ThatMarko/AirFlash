@@ -1381,6 +1381,27 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         return _nativeSessionEpoch is null || epoch == _nativeSessionEpoch;
     }
 
+    private void RetireTransportDiagnosticsLocked(bool captureEnded)
+    {
+        // A new receiver connection cannot recover an old connection's warnings.
+        // The loopback itself can survive a silence release, with its warnings.
+        if (captureEnded)
+        {
+            _warnings.Clear();
+            _snapshot = _snapshot with { Metrics = null };
+        }
+        else
+        {
+            foreach (var key in _warnings.Where(entry => entry.Value.Channel != "capture").Select(entry => entry.Key).ToArray())
+                _warnings.Remove(key);
+        }
+        _diagnostics = _diagnostics with
+        {
+            Warnings = _warnings.Values.ToArray(), Capture = captureEnded ? null : _diagnostics.Capture,
+            StreamRate = null, Transport = null, ClockStatus = null, SchedulerStatus = null, Negotiated = [], PeerInfo = []
+        };
+    }
+
     private void ObserveNativeEpochLocked(long? epoch)
     {
         if (epoch is not > 0 || epoch == _nativeSessionEpoch || _nativeSessionEpoch is { } previous && epoch < previous) return;
@@ -1506,7 +1527,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     {
                         if (epoch == _generation)
                         {
-                            _diagnostics = _diagnostics with { Capture = null, Transport = null, Warnings = [], Negotiated = [], ClockStatus = null, SchedulerStatus = null, WarningHistory = [], PeerInfo = [] };
+                            _diagnostics = _diagnostics with { Capture = null, StreamRate = null, Transport = null, Warnings = [], Negotiated = [], ClockStatus = null, SchedulerStatus = null, WarningHistory = [], PeerInfo = [] };
                             _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear();
                             foreach (var member in receiver.Members)
                                 _memberHosts[member.Id] = member.IsGroup ? member.Id : hosts[member.Id];
@@ -1711,6 +1732,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                 ObserveNativeEpochLocked(item.Integer("session_epoch"));
                                 var reported = item.Integer("sample_rate");
                                 _snapshot = _snapshot with { StreamRate = reported is 44100 or 48000 ? (int)reported.Value : sampleRate };
+                                _diagnostics = _diagnostics with { StreamRate = _snapshot.StreamRate };
                                 _transportStreaming = true;
                             }
                             await ApplyLocalMuteAsync().ConfigureAwait(false);
@@ -1727,12 +1749,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             {
                                 if (epoch != _generation) continue;
                                 _adaptive.Suspend();
-                                _diagnostics = _diagnostics with { Transport = null, ClockStatus = null, SchedulerStatus = null };
-                                if (item.Text("reason") is "application_unavailable" or "application_ambiguous")
-                                {
-                                    _snapshot = _snapshot with { Metrics = null };
-                                    _diagnostics = _diagnostics with { Capture = null };
-                                }
+                                RetireTransportDiagnosticsLocked(item.Text("reason") is "application_unavailable" or "application_ambiguous");
                             }
                             startedAt = Stopwatch.GetTimestamp();
                             await RestoreAudioAsync().ConfigureAwait(false);
@@ -1755,9 +1772,13 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                 // An application can be replaced directly, with no intervening standby.
                                 if (_snapshot.State is PlaybackState.Streaming or PlaybackState.Standby)
                                 {
+                                    // A loopback can also exhaust its rebind budget while
+                                    // the transport is released for silence.
+                                    if (_snapshot.State == PlaybackState.Streaming
+                                        || _warnings.Values.Any(w => w is { Channel: "capture", Code: "capture_rebind_exhausted" }))
+                                        RetireTransportDiagnosticsLocked(captureEnded: true);
                                     _snapshot = _snapshot with { Metrics = null, StreamRate = sampleRate };
-                                    _diagnostics = _diagnostics with { Capture = null, Transport = null, ClockStatus = null, SchedulerStatus = null,
-                                        Negotiated = [], PeerInfo = [] };
+                                    _diagnostics = _diagnostics with { Capture = null };
                                 }
                             }
                             startedAt = 0; deadline = DateTime.UtcNow + _timing.Connect;

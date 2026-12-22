@@ -121,6 +121,7 @@ public sealed record PlaybackDiagnostics(long ReconnectCount = 0, EngineNotice? 
     IReadOnlyList<JsonElement>? Negotiated = null, JsonElement? ClockStatus = null, JsonElement? SchedulerStatus = null)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public StreamMetrics? Capture { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public int? StreamRate { get; init; }
     public IReadOnlyList<PlaybackCounterDelta>? CounterDeltaHistory { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<EngineNotice>? WarningHistory { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<JsonElement>? PeerInfo { get; init; }

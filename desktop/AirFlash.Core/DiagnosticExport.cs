@@ -262,6 +262,7 @@ public static class DiagnosticExport
 
         writer.WriteStartObject();
         // Project typed measurements only. InputFormat is arbitrary engine text.
+        if (diagnostics.StreamRate is int streamRate) writer.WriteNumber("stream_rate", streamRate);
         if (diagnostics.Capture is { } capture)
         {
             writer.WritePropertyName("capture");
@@ -443,7 +444,11 @@ public static class DiagnosticExport
         else writer.WriteNullValue();
         WriteNullableScalar(writer, "rejected", NumberProperty(packets, "rejected"));
         WriteSafeString(writer, "last_rejection", StringProperty(packets, "last_rejection"), tokens);
-        WriteNullableScalar(writer, "last_round_trip_ns", NumberProperty(packets, "last_round_trip_ns"));
+        // This nested field retains the last out-of-range sample, even when the
+        // latest rejection was unrelated. The current RTT lives on the member.
+        var rejectedRtt = NumberProperty(packets, "last_round_trip_ns");
+        WriteNullableScalar(writer, "last_round_trip_ns", rejectedRtt);
+        WriteNullableScalar(writer, "last_rejected_round_trip_ns", rejectedRtt);
         WriteNullableScalar(writer, "send_errors", NumberProperty(packets, "send_errors"));
         WriteSocketFailure(writer, "last_send_error", packets, tokens);
         WriteNullableScalar(writer, "pdelay_responses", NumberProperty(packets, "pdelay_responses"));
