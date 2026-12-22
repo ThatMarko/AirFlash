@@ -4,6 +4,11 @@ using AirFlash.Core;
 using Xunit;
 namespace AirFlash.Tests;
 
+// These tests deliberately block child-process pipes and measure wall-clock deadlines.
+[CollectionDefinition("Engine shutdown", DisableParallelization = true)]
+public sealed class EngineShutdownCollection { }
+
+[Collection("Engine shutdown")]
 public sealed class EngineShutdownTests
 {
     private static ProcessEngineConnection Open(string mode, ConcurrentQueue<string> log)
