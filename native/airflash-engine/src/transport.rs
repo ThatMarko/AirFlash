@@ -177,6 +177,8 @@ pub struct HealthSnapshot {
     pub feedback_failures: u64,
     pub feedback_rtt_ms: Option<f64>,
     pub feedback_delayed: bool,
+    /// A failed feedback channel can retain the RTT of its last successful reply.
+    pub feedback_degraded: bool,
 }
 #[derive(Default)]
 enum Ownership {
@@ -214,7 +216,11 @@ impl HealthState {
 pub struct Health(Arc<Mutex<HealthState>>);
 impl Health {
     pub fn snapshot(&self) -> HealthSnapshot {
-        self.0.lock().unwrap().metrics.clone()
+        let state = self.0.lock().unwrap();
+        HealthSnapshot {
+            feedback_degraded: state.degraded.contains_key("feedback"),
+            ..state.metrics.clone()
+        }
     }
     pub fn check(&self) -> Result<()> {
         if let Some(error) = &self.0.lock().unwrap().failure {
@@ -1467,6 +1473,29 @@ mod schedule_tests {
         }
         assert!(health.degraded_channel("feedback").is_some());
         drop(worker);
+    }
+    #[test]
+    fn feedback_snapshot_distinguishes_current_failure_from_last_success() {
+        let health = Health::default();
+        {
+            let mut state = health.0.lock().unwrap();
+            state.metrics.feedback_successes = 1;
+            state.metrics.feedback_rtt_ms = Some(12.5);
+        }
+        health.degrade(Fault::new("test", "events", "event_closed", true, "closed"));
+        assert!(!health.snapshot().feedback_degraded);
+
+        health.degrade(Fault::feedback_rejected("test", 403, "RTSP/1.0 403"));
+        let failed = serde_json::to_value(health.snapshot()).unwrap();
+        assert_eq!(failed["feedback_degraded"], true);
+        assert_eq!(failed["feedback_delayed"], false);
+        assert_eq!(failed["feedback_successes"], 1);
+        assert_eq!(failed["feedback_rtt_ms"], 12.5);
+        assert!(health.check_control(true).is_ok());
+
+        health.clear_degraded_channel("feedback");
+        assert!(!health.snapshot().feedback_degraded);
+        assert!(health.degraded_channel("events").is_some());
     }
     #[test]
     fn rebuilding_events_preserves_independent_feedback_degradation() {

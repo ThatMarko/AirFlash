@@ -135,12 +135,27 @@ pub struct Metrics {
     /// One-frame clock corrections applied on the direct path.
     #[serde(default)]
     pub slips: u64,
-    /// Mean seconds between slips so far; `None` until the first one.
+    /// Mean seconds between slips on the current direct path, if any.
     #[serde(default)]
     pub slip_interval_s: Option<f64>,
     /// Signed frame debt carried by the direct path right now.
     #[serde(default)]
     pub debt_frames: f64,
+}
+impl Metrics {
+    fn set_input(&mut self, format: Format, pipeline: &Pipeline, instances: u32) {
+        self.input_rate = format.rate;
+        self.input_format = Some(format.label());
+        self.capture_instances = instances;
+        self.bit_exact = pipeline.resampler.is_none();
+        self.reset_slip_window();
+    }
+
+    fn reset_slip_window(&mut self) {
+        // The slip count belongs to the worker, the interval and debt to the current clock.
+        self.debt_frames = 0.0;
+        self.slip_interval_s = None;
+    }
 }
 #[derive(Clone, Copy, Default, Serialize)]
 struct CapturePadding {
@@ -155,6 +170,8 @@ struct CapturePadding {
 pub(crate) struct CaptureMetricsReport {
     #[serde(flatten)]
     pub(crate) metrics: Metrics,
+    /// Cumulative output frames lost during active playback on this worker.
+    playback_dropped_frames: u64,
     #[serde(flatten)]
     padding: CapturePadding,
 }
@@ -249,6 +266,8 @@ struct State {
     capacity: usize,
     target: usize,
     overflow_active: bool,
+    playback_active: bool,
+    playback_dropped_frames: u64,
     error: Option<String>,
     ended: bool,
     metrics: Metrics,
@@ -259,13 +278,19 @@ struct State {
     dump: Option<DumpWriter>,
 }
 impl State {
+    fn record_drops(&mut self, frames: usize) {
+        self.metrics.dropped_frames += frames as u64;
+        if self.playback_active {
+            self.playback_dropped_frames += frames as u64;
+        }
+    }
     fn push_frame(&mut self, frame: Frame) {
         if frame.left.abs().max(frame.right.abs()) > 0.004 {
             self.metrics.last_audio_qpc_ns = frame.qpc;
         }
         if self.frames.len() >= self.capacity {
             self.frames.pop_front();
-            self.metrics.dropped_frames += 1;
+            self.record_drops(1);
             if !self.overflow_active {
                 self.metrics.overflow_events += 1;
                 self.overflow_active = true;
@@ -284,6 +309,7 @@ impl State {
     /// the first frame produced by the reopened stream.
     fn note_rebind(&mut self, reason: &str) {
         self.rebind_boundary_pending = true;
+        self.metrics.reset_slip_window();
         self.metrics.discontinuities += 1;
         self.metrics.last_discontinuity = Some(reason.into());
     }
@@ -298,7 +324,7 @@ impl State {
             self.frames.pop_front();
         }
         let dropped = before - self.frames.len();
-        self.metrics.dropped_frames += dropped as u64;
+        self.record_drops(dropped);
         if self.frames.len() < self.capacity {
             self.overflow_active = false;
         }
@@ -336,7 +362,20 @@ pub struct Loopback {
     drift: Arc<Mutex<crate::servo::DriftEstimator>>,
     worker: Option<JoinHandle<()>>,
 }
+/// The first live pull starts counting under the queue lock. Stop counting
+/// before the final fade and drain, including on early exits from the sender.
+pub(crate) struct PlaybackInterval<'a>(&'a Loopback);
+impl Drop for PlaybackInterval<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.playback_active = false;
+        }
+    }
+}
 impl Loopback {
+    pub(crate) fn playback_interval(&self) -> PlaybackInterval<'_> {
+        PlaybackInterval(self)
+    }
     pub fn start(
         endpoint: Option<String>,
         rate: u32,
@@ -384,6 +423,8 @@ impl Loopback {
             capacity,
             target: queue_target,
             overflow_active: false,
+            playback_active: false,
+            playback_dropped_frames: 0,
             error: None,
             ended: false,
             metrics: Metrics::default(),
@@ -496,7 +537,9 @@ impl Loopback {
         // Trim and pull under one lock so no burst can refill the gap in between.
         if let Some(start) = start_qpc {
             let cutoff = start.saturating_sub(QUEUE_CAPACITY_MS as u64 * 1_000_000);
+            s.playback_active = false;
             let trimmed = s.trim_to_target(cutoff);
+            s.playback_active = true;
             if trimmed != 0 {
                 s.metrics.startup_trim_frames += trimmed as u64;
                 // An empty queue already transitions to missing audio below.
@@ -618,6 +661,7 @@ impl Loopback {
             (
                 CaptureMetricsReport {
                     metrics: s.metrics.clone(),
+                    playback_dropped_frames: s.playback_dropped_frames,
                     padding: s.padding,
                 },
                 s.ages.iter().copied().collect::<Vec<_>>(),
@@ -1281,6 +1325,7 @@ impl Pipeline {
             resampler.reset();
         }
         self.debt = 0.0;
+        self.slips = 0;
         self.slow_chunks = 0;
         self.started = Instant::now();
         self.applied_correction_ppm = 0.0;
@@ -1338,6 +1383,7 @@ impl Pipeline {
         let mut shared = state.lock().unwrap();
         shared.boundary_pending = true;
         shared.metrics.bit_exact = false;
+        shared.metrics.reset_slip_window();
         shared.metrics.last_discontinuity = Some("bit_exact_fallback".into());
         Ok(())
     }
@@ -1403,10 +1449,11 @@ impl Pipeline {
                     });
                 }
             } else {
+                let previous_slips = self.slips;
                 let (frames, dither) = self.direct_chunk(&input, correction);
                 let mut shared = state.lock().unwrap();
                 shared.metrics.bit_exact = true;
-                shared.metrics.slips = self.slips;
+                shared.metrics.slips += self.slips - previous_slips;
                 shared.metrics.debt_frames = self.debt;
                 shared.metrics.slip_interval_s = (self.slips > 0)
                     .then(|| self.started.elapsed().as_secs_f64() / self.slips as f64);
@@ -1547,8 +1594,10 @@ fn rebind_pipeline(
 /// broken stream, but keep the already-encoded queue semantics intact.
 fn mark_discontinuity(state: &Arc<Mutex<State>>) {
     let mut shared = state.lock().unwrap();
-    shared.metrics.dropped_frames += shared.frames.len() as u64;
+    let dropped = shared.frames.len();
+    shared.record_drops(dropped);
     shared.frames.clear();
+    shared.metrics.reset_slip_window();
     shared.boundary_pending = true;
     shared.metrics.discontinuities += 1;
     shared.metrics.last_discontinuity = Some("wasapi_discontinuity".into());
@@ -1770,9 +1819,8 @@ fn capture(
     let mut mixer = Mixer::new(format.rate);
     {
         let mut s = state.lock().unwrap();
-        s.metrics.input_rate = format.rate;
-        s.metrics.input_format = Some(format.label());
-        s.metrics.capture_instances = bindings.len() as u32;
+        s.metrics
+            .set_input(format, &pipeline, bindings.len() as u32);
     }
     let _ = ready.send(Ok(()));
     let mut budget = RebindBudget::new(REBIND_MAX_FAILURES);
@@ -1890,9 +1938,7 @@ fn capture(
                     let (rebinds, failures) = (budget.rebinds, budget.failures);
                     {
                         let mut s = state.lock().unwrap();
-                        s.metrics.input_rate = format.rate;
-                        s.metrics.input_format = Some(format.label());
-                        s.metrics.capture_instances = count;
+                        s.metrics.set_input(format, &pipeline, count);
                         s.metrics.rebinds = rebinds;
                         s.metrics.rebind_failures = failures;
                         s.metrics.last_rebind_reason = Some(reason.into());
@@ -2404,6 +2450,8 @@ pub(crate) mod tests {
                 capacity: rate as usize * 60 / 1000,
                 target: rate as usize * 20 / 1000,
                 overflow_active: false,
+                playback_active: false,
+                playback_dropped_frames: 0,
                 error: None,
                 ended: false,
                 metrics: Metrics::default(),
@@ -3179,14 +3227,61 @@ pub(crate) mod tests {
         assert_eq!(report.metrics.underrun_packets, 1);
     }
     #[test]
+    fn playback_drops_exclude_setup_and_standby_on_a_reused_worker() {
+        for rate in [44_100, 48_000] {
+            let source = source_with(rate, crate::equalizer::Settings::default());
+            let capacity = source.depth().1;
+            let target = queue_target(&source);
+            let snapshot = || serde_json::json!(source.capture_metrics_report());
+            let mut active_drops = 0u64;
+            for _ in 0..2 {
+                let interval = source.playback_interval();
+                enqueue(&source, capacity + 3, 0.25);
+                let setup = snapshot();
+                assert_eq!(setup["playback_dropped_frames"], active_drops);
+                source.first_live_packet(1.0, source.last_audio()).unwrap();
+                let first = snapshot();
+                assert!(first.get("startup_trim_frames").is_none());
+                assert_eq!(first["playback_dropped_frames"], active_drops);
+                assert_eq!(
+                    first["dropped_frames"],
+                    setup["dropped_frames"].as_u64().unwrap() + (capacity - target) as u64
+                );
+
+                // Overflow by two, then recover a stale queue and finally lose
+                // the remaining buffered frames to a real discontinuity.
+                enqueue(&source, capacity - source.depth().0 + 2, 0.25);
+                assert_eq!(snapshot()["playback_dropped_frames"], active_drops + 2);
+                source.discard_stale();
+                let remaining = source.depth().0;
+                active_drops += 2 + (capacity - remaining) as u64;
+                assert_eq!(snapshot()["playback_dropped_frames"], active_drops);
+                enqueue(&source, 5, 0.25);
+                mark_discontinuity(&source.state);
+                active_drops += (remaining + 5) as u64;
+                assert_eq!(snapshot()["playback_dropped_frames"], active_drops);
+                drop(interval);
+
+                let before = source.metrics().dropped_frames;
+                enqueue(&source, capacity + 1, 0.0);
+                source.discard_stale();
+                assert!(source.metrics().dropped_frames > before);
+                assert_eq!(snapshot()["playback_dropped_frames"], active_drops);
+            }
+        }
+    }
+
+    #[test]
     fn waiting_without_a_worker_does_not_report_measured_zero_padding() {
         let waiting = serde_json::json!(Metrics::default());
+        assert!(waiting.get("playback_dropped_frames").is_none());
         assert!(waiting.get("padded_frames").is_none());
         assert!(waiting.get("fully_padded_packets").is_none());
         assert_eq!(waiting["underrun_packets"].as_u64(), Some(0));
         let source = source();
         assert_eq!(serde_json::json!(source.metrics()), waiting);
         let active = serde_json::json!(source.capture_metrics_report());
+        assert_eq!(active["playback_dropped_frames"].as_u64(), Some(0));
         assert_eq!(active["padded_frames"].as_u64(), Some(0));
         assert_eq!(active["fully_padded_packets"].as_u64(), Some(0));
     }
@@ -3560,6 +3655,83 @@ pub(crate) mod tests {
     #[test]
     fn same_rate_rebind_from_float_to_pcm16_refreshes_quantization() {
         assert_same_rate_format_rebind(false);
+    }
+
+    #[test]
+    fn capture_format_and_direct_path_change_together_before_the_next_chunk() {
+        let source = source();
+        let pcm = Format {
+            tag: 1,
+            channels: 2,
+            bits: 16,
+            rate: 44_100,
+        };
+        let float = Format {
+            tag: 3,
+            channels: 2,
+            bits: 32,
+            rate: 48_000,
+        };
+        let mut pipeline = Pipeline::new(pcm.rate, pcm, true).unwrap();
+        let mut mixer = Mixer::new(pcm.rate);
+        let publish = |format, pipeline: &Pipeline| {
+            source
+                .state
+                .lock()
+                .unwrap()
+                .metrics
+                .set_input(format, pipeline, 1);
+            source.metrics()
+        };
+        let pump = |pipeline: &mut Pipeline| {
+            for _ in 0..pipeline.chunk {
+                pipeline.push(0, 0.25, -0.25);
+            }
+            pipeline
+                .pump(
+                    &source.state,
+                    &source.servo,
+                    &source.drift,
+                    &mut crate::servo::QueueRegulator::default(),
+                    &mut Instant::now(),
+                )
+                .unwrap();
+            source.packet(1.0).unwrap();
+        };
+        let initial = publish(pcm, &pipeline);
+        assert!(initial.bit_exact);
+        assert_eq!(initial.input_format.as_deref(), Some("pcm16/44100/2ch"));
+        pipeline.debt = 0.99;
+        pump(&mut pipeline);
+        let before = source.metrics();
+        assert_eq!(before.slips, 1);
+        assert_ne!(before.debt_frames, 0.0);
+        assert!(before.slip_interval_s.is_some());
+
+        clear_pipeline(&mut pipeline, Some(&mut mixer), None);
+        rebind_pipeline(&mut pipeline, &mut mixer, float, true).unwrap();
+        let converted = publish(float, &pipeline);
+        assert_eq!(converted.input_format.as_deref(), Some("f32/48000/2ch"));
+        assert_eq!(converted.input_rate, 48_000);
+        assert!(!converted.bit_exact);
+        assert_eq!(converted.slips, 1);
+        assert_eq!(converted.debt_frames, 0.0);
+        assert_eq!(converted.slip_interval_s, None);
+        pump(&mut pipeline);
+        assert!(!source.metrics().bit_exact);
+
+        clear_pipeline(&mut pipeline, Some(&mut mixer), None);
+        rebind_pipeline(&mut pipeline, &mut mixer, pcm, true).unwrap();
+        assert!(publish(pcm, &pipeline).bit_exact);
+        pipeline.debt = 0.99;
+        pump(&mut pipeline);
+        assert_eq!(source.metrics().slips, 2);
+        pipeline.fallback(&source.state).unwrap();
+        let fallback = source.metrics();
+        assert!(!fallback.bit_exact);
+        assert_eq!(fallback.debt_frames, 0.0);
+        assert_eq!(fallback.slip_interval_s, None);
+        assert_eq!(fallback.slips, 2);
     }
 
     #[test]

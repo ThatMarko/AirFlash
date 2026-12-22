@@ -2984,6 +2984,34 @@ impl Drop for GroupCleanup<'_> {
     }
 }
 
+fn plan_recovery(
+    schedule: &mut MediaSchedule,
+    recovery_left: &mut u64,
+    now: Instant,
+    earliest_render: Instant,
+) -> crate::transport::LateAction {
+    let action = schedule.late_action(now, earliest_render);
+    if let crate::transport::LateAction::Silence(fill) = action {
+        *recovery_left = fill;
+        schedule.recoveries += 1;
+    }
+    action
+}
+
+fn complete_media_slot(
+    schedule: &mut MediaSchedule,
+    recovery_left: &mut u64,
+    telemetry: &mut crate::telemetry::SessionTelemetry,
+) {
+    schedule.sent();
+    // A fault or Stop can interrupt a planned fill. Count each completed
+    // timeline slot once, after all members have processed the packet.
+    if *recovery_left > 0 {
+        *recovery_left -= 1;
+        telemetry.gap_filled += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn send_packets(
     options: &ProbeOptions,
@@ -3162,7 +3190,6 @@ fn send_packets(
     let mut stall_drain: Option<crate::telemetry::StallDrainWindow> = None;
     let mut last_marker = 0u64;
     let mut next_sync = start;
-    let mut silence_packets = 0u64;
     let mut recovery_left = 0u64;
     let mut first_live_pull = options.duration_ms == 0;
     emit(with_lead(
@@ -3176,6 +3203,7 @@ fn send_packets(
     let started_ns = crate::wasapi::qpc_ns();
     let mut pending_clock_fault: Option<(String, Instant)> = None;
     let outcome = (|| -> Result<StreamEnd> {
+        let _playback_interval = live.map(crate::live::Loopback::playback_interval);
         let mut preemption_group = GroupPreemption::new(members.len());
         let mut prepared_rounds: Vec<Option<PreemptionRound>> = Vec::with_capacity(members.len());
         let mut in_flight: Vec<bool> = Vec::with_capacity(members.len());
@@ -3427,7 +3455,7 @@ fn send_packets(
                     .into_iter()
                     .min()
                     .unwrap();
-                match schedule.late_action(now, earliest) {
+                match plan_recovery(&mut schedule, &mut recovery_left, now, earliest) {
                     crate::transport::LateAction::OnTime => {}
                     crate::transport::LateAction::Silence(fill) => {
                         // Filling the scheduled slots with silence keeps the
@@ -3435,14 +3463,11 @@ fn send_packets(
                         // this is *not* a reset and must not be counted as
                         // `silence_resume` (that bucket is the standby pause →
                         // resume path, which builds a brand-new timeline).
-                        recovery_left = fill;
-                        schedule.recoveries += 1;
-                        telemetry.gap_filled += fill;
                         if let Some(source) = &live {
                             source.discard_stale();
                         }
                         emit(
-                            json!({"event":"warning","code":"sender_late_recovered","channel":"scheduler","host":null,"recovered":true,"silence_packets":fill,"message":"Sender filled valid timeline slots with encoded silence"}),
+                            json!({"event":"warning","code":"sender_late_recovered","channel":"scheduler","host":null,"recovered":true,"silence_packets":fill,"message":"Sender scheduled encoded silence for valid timeline slots"}),
                         );
                     }
                     crate::transport::LateAction::Reanchor => {
@@ -3696,12 +3721,8 @@ fn send_packets(
                     stall_drain = None;
                 }
             }
-            schedule.sent();
+            complete_media_slot(&mut schedule, &mut recovery_left, &mut telemetry);
             packets += 1;
-            if recovery_left > 0 {
-                recovery_left -= 1;
-                silence_packets += 1;
-            }
         }
         Ok(StreamEnd::Finished)
     })();
@@ -3819,7 +3840,7 @@ fn send_packets(
         fields.insert("event".into(), json!("metrics"));
         fields.insert("packets_per_member".into(), json!(packets));
         fields.insert("frames".into(), json!(schedule.frames));
-        fields.insert("silence_packets".into(), json!(silence_packets));
+        fields.insert("silence_packets".into(), json!(telemetry.gap_filled));
         fields.insert(
             "max_send_lateness_us".into(),
             json!(schedule.max_lateness_us),
@@ -8776,6 +8797,32 @@ mod tests {
         assert!(!generic.retryable);
     }
     #[test]
+    fn interrupted_gap_fill_counts_only_completed_slots() {
+        let start = Instant::now();
+        let mut schedule = MediaSchedule::new(start, 44_100);
+        let mut telemetry = crate::telemetry::SessionTelemetry::new();
+        let mut remaining = 0;
+        let action = plan_recovery(
+            &mut schedule,
+            &mut remaining,
+            start + Duration::from_millis(20),
+            start + Duration::from_millis(120),
+        );
+        assert_eq!(action, crate::transport::LateAction::Silence(2));
+        assert_eq!(schedule.recoveries, 1);
+        assert_eq!(telemetry.snapshot()["timeline_gap_filled"], 0);
+        assert_eq!(remaining, 2);
+        complete_media_slot(&mut schedule, &mut remaining, &mut telemetry);
+        let interrupted = telemetry.snapshot();
+        assert_eq!(interrupted["timeline_gap_filled"], 1);
+        assert_eq!(remaining, 1);
+        complete_media_slot(&mut schedule, &mut remaining, &mut telemetry);
+        complete_media_slot(&mut schedule, &mut remaining, &mut telemetry);
+        assert_eq!(telemetry.snapshot()["timeline_gap_filled"], 2);
+        assert_eq!(schedule.frames, 3 * FRAMES as u64);
+    }
+
+    #[test]
     fn stalled_sender_reanchors_instead_of_rebuilding_and_keeps_seq_linear() {
         // Protocol-level version of the roadmap acceptance check: after a 300 ms
         // stall the sender must move its timeline, not tear the session down.
@@ -8969,6 +9016,19 @@ mod tests {
                     if event["event"] == "timeline_drained" {
                         assert_eq!(drained.fetch_add(1, Ordering::SeqCst), 0);
                         assert_eq!(source.last_audio(), activity);
+                        // The sender already left its live loop. A capture overflow
+                        // during the final drain belongs only to the worker total.
+                        let before = json!(source.capture_metrics_report());
+                        crate::live::tests::enqueue(&source, source.depth().1 + 1, 0.0);
+                        let after = json!(source.capture_metrics_report());
+                        assert!(
+                            after["dropped_frames"].as_u64().unwrap()
+                                > before["dropped_frames"].as_u64().unwrap()
+                        );
+                        assert_eq!(
+                            after["playback_dropped_frames"],
+                            before["playback_dropped_frames"]
+                        );
                         if activity_during_drain {
                             crate::live::tests::feed(&source, 0.02);
                             drain_activity.store(source.last_audio(), Ordering::SeqCst);
