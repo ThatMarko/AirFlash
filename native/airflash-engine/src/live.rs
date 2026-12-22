@@ -428,6 +428,13 @@ impl Loopback {
         }
         Ok(s.frames.len() >= s.target)
     }
+    /// Advancing the next deadline can make two pulls consecutive. Keep
+    /// the normal reserve after this pull and defer if capture is busy.
+    pub(crate) fn has_catch_up_reserve(&self) -> bool {
+        self.state
+            .try_lock()
+            .is_ok_and(|s| s.frames.len() >= s.target + FRAMES)
+    }
     pub fn packet(&self, gain: f32) -> Result<(Vec<u8>, Option<u64>)> {
         self.packet_inner(gain, false)
     }
@@ -2283,7 +2290,10 @@ pub(crate) mod tests {
     pub(crate) fn source() -> Loopback {
         source_with(crate::rtp::RATE, crate::equalizer::Settings::default())
     }
-    fn source_with(rate: u32, settings: crate::equalizer::Settings) -> Loopback {
+    pub(crate) fn queue_target(source: &Loopback) -> usize {
+        source.state.lock().unwrap().target
+    }
+    pub(crate) fn source_with(rate: u32, settings: crate::equalizer::Settings) -> Loopback {
         let equalizer_control = crate::equalizer::Control::new(settings, rate).unwrap();
         Loopback {
             state: Arc::new(Mutex::new(State {
@@ -2376,7 +2386,7 @@ pub(crate) mod tests {
         source.discard_stale();
         assert_eq!(source.last_audio(), activity);
     }
-    fn enqueue(source: &Loopback, count: usize, sample: f32) {
+    pub(crate) fn enqueue(source: &Loopback, count: usize, sample: f32) {
         let mut state = source.state.lock().unwrap();
         let qpc = qpc_ns();
         for _ in 0..count {
