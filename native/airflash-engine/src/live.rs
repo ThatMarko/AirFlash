@@ -510,6 +510,13 @@ impl Loopback {
         }
         Ok(s.frames.len() >= s.target)
     }
+    /// Advancing the next deadline by one packet can make two pulls consecutive.
+    /// Keep the normal reserve after the current pull and defer if capture is busy.
+    pub(crate) fn has_catch_up_reserve(&self) -> bool {
+        self.state
+            .try_lock()
+            .is_ok_and(|s| s.frames.len() >= s.target + FRAMES)
+    }
     pub fn packet(&self, gain: f32) -> Result<(Vec<u8>, Option<u64>)> {
         self.packet_inner(gain, false, None)
     }
@@ -2436,7 +2443,7 @@ pub(crate) mod tests {
     pub(crate) fn source() -> Loopback {
         source_with(crate::rtp::RATE, crate::equalizer::Settings::default())
     }
-    fn source_with(rate: u32, settings: crate::equalizer::Settings) -> Loopback {
+    pub(crate) fn source_with(rate: u32, settings: crate::equalizer::Settings) -> Loopback {
         let equalizer_control = crate::equalizer::Control::new(settings, rate).unwrap();
         Loopback {
             state: Arc::new(Mutex::new(State {

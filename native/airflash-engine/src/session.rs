@@ -2998,6 +2998,26 @@ fn plan_recovery(
     action
 }
 
+fn relax_after_stall(
+    schedule: &mut MediaSchedule,
+    now: Instant,
+    late: Duration,
+    live: Option<&crate::live::Loopback>,
+    recovery_left: u64,
+) -> Option<Duration> {
+    // Removing a packet of pacing delay also consumes a packet of capture.
+    // A steady clock cannot replace that much audio every second. Leave the
+    // mapping and cached deadlines alone until there is actual surplus.
+    if schedule.shift.is_zero() || recovery_left != 0 {
+        return None;
+    }
+    if live.is_some_and(|source| !source.has_catch_up_reserve()) {
+        schedule.settle_live_shift(now, late);
+        return None;
+    }
+    schedule.relax_step(now, late, Duration::ZERO)
+}
+
 fn complete_media_slot(
     schedule: &mut MediaSchedule,
     recovery_left: &mut u64,
@@ -3561,7 +3581,8 @@ fn send_packets(
             // unwind of an already-counted re-anchor, not a new timeline reset:
             // counting it would turn one stall into a stream of `latency_change`
             // events that nobody caused.
-            if let Some(removed) = schedule.relax_step(now, late, Duration::ZERO) {
+            if let Some(removed) = relax_after_stall(&mut schedule, now, late, live, recovery_left)
+            {
                 let delta_ns = i64::try_from(removed.as_nanos()).unwrap_or(i64::MAX);
                 shift_cached_playout(
                     members,
@@ -8820,6 +8841,125 @@ mod tests {
         complete_media_slot(&mut schedule, &mut remaining, &mut telemetry);
         assert_eq!(telemetry.snapshot()["timeline_gap_filled"], 2);
         assert_eq!(schedule.frames, 3 * FRAMES as u64);
+    }
+
+    #[test]
+    fn live_reanchor_preserves_capture_when_unwinding_the_shift() {
+        use crate::live::tests::{enqueue, queue_target, source_with};
+
+        // Simulate continuous ten-millisecond capture blocks following a late
+        // wake. The unguarded schedule is the control, with the same producer.
+        for rate in [44_100, 48_000] {
+            for guarded in [false, true] {
+                let source = source_with(rate, crate::equalizer::Settings::default());
+                let start = Instant::now();
+                let mut schedule = MediaSchedule::new(start, rate);
+                let wake = start + Duration::from_micros(73_236);
+                assert_eq!(
+                    schedule.late_action(wake, start + Duration::from_millis(120)),
+                    crate::transport::LateAction::Reanchor
+                );
+                let applied = schedule.reanchor(wake).unwrap();
+                // Begin with a full target after the trim. Test subsequent
+                // starvation independently of any missing input during the stall.
+                enqueue(&source, queue_target(&source), 0.25);
+                source.packet(1.0).unwrap();
+                schedule.sent();
+                let block = Duration::from_millis(10);
+                let mut capture = wake + block;
+                let mut removed = Duration::ZERO;
+                while schedule.deadline() < wake + Duration::from_secs(12) {
+                    let now = schedule.deadline();
+                    while capture <= now {
+                        enqueue(&source, rate as usize / 100, 0.25);
+                        capture += block;
+                    }
+                    if let Some(step) = relax_after_stall(
+                        &mut schedule,
+                        now,
+                        Duration::ZERO,
+                        guarded.then_some(&source),
+                        0,
+                    ) {
+                        removed += step;
+                    }
+                    source.packet(1.0).unwrap();
+                    schedule.sent();
+                }
+                assert_eq!(
+                    removed + Duration::from_nanos(schedule.anchor_shift_ns()),
+                    applied
+                );
+                let metrics = source.metrics();
+                assert_eq!(metrics.dropped_frames, 0);
+                if guarded {
+                    assert_eq!(metrics.underrun_packets, 0);
+                } else {
+                    assert!(metrics.underrun_packets > 0);
+                }
+                assert_eq!(schedule.shift, Duration::ZERO);
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_live_stalls_do_not_exhaust_the_recovery_budget() {
+        let source = crate::live::tests::source();
+        crate::live::tests::enqueue(&source, crate::live::tests::queue_target(&source), 0.25);
+        let start = Instant::now();
+        let mut schedule = MediaSchedule::new(start, crate::rtp::RATE);
+        schedule.playout_lead = Duration::from_millis(30);
+        for _ in 0..30 {
+            let wake = schedule.deadline() + Duration::from_micros(73_236);
+            let applied = schedule.reanchor(wake).expect("independent stall");
+            let later = wake + Duration::from_secs(12);
+            schedule.settle_live_shift(later, Duration::ZERO);
+            assert_eq!(schedule.shift, applied, "a pause cannot clear the cap");
+            while schedule.deadline() < later {
+                schedule.sent();
+            }
+            let due = schedule.deadline();
+            let render = schedule.playout_deadline();
+            let anchor = schedule.anchor_shift_ns();
+            assert_eq!(
+                relax_after_stall(&mut schedule, due, Duration::ZERO, Some(&source), 0),
+                None
+            );
+            assert_eq!(schedule.shift, Duration::ZERO);
+            assert_eq!(schedule.deadline(), due);
+            assert_eq!(schedule.playout_deadline(), render);
+            assert_eq!(schedule.anchor_shift_ns(), anchor);
+            assert_eq!(schedule.start, start);
+        }
+        assert_eq!(schedule.reanchored, 30);
+    }
+
+    #[test]
+    fn live_relax_waits_for_surplus_without_spending_the_interval_or_adaptive_lead() {
+        use crate::live::tests::{enqueue, queue_target, source};
+
+        let live = source();
+        let now = Instant::now();
+        let mut schedule = MediaSchedule::new(now, crate::rtp::RATE);
+        schedule.shift = Duration::from_millis(12);
+        schedule.playout_lead = Duration::from_millis(30);
+        let step = |schedule: &mut MediaSchedule, at, remaining| {
+            relax_after_stall(schedule, at, Duration::ZERO, Some(&live), remaining)
+        };
+        enqueue(&live, queue_target(&live) + FRAMES - 1, 0.25);
+        assert_eq!(step(&mut schedule, now, 0), None);
+        enqueue(&live, 1, 0.25);
+        assert_eq!(step(&mut schedule, now, 1), None);
+        let first = step(&mut schedule, now, 0).unwrap();
+        assert_eq!(step(&mut schedule, now, 0), None);
+        live.packet(1.0).unwrap();
+        let next = now + Duration::from_secs(1);
+        assert_eq!(step(&mut schedule, next, 0), None);
+        enqueue(&live, FRAMES, 0.25);
+        let last = step(&mut schedule, next, 0).unwrap();
+        assert_eq!(first + last, Duration::from_millis(12));
+        assert_eq!(schedule.shift, Duration::ZERO);
+        assert_eq!(schedule.playout_lead, Duration::from_millis(30));
     }
 
     #[test]
