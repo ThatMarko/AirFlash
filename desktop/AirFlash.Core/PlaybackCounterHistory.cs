@@ -71,6 +71,7 @@ internal sealed class PlaybackCounterHistory
         Add(ref counters, "sender_late_recoveries", Unsigned(previous.SenderLateRecoveries), Unsigned(current.SenderLateRecoveries));
         Add(ref counters, "skipped_packets", Unsigned(previous.SkippedPackets), Unsigned(current.SkippedPackets));
         Add(ref counters, "timeline_gap_filled", previous.TimelineGapFilled, current.TimelineGapFilled);
+        Add(ref counters, "timeline_reanchored", previous.TimelineReanchored, current.TimelineReanchored);
         Add(ref counters, "events_dropped", previous.EventsDropped, current.EventsDropped);
         Add(ref counters, "input_drops", previous.InputDrops, current.InputDrops);
         Add(ref counters, "capture_glitches", previous.CaptureGlitches, current.CaptureGlitches);

@@ -39,6 +39,9 @@ public sealed record TransportMetrics(double? SessionUptimeMs, long? SenderLateR
     long? SessionEpoch = null, long? UnderrunsActive = null, long? UnderrunsIdle = null, LatencyRuntime? Latency = null)
 {
     public ulong? TimelineGapFilled { get; init; }
+    public ulong? TimelineReanchored { get; init; }
+    // The sender reports the last shift, not a running total. Zero before the first shift is a placeholder.
+    public long? TimelineReanchorShiftUs { get; init; }
     public ulong? EventsDropped { get; init; }
     public ulong? InputDrops { get; init; }
     public ulong? CaptureGlitches { get; init; }
@@ -46,7 +49,9 @@ public sealed record TransportMetrics(double? SessionUptimeMs, long? SenderLateR
     public static TransportMetrics Parse(JsonElement item)
     {
         var lateness = item.TryGetProperty("lateness", out var histogram) && histogram.ValueKind == JsonValueKind.Object ? histogram : default;
-        return new(item.Number("session_uptime_ms"), item.Integer("sender_late_recoveries"), item.Integer("skipped_packets"), item.Number("max_send_lateness_us"),
+        var shifts = item.Unsigned("timeline_reanchored");
+        return new(item.Number("session_uptime_ms"), item.Integer("sender_late_recoveries"), item.Integer("skipped_packets"),
+            item.Number("max_send_lateness_us") is double peak and >= 0 && double.IsFinite(peak) ? peak : null,
             item.TryGetProperty("members", out var members) && members.ValueKind == JsonValueKind.Array ? members.EnumerateArray().Select(MemberTransportMetrics.Parse).ToArray() : [],
             lateness.ValueKind == JsonValueKind.Object ? lateness.Number("p50_ms") : null,
             lateness.ValueKind == JsonValueKind.Object ? lateness.Number("p99_ms") : null,
@@ -54,6 +59,8 @@ public sealed record TransportMetrics(double? SessionUptimeMs, long? SenderLateR
             item.Integer("session_epoch"), item.Integer("underruns_active"), item.Integer("underruns_idle"), LatencyRuntime.Parse(item))
         {
             TimelineGapFilled = item.Unsigned("timeline_gap_filled"),
+            TimelineReanchored = shifts,
+            TimelineReanchorShiftUs = shifts > 0 && item.Integer("timeline_reanchor_shift_us") is long shift and >= 0 ? shift : null,
             EventsDropped = item.Unsigned("events_dropped"),
             InputDrops = item.Unsigned("input_drops"),
             CaptureGlitches = item.Unsigned("capture_glitches")
@@ -63,6 +70,8 @@ public sealed record TransportMetrics(double? SessionUptimeMs, long? SenderLateR
 public sealed record EngineNotice(string Code, string Host, string Channel, string Message, bool? Retryable = null, string? Reason = null)
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public DateTimeOffset? ReceivedAt { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? LateMs { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public double? ShiftMs { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Recovered { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ulong? StatusFlags { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? StatusFlagsState { get; init; }
@@ -90,8 +99,14 @@ public sealed record EngineNotice(string Code, string Host, string Channel, stri
         var probeError = item.Text("probe_error");
         var verdict = item.Text("verdict");
         var gateway = item.Text("gateway");
-        return new(item.Text("code", "engine_error"), item.Text("host"), item.Text("channel"), item.Text("message", L.Get("Audio engine error.")), item.Boolean("retryable"), string.IsNullOrEmpty(reason) ? null : reason)
+        var code = item.Text("code", "engine_error");
+        var channel = item.Text("channel");
+        double? ShiftTiming(string key) => channel == "scheduler" && code == "timeline_reanchored"
+            && item.Number(key) is double value and >= 0 && double.IsFinite(value) ? value : null;
+        return new(code, item.Text("host"), channel, item.Text("message", L.Get("Audio engine error.")), item.Boolean("retryable"), string.IsNullOrEmpty(reason) ? null : reason)
         {
+            LateMs = ShiftTiming("late_ms"),
+            ShiftMs = ShiftTiming("shift_ms"),
             Recovered = item.Boolean("recovered"),
             StatusFlags = item.Unsigned("status_flags"),
             StatusFlagsState = string.IsNullOrEmpty(statusFlagsState) ? null : statusFlagsState,

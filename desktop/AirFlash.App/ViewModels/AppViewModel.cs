@@ -158,6 +158,15 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         + L.Get("Frames dropped outside playback") + " · " + (capture?.OutsidePlaybackDroppedFrames?.ToString() ?? "—") + "\n"
         + L.Get("Total local dropped frames") + " · " + (capture?.DroppedFrames?.ToString() ?? "—");
     public string MonitorRecoveries => _snapshot.Diagnostics?.Transport?.SenderLateRecoveries?.ToString() ?? "—";
+    public string MonitorTimelineShifts => _snapshot.Diagnostics?.Transport?.TimelineReanchored?.ToString() ?? "—";
+    public string MonitorLastShift => LastShift(_snapshot.Diagnostics?.Transport);
+    private static string LastShift(TransportMetrics? transport) =>
+        transport?.TimelineReanchorShiftUs is long us ? $"{us / 1000m:0.###} ms" : "—";
+    private static string SenderSummary(TransportMetrics? transport) =>
+        L.Get("Sender silence recoveries") + " · " + (transport?.SenderLateRecoveries?.ToString() ?? "—") + "\n"
+        + L.Get("Sender timeline shifts") + " · " + (transport?.TimelineReanchored?.ToString() ?? "—") + "\n"
+        + L.Get("Last timeline shift") + " · " + LastShift(transport) + "\n"
+        + L.Get("Expired media slots skipped") + " · " + (transport?.SkippedPackets?.ToString() ?? "—");
     public string MonitorSkipped => _snapshot.Diagnostics?.Transport?.SkippedPackets?.ToString() ?? "—";
     public string MonitorReconnects => _snapshot.Diagnostics?.ReconnectCount.ToString() ?? "—";
     public string MonitorSessionUptime => _snapshot.Diagnostics?.Transport?.SessionUptimeMs is { } ms ? TimeSpan.FromMilliseconds(ms).ToString(@"d\.hh\:mm\:ss") : "—";
@@ -179,7 +188,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
                 capture?.PaddedFrames?.ToString() ?? "—", capture?.FullyPaddedPackets?.ToString() ?? "—");
             if (diagnostics.TransportBeforeFault is { } transport)
             {
-                summary += "\n" + L.Format("Sender recoveries: {0}; skipped packets: {1}", transport.SenderLateRecoveries?.ToString() ?? "—", transport.SkippedPackets?.ToString() ?? "—");
+                summary += "\n" + SenderSummary(transport);
                 summary += "\n" + string.Join("\n", transport.Members.Select(m => m.Host + "\n" + new TransportMemberViewModel(m).Summary));
             }
             return summary;
@@ -781,6 +790,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
             [nameof(MonitorRate)] = MonitorRate, [nameof(MonitorStreamRate)] = MonitorStreamRate,
             [nameof(MonitorChain)] = MonitorChain, [nameof(MonitorCorrections)] = MonitorCorrections,
             [nameof(MonitorRecoveries)] = MonitorRecoveries,
+            [nameof(MonitorTimelineShifts)] = MonitorTimelineShifts, [nameof(MonitorLastShift)] = MonitorLastShift,
             [nameof(MonitorSkipped)] = MonitorSkipped, [nameof(MonitorReconnects)] = MonitorReconnects,
             [nameof(MonitorSessionUptime)] = MonitorSessionUptime, [nameof(MonitorWarnings)] = MonitorWarnings,
             [nameof(MonitorLastFault)] = MonitorLastFault, [nameof(MonitorBeforeFault)] = MonitorBeforeFault
@@ -1357,6 +1367,7 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         + "\n" + L.Get("Audio chain") + " · " + MonitorChain
         + "\n" + L.Get("One-frame corrections") + " · " + MonitorCorrections
         + "\n" + DropSummary(_snapshot.Metrics)
+        + "\n" + SenderSummary(_snapshot.Diagnostics?.Transport)
         + "\n" + L.Format("Local padded output frames: {0}; wholly padded capture pulls: {1}", MonitorPaddedFrames, MonitorFullyPaddedPackets)
         + (ActionHint.Length > 0 ? "\n" + ActionHint : "") + "\n" + System.Text.Json.JsonSerializer.Serialize(_snapshot.Diagnostics, AppSettings.JsonOptions);
     /// <summary>Write the current engine's redacted diagnostic bundle into the log folder.</summary>

@@ -57,11 +57,13 @@ internal static class UiDiagnostics
                 "legacy capture reports the raw total while both drop categories stay unavailable on screen and in Copy", checks);
             await VerifyMonitorChainAsync(window, app, factory, checks);
             await VerifyFeedbackAsync(window, app, factory, checks);
+            await VerifyTimelineAsync(window, app, factory, checks);
 
             await MetricsAsync(app, factory, 710, ("dropped_frames", 70_000L), ("playback_dropped_frames", 0UL),
                 ("input_format", "f32/48000/2ch"), ("bit_exact", false), ("slips", 0L));
             await Pump();
             await CopyAsync(window, app, writer, store, factory, audio, checks, "Streaming after setup");
+            Check(ReportsShift(writer.Last), "Copy reports the timeline shift separately from silence recoveries", checks);
             Check(DropValues(window) == ("0", "70000", "70000") && ReportsDrops(writer.Last, "0", "70000", "70000"),
                 "setup and standby can account for the entire raw total while playback has zero drops", checks);
             var input = $"{48_000:N0} Hz";
@@ -132,6 +134,7 @@ internal static class UiDiagnostics
                 "actual pre-fault Monitor text retains its own capture-padding snapshot", checks);
             Check(DropValues(window) == ("9", "70000", "70009") && ReportsDrops(before.Text, "9", "70000", "70009"),
                 "reopened Monitor and the pre-fault summary retain live, setup and total drop counts", checks);
+            Check(ReportsShift(before.Text), "the pre-fault sender summary retains the last shift with zero silence recoveries", checks);
             await CopyAsync(window, app, writer, store, factory, audio, checks, "Error");
             Check(writer.Last.Contains("synthetic receiver fault", StringComparison.Ordinal) && writer.Last.Contains("705", StringComparison.Ordinal),
                 "Error diagnostics include the original failure and retained padding metrics", checks);
@@ -199,6 +202,35 @@ internal static class UiDiagnostics
         return lines.Contains(L.Get("Frames dropped during playback") + " · " + playback)
             && lines.Contains(L.Get("Frames dropped outside playback") + " · " + outside)
             && lines.Contains(L.Get("Total local dropped frames") + " · " + total);
+    }
+
+    private static bool ReportsShift(string text)
+    {
+        var lines = text.Split('\n');
+        return lines.Contains(L.Get("Sender silence recoveries") + " · 0")
+            && lines.Contains(L.Get("Sender timeline shifts") + " · 1")
+            && lines.Contains(L.Get("Last timeline shift") + $" · {12.345m} ms");
+    }
+
+    private static async Task VerifyTimelineAsync(SettingsWindow window, AppViewModel app, Factory factory, List<string> checks)
+    {
+        var shifts = Metric(window, nameof(app.MonitorTimelineShifts));
+        var duration = Metric(window, nameof(app.MonitorLastShift));
+        Check(shifts.Text == "—" && duration.Text == "—", "older transport reports supply no shift measurements", checks);
+        async Task Report(int uptime, int count, int? shift)
+        {
+            var received = Snapshot(app.Session, item => item.Diagnostics?.Transport?.SessionUptimeMs == uptime);
+            factory.Latest.Emit(new { @event = "transport_metrics", session_uptime_ms = uptime,
+                sender_late_recoveries = 0, timeline_gap_filled = 0, timeline_reanchored = count, timeline_reanchor_shift_us = shift });
+            await received; await Pump();
+        }
+        await Report(6000, 0, 0);
+        Check(shifts.Text == "0" && duration.Text == "—", "no shifts leaves the last shift duration unavailable", checks);
+        await Report(7000, 1, null);
+        Check(shifts.Text == "1" && duration.Text == "—", "a missing shift duration does not hide the event count", checks);
+        await Report(8000, 1, 12345);
+        Check(Metric(window, nameof(app.MonitorRecoveries)).Text == "0" && shifts.Text == "1" && duration.Text == $"{12.345m} ms",
+            "Monitor shows the sender shift in milliseconds independently of silence recovery", checks);
     }
 
     private static async Task VerifyFeedbackAsync(SettingsWindow window, AppViewModel app, Factory factory, List<string> checks)

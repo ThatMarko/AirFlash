@@ -15,7 +15,7 @@ namespace AirFlash.Core;
 /// </remarks>
 public static class DiagnosticExport
 {
-    private static readonly JsonSerializerOptions CaptureOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+    private static readonly JsonSerializerOptions MeasurementOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
     private static readonly Regex MacPair = new(@"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex MacBare = new(@"\b[0-9A-Fa-f]{12}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex Ipv4Mapped = new(@"(?i)(?<![0-9A-Fa-f:])::ffff:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -132,7 +132,7 @@ public static class DiagnosticExport
                         ? ["underrun_packets", "padded_frames", "fully_padded_packets", "dropped_frames", "playback_dropped_frames",
                             "outside_playback_dropped_frames", "overflow_events", "discontinuities", "discontinuities_ignored",
                             "scheduled_silence_frames", "slips", "rebinds", "silent_probes", "rebind_storms"]
-                        : ["sender_late_recoveries", "skipped_packets", "timeline_gap_filled", "events_dropped", "input_drops",
+                        : ["sender_late_recoveries", "skipped_packets", "timeline_gap_filled", "timeline_reanchored", "events_dropped", "input_drops",
                             "capture_glitches", "underruns_active", "underruns_idle"]);
                     // IDs can increase as members leave and rejoin. Bound the number in each report.
                     var members = report.Source == "transport_metrics" ? report.Members?
@@ -274,7 +274,16 @@ public static class DiagnosticExport
                 capture.OverflowEvents, capture.Discontinuities, capture.DiscontinuitiesIgnored,
                 capture.ScheduledSilenceFrames, capture.Slips, capture.SlipInterval, capture.Rebinds,
                 capture.SilentProbes, capture.RebindStorms, Resampled = !capture.BitExact
-            }, CaptureOptions);
+            }, MeasurementOptions);
+        }
+        if (diagnostics.Transport is { } transport)
+        {
+            writer.WritePropertyName("transport");
+            JsonSerializer.Serialize(writer, new
+            {
+                transport.SenderLateRecoveries, transport.TimelineGapFilled, transport.TimelineReanchored,
+                transport.TimelineReanchorShiftUs, transport.MaxSendLatenessUs, transport.SkippedPackets
+            }, MeasurementOptions);
         }
         writer.WritePropertyName("last_fault");
         if (diagnostics.LastFault is { } lastFault) WriteNotice(writer, lastFault, tokens);
@@ -302,6 +311,8 @@ public static class DiagnosticExport
     {
         writer.WriteStartObject();
         if (notice.ReceivedAt is { } receivedAt) writer.WriteString("received_at", receivedAt);
+        if (notice.LateMs is double late && double.IsFinite(late)) writer.WriteNumber("late_ms", late);
+        if (notice.ShiftMs is double shift && double.IsFinite(shift)) writer.WriteNumber("shift_ms", shift);
         WriteSafeString(writer, "code", notice.Code, tokens);
         WriteSafeString(writer, "channel", notice.Channel, tokens);
         WriteNullableBool(writer, "retryable", notice.Retryable);

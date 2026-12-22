@@ -9,6 +9,92 @@ public sealed class PlaybackCounterHistoryTests
     private static readonly DateTimeOffset Receipt = DateTimeOffset.Parse("2026-01-01T00:00:00Z");
 
     [Fact]
+    public void TimelineShiftsAreIndependentOfSilenceAndOnlyTheCountIsCumulative()
+    {
+        static TransportMetrics Report(int count, long shift) => TransportMetrics.Parse(JsonSerializer.SerializeToElement(new
+        {
+            sender_late_recoveries = 0, timeline_gap_filled = 0, timeline_reanchored = count,
+            timeline_reanchor_shift_us = shift, max_send_lateness_us = 12007,
+            members = new[] { new { host = "synthetic-private-host" } }
+        }));
+        var history = new PlaybackCounterHistory();
+        history.Begin(1, 1);
+        Assert.Null(history.ObserveTransport(Receipt, Report(0, 0)));
+        var first = Report(1, 22007);
+        var delta = Assert.Single(history.ObserveTransport(Receipt, first)!);
+        Assert.Equal("timeline_reanchored", Assert.Single(delta.Counters!).Key);
+        Assert.Equal(1UL, delta.Counters!["timeline_reanchored"]);
+        var latest = Report(2, 13000);
+        var entries = history.ObserveTransport(Receipt, latest)!;
+        Assert.Equal(1UL, Assert.Single(entries[^1].Counters!).Value);
+        var warning = EngineNotice.Parse(JsonSerializer.SerializeToElement(new
+        {
+            code = "timeline_reanchored", channel = "scheduler", late_ms = 12.007, shift_ms = 13.0,
+            metadata = "synthetic-private-metadata"
+        }));
+        var diagnostics = new PlaybackDiagnostics(Transport: latest) { WarningHistory = [warning] };
+        var copied = JsonSerializer.SerializeToElement(diagnostics, AppSettings.JsonOptions);
+        var json = DiagnosticExport.Compose("test", "test", null, entries, null, diagnostics);
+        Assert.DoesNotContain("synthetic-private", json);
+        using var doc = JsonDocument.Parse(json);
+        var playback = doc.RootElement.GetProperty("playback_diagnostics");
+        Assert.Equal(1UL, doc.RootElement.GetProperty("counter_delta_history")[0].GetProperty("counters").Unsigned("timeline_reanchored"));
+        foreach (var (root, warnings) in new[] { (copied, "warning_history"), (playback, "warnings") })
+        {
+            var transport = root.GetProperty("transport");
+            Assert.Equal(0, transport.Integer("sender_late_recoveries"));
+            Assert.Equal(0, transport.Integer("timeline_gap_filled"));
+            Assert.Equal(2, transport.Integer("timeline_reanchored"));
+            Assert.Equal(13000, transport.Integer("timeline_reanchor_shift_us"));
+            Assert.Equal(12007, transport.Number("max_send_lateness_us"));
+            var notice = root.GetProperty(warnings)[0];
+            Assert.Equal(12.007, notice.Number("late_ms"));
+            Assert.Equal(13, notice.Number("shift_ms"));
+        }
+    }
+
+    [Theory]
+    [InlineData(null, 1234, null)]
+    [InlineData(0, 0, null)]
+    [InlineData(2, -1, null)]
+    [InlineData(2, null, null)]
+    [InlineData(2, 0, 0L)]
+    [InlineData(2, 1234, 1234L)]
+    public void ShiftDurationNeedsAnEventAndAValidMeasurement(int? count, int? raw, long? expected)
+    {
+        var report = TransportMetrics.Parse(JsonSerializer.SerializeToElement(new
+        {
+            timeline_reanchored = count, timeline_reanchor_shift_us = raw
+        }));
+        Assert.Equal((ulong?)count, report.TimelineReanchored);
+        Assert.Equal(expected, report.TimelineReanchorShiftUs);
+    }
+
+    [Fact]
+    public void TimelineTimingFieldsStayScopedAndFinite()
+    {
+        using var payload = JsonDocument.Parse("""
+            {"channel":"scheduler","code":"timeline_reanchored","late_ms":1e400,"shift_ms":8.223,"max_send_lateness_us":1e400}
+            """);
+        var notice = EngineNotice.Parse(payload.RootElement);
+        Assert.Null(notice.LateMs);
+        Assert.Equal(8.223, notice.ShiftMs);
+        Assert.Null(TransportMetrics.Parse(payload.RootElement).MaxSendLatenessUs);
+        var negative = EngineNotice.Parse(JsonSerializer.SerializeToElement(new
+        {
+            channel = "scheduler", code = "timeline_reanchored", late_ms = -1, shift_ms = -2
+        }));
+        Assert.Null(negative.LateMs);
+        Assert.Null(negative.ShiftMs);
+        var other = EngineNotice.Parse(JsonSerializer.SerializeToElement(new
+        {
+            channel = "feedback", code = "timeline_reanchored", late_ms = 1, shift_ms = 2
+        }));
+        Assert.Null(other.LateMs);
+        Assert.Null(other.ShiftMs);
+    }
+
+    [Fact]
     public void SplitRequiresConsistentReadingsAndDoesNotTurnResetsIntoDrops()
     {
         static StreamMetrics Report(long? total, long? live) => StreamMetrics.Parse(JsonSerializer.SerializeToElement(new

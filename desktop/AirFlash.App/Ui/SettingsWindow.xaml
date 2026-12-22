@@ -384,14 +384,26 @@
           </Border>
           <Border Style="{StaticResource Card}" Margin="0,0,10,12">
             <StackPanel>
-              <TextBlock Text="{loc:Text 'Sender recovery count'}" Style="{StaticResource Hint}"/>
-              <TextBlock Text="{Binding App.MonitorRecoveries}" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
+              <TextBlock Text="{loc:Text 'Sender silence recoveries'}" Style="{StaticResource Hint}" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding App.MonitorRecoveries}" TextWrapping="Wrap" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
             </StackPanel>
           </Border>
           <Border Style="{StaticResource Card}" Margin="0,0,10,12">
             <StackPanel>
               <TextBlock Text="{loc:Text 'Reconnects during this playback'}" Style="{StaticResource Hint}"/>
               <TextBlock Text="{Binding App.MonitorReconnects}" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}" Margin="0,0,10,12">
+            <StackPanel>
+              <TextBlock Text="{loc:Text 'Sender timeline shifts'}" Style="{StaticResource Hint}" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding App.MonitorTimelineShifts}" TextWrapping="Wrap" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}" Margin="0,0,10,12">
+            <StackPanel>
+              <TextBlock Text="{loc:Text 'Last timeline shift'}" Style="{StaticResource Hint}" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding App.MonitorLastShift}" TextWrapping="Wrap" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
             </StackPanel>
           </Border>
         </UniformGrid>
