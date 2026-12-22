@@ -134,23 +134,29 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
     public string MonitorLatency => _snapshot.Metrics?.CaptureToSendP95 is { } ms ? $"{ms:F1} ms" : "—";
     public string MonitorQueue => _snapshot.Metrics?.MaxQueueAge is { } ms ? $"{ms:F1} ms" : "—";
     public string MonitorUnderruns => _snapshot.Metrics?.Underruns?.ToString() ?? "—";
+    public string MonitorPlaybackDrops => _snapshot.Metrics?.PlaybackDroppedFrames?.ToString() ?? "—";
+    public string MonitorOutsidePlaybackDrops => _snapshot.Metrics?.OutsidePlaybackDroppedFrames?.ToString() ?? "—";
     public string MonitorDrops => _snapshot.Metrics?.DroppedFrames?.ToString() ?? "—";
     public string MonitorPaddedFrames => _snapshot.Metrics?.PaddedFrames?.ToString() ?? "—";
     public string MonitorFullyPaddedPackets => _snapshot.Metrics?.FullyPaddedPackets?.ToString() ?? "—";
     public string MonitorRate => _snapshot.Metrics is { InputRate: > 0 } m ? $"{m.InputRate:N0} Hz" : "—";
     public string MonitorStreamRate => _snapshot.StreamRate is { } rate and > 0 ? $"{rate:N0} Hz · 16-bit" : "—";
-    /// <summary>Capture format -> whether it was copied or resampled -> stream rate.</summary>
+    public string MonitorCorrections => _snapshot.Metrics?.Slips?.ToString() ?? "—";
+    // The engine's bit_exact flag describes rate conversion. Float input, gain,
+    // EQ and fades can still require quantization on the direct path.
     public string MonitorChain
     {
         get
         {
             if (_snapshot.Metrics is not { InputFormat: { Length: > 0 } input } metrics) return "—";
-            var path = metrics.BitExact == true ? L.Get("bit-exact") : L.Get("resampled");
-            var rate = _snapshot.StreamRate is { } stream and > 0 ? $" → {stream:N0} Hz · 16-bit" : "";
-            var slips = metrics.Slips is { } count and > 0 ? " · " + L.Format("{0} one-frame corrections", count) : "";
-            return $"{input} → {path}{rate}{slips}";
+            var path = metrics.BitExact switch { true => L.Get("no resampling"), false => L.Get("resampled"), null => L.Get("Unknown") };
+            return $"{input} → {path} → {MonitorStreamRate}";
         }
     }
+    private static string DropSummary(StreamMetrics? capture) =>
+        L.Get("Frames dropped during playback") + " · " + (capture?.PlaybackDroppedFrames?.ToString() ?? "—") + "\n"
+        + L.Get("Frames dropped outside playback") + " · " + (capture?.OutsidePlaybackDroppedFrames?.ToString() ?? "—") + "\n"
+        + L.Get("Total local dropped frames") + " · " + (capture?.DroppedFrames?.ToString() ?? "—");
     public string MonitorRecoveries => _snapshot.Diagnostics?.Transport?.SenderLateRecoveries?.ToString() ?? "—";
     public string MonitorSkipped => _snapshot.Diagnostics?.Transport?.SkippedPackets?.ToString() ?? "—";
     public string MonitorReconnects => _snapshot.Diagnostics?.ReconnectCount.ToString() ?? "—";
@@ -166,7 +172,9 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         {
             if (_snapshot.Diagnostics is not { LastFault: not null } diagnostics) return "—";
             var capture = diagnostics.CaptureBeforeFault;
-            var summary = L.Format("Local underruns: {0}; local drops: {1}; local p95: {2}", capture?.Underruns?.ToString() ?? "—", capture?.DroppedFrames?.ToString() ?? "—", capture?.CaptureToSendP95 is { } ms ? $"{ms:F1} ms" : "—");
+            var summary = L.Get("Local underrun packets") + " · " + (capture?.Underruns?.ToString() ?? "—") + "\n"
+                + L.Get("Local capture-to-send p95") + " · " + (capture?.CaptureToSendP95 is { } ms ? $"{ms:F1} ms" : "—") + "\n"
+                + DropSummary(capture);
             summary += "\n" + L.Format("Local padded output frames: {0}; wholly padded capture pulls: {1}",
                 capture?.PaddedFrames?.ToString() ?? "—", capture?.FullyPaddedPackets?.ToString() ?? "—");
             if (diagnostics.TransportBeforeFault is { } transport)
@@ -768,9 +776,10 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         {
             [nameof(MonitorLatency)] = MonitorLatency, [nameof(MonitorQueue)] = MonitorQueue,
             [nameof(MonitorUnderruns)] = MonitorUnderruns, [nameof(MonitorDrops)] = MonitorDrops,
+            [nameof(MonitorPlaybackDrops)] = MonitorPlaybackDrops, [nameof(MonitorOutsidePlaybackDrops)] = MonitorOutsidePlaybackDrops,
             [nameof(MonitorPaddedFrames)] = MonitorPaddedFrames, [nameof(MonitorFullyPaddedPackets)] = MonitorFullyPaddedPackets,
             [nameof(MonitorRate)] = MonitorRate, [nameof(MonitorStreamRate)] = MonitorStreamRate,
-            [nameof(MonitorChain)] = MonitorChain,
+            [nameof(MonitorChain)] = MonitorChain, [nameof(MonitorCorrections)] = MonitorCorrections,
             [nameof(MonitorRecoveries)] = MonitorRecoveries,
             [nameof(MonitorSkipped)] = MonitorSkipped, [nameof(MonitorReconnects)] = MonitorReconnects,
             [nameof(MonitorSessionUptime)] = MonitorSessionUptime, [nameof(MonitorWarnings)] = MonitorWarnings,
@@ -1342,7 +1351,12 @@ public sealed class AppViewModel : ObservableObject, IAsyncDisposable
         }
         ResetCompleted?.Invoke();
     }
-    public string Diagnostics() => $"AirFlash {AppPaths.DisplayVersion} / WPF\n" + L.Format("Engine: {0}\nStatus: {1}\n{2}\nLocal p95: {3}\nQueue age: {4}\nUnderruns: {5}; drops: {6}\nEnd-to-end latency: not measured", EngineVersion, StatusTitle, StatusDetail, MonitorLatency, MonitorQueue, MonitorUnderruns, MonitorDrops)
+    public string Diagnostics() => $"AirFlash {AppPaths.DisplayVersion} / WPF\n" + L.Format("Engine: {0}\nStatus: {1}\n{2}\nLocal p95: {3}\nQueue age: {4}\nUnderruns: {5}\nEnd-to-end latency: not measured", EngineVersion, StatusTitle, StatusDetail, MonitorLatency, MonitorQueue, MonitorUnderruns)
+        + "\n" + L.Get("Input sample rate") + " · " + MonitorRate
+        + "\n" + L.Get("Stream sample rate") + " · " + MonitorStreamRate
+        + "\n" + L.Get("Audio chain") + " · " + MonitorChain
+        + "\n" + L.Get("One-frame corrections") + " · " + MonitorCorrections
+        + "\n" + DropSummary(_snapshot.Metrics)
         + "\n" + L.Format("Local padded output frames: {0}; wholly padded capture pulls: {1}", MonitorPaddedFrames, MonitorFullyPaddedPackets)
         + (ActionHint.Length > 0 ? "\n" + ActionHint : "") + "\n" + System.Text.Json.JsonSerializer.Serialize(_snapshot.Diagnostics, AppSettings.JsonOptions);
     /// <summary>Write the current engine's redacted diagnostic bundle into the log folder.</summary>
@@ -1479,12 +1493,14 @@ public sealed class TransportMemberViewModel(MemberTransportMetrics metrics) : O
     public void Update(MemberTransportMetrics value) { if (Metrics == value) return; Metrics = value; Notify(nameof(Summary)); }
     public string Host => Metrics.Host;
     private static string Count(long? value) => value?.ToString() ?? "—";
+    private string FeedbackStatus => Metrics.FeedbackDegraded == true || Metrics.FeedbackDelayed == true
+        ? L.Get("Delayed") : Metrics.FeedbackRttMs is not null ? L.Get("Responding") : "—";
     public string Summary => string.Join("\n", new[]
     {
         L.Format("Packets sent: {0}; send errors: {1}; sync errors: {2}", Count(Metrics.PacketsSent), Count(Metrics.SendErrors), Count(Metrics.SyncErrors)),
         L.Format("Retransmission requests: {0}; packets resent: {1}", Count(Metrics.RetransmitRequests), Count(Metrics.RetransmitsSent)),
         L.Format("Not cached: {0}; expired: {1}; queue drops: {2}; resend errors: {3}", Count(Metrics.RetransmitMissing), Count(Metrics.RetransmitExpired), Count(Metrics.RetransmitQueueDrops), Count(Metrics.RetransmitSendErrors)),
-        L.Format("Feedback: {0}; last successful response: {1}; failures: {2}", Metrics.FeedbackDelayed == true ? L.Get("Delayed") : Metrics.FeedbackRttMs is not null ? L.Get("Responding") : "—", Metrics.FeedbackRttMs is { } ms ? $"{ms:F1} ms" : "—", Count(Metrics.FeedbackFailures)),
+        L.Format("Feedback: {0}; last successful response: {1}; failures: {2}", FeedbackStatus, Metrics.FeedbackRttMs is { } ms ? $"{ms:F1} ms" : "—", Count(Metrics.FeedbackFailures)),
         L.Format("Receiver delay parameter: {0} ({1})", Metrics.ReceiverLatencyMs is { } latency ? $"{latency:F1} ms" : "—", Metrics.ReceiverLatencyEstimated is { } estimated ? estimated ? L.Get("Requested value") : L.Get("Receiver-reported value") : "—")
     });
 }

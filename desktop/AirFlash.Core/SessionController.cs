@@ -26,6 +26,35 @@ public sealed record StreamMetrics(double? CaptureToSendP95 = null, double? MaxQ
 
     public ulong? PaddedFrames { get; init; }
     public ulong? FullyPaddedPackets { get; init; }
+    public ulong? PlaybackDroppedFrames { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.Never)]
+    public ulong? OutsidePlaybackDroppedFrames => DroppedFrames is long total && total >= 0
+        && PlaybackDroppedFrames is ulong live && live <= (ulong)total ? (ulong)total - live : null;
+    public ulong? OverflowEvents { get; init; }
+    public ulong? Discontinuities { get; init; }
+    public ulong? DiscontinuitiesIgnored { get; init; }
+    public ulong? ScheduledSilenceFrames { get; init; }
+
+    internal static StreamMetrics Parse(JsonElement metrics)
+    {
+        long? Count(string name) => metrics.Integer(name) is long count && count >= 0 ? count : null;
+        var total = Count("dropped_frames");
+        var live = metrics.Unsigned("playback_dropped_frames");
+        var inputRate = metrics.Integer("input_rate") is long rate and > 0 and <= int.MaxValue ? (int?)rate : null;
+        return new(metrics.Number("capture_to_send_p95_ms"), metrics.Number("max_queue_age_ms"), Count("underrun_packets"), total,
+            inputRate, Count("rebinds"), Count("silent_probes"), Count("rebind_storms"),
+            metrics.Text("input_format") is { Length: > 0 } format ? format : null,
+            inputRate.HasValue ? metrics.Boolean("bit_exact") : null, Count("slips"), metrics.Number("slip_interval_s"))
+        {
+            PaddedFrames = metrics.Unsigned("padded_frames"),
+            FullyPaddedPackets = metrics.Unsigned("fully_padded_packets"),
+            PlaybackDroppedFrames = total is long frames && live <= (ulong)frames ? live : null,
+            OverflowEvents = metrics.Unsigned("overflow_events"),
+            Discontinuities = metrics.Unsigned("discontinuities"),
+            DiscontinuitiesIgnored = metrics.Unsigned("discontinuities_ignored"),
+            ScheduledSilenceFrames = metrics.Unsigned("scheduled_silence_frames")
+        };
+    }
 }
 public sealed record SessionSnapshot(PlaybackState State, Receiver? Receiver = null, string Message = "", StreamMetrics? Metrics = null, int TargetLatency = 0, PlaybackDiagnostics? Diagnostics = null, int StreamRate = 0, DeviceVolumeState? DeviceVolume = null, IReadOnlyDictionary<string, DeviceVolumeState>? MemberVolumes = null)
 {
@@ -1109,11 +1138,11 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
         var negotiated = _diagnostics.Negotiated is { Count: > 0 } list
             ? $"{list[0].Text("codec", "auto")}/{list[0].Text("transport", "auto")}"
             : "auto";
-        var path = metrics.BitExact == true ? "bit-exact" : "resample";
-        var dither = metrics.BitExact == true ? "no dither" : "tpdf dither";
+        // A direct rate path can still apply gain, EQ, splices or sample conversion.
+        var path = metrics.BitExact switch { true => "no resampling", false => "resampled", null => "rate path unknown" };
         var equalizer = _settings.Equalizer.Enabled ? "eq on" : "eq off";
         var gain = _receiver is null ? "1.00" : $"{Gain(_receiver):0.00}";
-        return $"Audio chain: {metrics.InputFormat ?? "unknown"} -> {path} ({dither}) -> {negotiated} {rate} Hz -> gain {gain} -> {equalizer} -> slips {metrics.Slips ?? 0}";
+        return $"Audio chain: {metrics.InputFormat ?? "unknown"} -> {path} -> {negotiated} {rate} Hz -> gain {gain} -> {equalizer} -> slips {metrics.Slips?.ToString(CultureInfo.InvariantCulture) ?? "unknown"}";
     }
     // An identity migration can persist a panel edit before its normal flush.
     // Only forward the saved gain, never the catalog's transport settings.
@@ -1477,7 +1506,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                     {
                         if (epoch == _generation)
                         {
-                            _diagnostics = _diagnostics with { Transport = null, Warnings = [], Negotiated = [], ClockStatus = null, WarningHistory = [], PeerInfo = [] };
+                            _diagnostics = _diagnostics with { Capture = null, Transport = null, Warnings = [], Negotiated = [], ClockStatus = null, SchedulerStatus = null, WarningHistory = [], PeerInfo = [] };
                             _warnings.Clear(); _deviceVolume = new(); _memberVolumes.Clear(); _memberHosts.Clear();
                             foreach (var member in receiver.Members)
                                 _memberHosts[member.Id] = member.IsGroup ? member.Id : hosts[member.Id];
@@ -1486,7 +1515,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             if (_receiver is { } current && !ReferenceEquals(receiver, current))
                                 RemapReceiverIdentities(receiver, current);
                             _volumeEdit?.Cancel();
-                            _snapshot = _snapshot with { Metrics = null };
+                            _snapshot = _snapshot with { Metrics = null, StreamRate = 0 };
                         }
                     }
                     Publish(epoch, PlaybackState.Connecting, retryFault is not null ? L.Format("Reconnecting ({0}/{1})", attempts, settings.MaxReconnectAttempts) : L.Get("Connecting…"), failure: retryFault, isRetrying: retryFault is not null);
@@ -1680,6 +1709,8 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                                     if (_diagnosticReply is { } pending) pending.Reply.TrySetResult(pending.Fallback);
                                 }
                                 ObserveNativeEpochLocked(item.Integer("session_epoch"));
+                                var reported = item.Integer("sample_rate");
+                                _snapshot = _snapshot with { StreamRate = reported is 44100 or 48000 ? (int)reported.Value : sampleRate };
                                 _transportStreaming = true;
                             }
                             await ApplyLocalMuteAsync().ConfigureAwait(false);
@@ -1692,7 +1723,17 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             counterHistory.End();
                             retryFault = null;
                             recoveryHealth.ResetStability();
-                            lock (_sync) _adaptive.Suspend();
+                            lock (_sync)
+                            {
+                                if (epoch != _generation) continue;
+                                _adaptive.Suspend();
+                                _diagnostics = _diagnostics with { Transport = null, ClockStatus = null, SchedulerStatus = null };
+                                if (item.Text("reason") is "application_unavailable" or "application_ambiguous")
+                                {
+                                    _snapshot = _snapshot with { Metrics = null };
+                                    _diagnostics = _diagnostics with { Capture = null };
+                                }
+                            }
                             startedAt = Stopwatch.GetTimestamp();
                             await RestoreAudioAsync().ConfigureAwait(false);
                             var message = item.Text("reason") switch
@@ -1707,7 +1748,18 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         {
                             counterHistory.End();
                             recoveryHealth.BeginAttempt(hosts.Values);
-                            lock (_sync) _adaptive.Resume(_adaptiveInitial);
+                            lock (_sync)
+                            {
+                                if (epoch != _generation) continue;
+                                _adaptive.Resume(_adaptiveInitial);
+                                // An application can be replaced directly, with no intervening standby.
+                                if (_snapshot.State is PlaybackState.Streaming or PlaybackState.Standby)
+                                {
+                                    _snapshot = _snapshot with { Metrics = null, StreamRate = sampleRate };
+                                    _diagnostics = _diagnostics with { Capture = null, Transport = null, ClockStatus = null, SchedulerStatus = null,
+                                        Negotiated = [], PeerInfo = [] };
+                                }
+                            }
                             startedAt = 0; deadline = DateTime.UtcNow + _timing.Connect;
                             // Native also emits resuming before its first stream.
                             // If this worker is already retrying, keep that status and fault.
@@ -1766,7 +1818,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                         }
                         else if (kind == "warning")
                         {
-                            var notice = EngineNotice.Parse(item);
+                            var notice = EngineNotice.Parse(item) with { ReceivedAt = _clock.GetUtcNow() };
                             if (startedAt != 0 && (notice.Channel is "feedback" or "clock" or "preemption") && notice.Recovered != true)
                                 recoveryHealth.ResetStability();
                             lock (_sync)
@@ -1791,7 +1843,7 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             var current = Snapshot;
                             Publish(epoch, current.State, current.Message, isRetrying: current.IsRetrying);
                         }
-                        else if (kind == "transport_metrics" && startedAt != 0)
+                        else if (kind == "transport_metrics" && startedAt != 0 && Snapshot.State == PlaybackState.Streaming)
                         {
                             var receivedAt = _clock.GetUtcNow();
                             var metrics = TransportMetrics.Parse(item);
@@ -1836,26 +1888,19 @@ public sealed class SessionController(IEngineFactory factory, IAudioService audi
                             }
                             var current = Snapshot; Publish(epoch, current.State, current.Message, isRetrying: current.IsRetrying);
                         }
-                        else if (kind == "capture_metrics" && item.TryGetProperty("metrics", out var metrics))
+                        else if (kind == "capture_metrics" && item.TryGetProperty("metrics", out var metrics) && metrics.ValueKind == JsonValueKind.Object)
                         {
                             var receivedAt = _clock.GetUtcNow();
-                            var parsed = new StreamMetrics(metrics.Number("capture_to_send_p95_ms"), metrics.Number("max_queue_age_ms"), metrics.Integer("underrun_packets"), metrics.Integer("dropped_frames"), metrics.Integer("input_rate") is { } rate ? (int)rate : null,
-                                metrics.Integer("rebinds"), metrics.Integer("silent_probes"), metrics.Integer("rebind_storms"),
-                                metrics.Text("input_format") is { Length: > 0 } format ? format : null, metrics.Boolean("bit_exact"), metrics.Integer("slips"), metrics.Number("slip_interval_s"))
-                            {
-                                PaddedFrames = metrics.Unsigned("padded_frames"),
-                                FullyPaddedPackets = metrics.Unsigned("fully_padded_packets")
-                            };
+                            var parsed = StreamMetrics.Parse(metrics);
                             lock (_sync)
                             {
                                 if (epoch != _generation) continue;
-                                if (counterHistory.ObserveCapture(receivedAt, parsed) is { } history)
-                                    _diagnostics = _diagnostics with { CounterDeltaHistory = history };
+                                var history = counterHistory.ObserveCapture(receivedAt, parsed);
+                                _diagnostics = _diagnostics with { Capture = parsed, CounterDeltaHistory = history ?? _diagnostics.CounterDeltaHistory };
                             }
                             var current = Snapshot;
-                            // Preserve upstream's one-per-format audio-chain evidence.
-                            if (parsed.InputFormat is { } chainInput && chainInput != current.Metrics?.InputFormat)
-                                log?.Invoke(ChainLine(parsed, sampleRate));
+                            if (parsed.InputFormat is { } chainInput && (chainInput != current.Metrics?.InputFormat || parsed.BitExact != current.Metrics.BitExact))
+                                log?.Invoke(ChainLine(parsed, current.StreamRate));
                             Publish(epoch, current.State, current.Message, metrics: parsed, isRetrying: current.IsRetrying);
                         }
                         await CheckAdaptiveAsync(connection, session, epoch, cancellation).ConfigureAwait(false);

@@ -147,6 +147,7 @@ public sealed class CapturePaddingMetricsTests
         first.Capture(new { padded_frames = 800 });
         var resumed = await snapshots.NextAsync(s => s.Metrics?.PaddedFrames == 800);
         Assert.Same(initial.Diagnostics.CounterDeltaHistory, resumed.Diagnostics!.CounterDeltaHistory);
+        Assert.Null(resumed.Diagnostics.Transport);
         first.Fault(retryable: true);
 
         await second.Started.Task.WaitAsync(Deadline);
@@ -161,6 +162,28 @@ public sealed class CapturePaddingMetricsTests
         Assert.Equal(20UL, history[^1].Counters!["padded_frames"]);
         var copied = JsonSerializer.SerializeToElement(current.Diagnostics, AppSettings.JsonOptions);
         Assert.Equal(3, copied.GetProperty("counter_delta_history").GetArrayLength());
+    }
+
+    [Fact]
+    public async Task ReportedStreamRateAndCaptureCountersReachCopiedDiagnosticsWithoutCountingSetupAsPlayback()
+    {
+        var connection = new Connection(autoStreaming: false);
+        await using var controller = TestSessionController.Create(new Factory(connection), new Audio(), timing: Timing);
+        using var snapshots = new Snapshots(controller);
+        await controller.StartAsync(Receiver(), Settings(48000));
+        await connection.Started.Task.WaitAsync(Deadline);
+        connection.Emit(new { @event = "streaming", sample_rate = 44100, session_epoch = 1 });
+        connection.Emit(new { @event = "warning", channel = "clock", code = "clock_frozen", recovered = false });
+        connection.Capture(new { input_rate = 48000, dropped_frames = 80000, playback_dropped_frames = 0, bit_exact = false });
+        var current = await snapshots.NextAsync(s => s.Metrics?.DroppedFrames == 80000);
+        Assert.Equal(44100, current.StreamRate);
+        var copied = JsonSerializer.SerializeToElement(current.Diagnostics, AppSettings.JsonOptions);
+        var capture = copied.GetProperty("capture");
+        Assert.Equal(48000, capture.Integer("input_rate"));
+        Assert.Equal(80000, capture.Integer("dropped_frames"));
+        Assert.Equal(0, capture.Integer("playback_dropped_frames"));
+        Assert.Equal(80000, capture.Integer("outside_playback_dropped_frames"));
+        Assert.True(copied.GetProperty("warning_history")[0].GetProperty("received_at").TryGetDateTimeOffset(out _));
     }
 
     [Theory]
@@ -244,6 +267,39 @@ public sealed class CapturePaddingMetricsTests
     }
 
     [Fact]
+    public async Task ApplicationReplacementWithoutStandbyClearsOldWorkerObservationsBeforeFirstReport()
+    {
+        var connection = new Connection();
+        await using var controller = TestSessionController.Create(new Factory(connection), new Audio(), timing: Timing);
+        using var snapshots = new Snapshots(controller);
+        var settings = Settings();
+        settings.CaptureMode = "application";
+        settings.CaptureApplicationPath = @"C:\Synthetic\Replacement.exe";
+        await controller.StartAsync(Receiver(), settings);
+        await snapshots.NextAsync(s => s.State == PlaybackState.Streaming);
+        connection.Emit(new { @event = "clock_status", phase = "ready" });
+        connection.Emit(new { @event = "scheduler_status", registered = true });
+        connection.Emit(new { @event = "transport_metrics", session_epoch = 1, session_uptime_ms = 9000 });
+        connection.Capture(new { input_rate = 44100, dropped_frames = 12, playback_dropped_frames = 4 });
+        var old = await snapshots.NextAsync(s => s.Metrics?.DroppedFrames == 12);
+        Assert.NotNull(old.Diagnostics!.ClockStatus);
+        Assert.NotNull(old.Diagnostics.SchedulerStatus);
+        Assert.NotNull(old.Diagnostics.Transport);
+        connection.Emit(new { @event = "resuming" });
+        var pending = await snapshots.NextAsync(s => s.State == PlaybackState.Connecting);
+        Assert.Null(pending.Metrics);
+        connection.Emit(new { @event = "streaming", sample_rate = 48000, session_epoch = 2 });
+        var fresh = await snapshots.NextAsync(s => s.State == PlaybackState.Streaming);
+        Assert.Null(fresh.Metrics);
+        Assert.Null(fresh.Diagnostics!.Capture);
+        Assert.Null(fresh.Diagnostics.Transport);
+        Assert.Null(fresh.Diagnostics.SchedulerStatus);
+        Assert.Null(fresh.Diagnostics.ClockStatus);
+        Assert.Equal(48000, fresh.StreamRate);
+        Assert.Equal(4UL, old.Diagnostics.Capture!.PlaybackDroppedFrames);
+    }
+
+    [Fact]
     public async Task ReplacedApplicationCaptureWorkerCanResetCountersWithinOneEngineSession()
     {
         var connection = new Connection(); var factory = new Factory(connection);
@@ -256,9 +312,11 @@ public sealed class CapturePaddingMetricsTests
         var prior = await snapshots.NextAsync(snapshot => snapshot.Metrics?.Underruns == 3);
         var session = connection.Session;
         connection.Emit(new { @event = "standby", reason = "application_unavailable" });
-        connection.Capture(new { underrun_packets = 0, input_rate = 0 });
+        connection.Capture(new { underrun_packets = 0, input_rate = 0, bit_exact = false });
         var absent = await snapshots.NextAsync(snapshot => snapshot.State == PlaybackState.Standby && snapshot.Metrics?.Underruns == 0);
         Assert.Null(absent.Metrics!.PaddedFrames); Assert.Null(absent.Metrics.FullyPaddedPackets);
+        Assert.Null(absent.Metrics.BitExact);
+        Assert.Null(absent.Diagnostics!.Capture!.InputRate);
         connection.Emit(new { @event = "resuming" }); connection.Emit(new { @event = "streaming" });
         connection.Capture(new { underrun_packets = 0, padded_frames = 0UL, fully_padded_packets = 0UL, input_rate = 48000 });
         var fresh = await snapshots.NextAsync(snapshot => snapshot.State == PlaybackState.Streaming && snapshot.Metrics?.PaddedFrames == 0);

@@ -36,6 +36,21 @@ internal sealed class PlaybackCounterHistory
         Add(ref counters, "padded_frames", previous.PaddedFrames, current.PaddedFrames);
         Add(ref counters, "fully_padded_packets", previous.FullyPaddedPackets, current.FullyPaddedPackets);
         Add(ref counters, "dropped_frames", Unsigned(previous.DroppedFrames), Unsigned(current.DroppedFrames));
+        // A reset of one portion must not appear as an increase in the other.
+        if (current.PlaybackDroppedFrames >= previous.PlaybackDroppedFrames
+            && current.OutsidePlaybackDroppedFrames >= previous.OutsidePlaybackDroppedFrames)
+        {
+            Add(ref counters, "playback_dropped_frames", previous.PlaybackDroppedFrames, current.PlaybackDroppedFrames);
+            Add(ref counters, "outside_playback_dropped_frames", previous.OutsidePlaybackDroppedFrames, current.OutsidePlaybackDroppedFrames);
+        }
+        Add(ref counters, "overflow_events", previous.OverflowEvents, current.OverflowEvents);
+        Add(ref counters, "discontinuities", previous.Discontinuities, current.Discontinuities);
+        Add(ref counters, "discontinuities_ignored", previous.DiscontinuitiesIgnored, current.DiscontinuitiesIgnored);
+        Add(ref counters, "scheduled_silence_frames", previous.ScheduledSilenceFrames, current.ScheduledSilenceFrames);
+        Add(ref counters, "slips", Unsigned(previous.Slips), Unsigned(current.Slips));
+        Add(ref counters, "rebinds", Unsigned(previous.Rebinds), Unsigned(current.Rebinds));
+        Add(ref counters, "silent_probes", Unsigned(previous.SilentProbes), Unsigned(current.SilentProbes));
+        Add(ref counters, "rebind_storms", Unsigned(previous.RebindStorms), Unsigned(current.RebindStorms));
         return counters is null ? null : Append(new(receivedAt, _attempt, _sessionEpoch, "capture_metrics", counters));
     }
 
@@ -55,6 +70,12 @@ internal sealed class PlaybackCounterHistory
         Dictionary<string, ulong>? counters = null;
         Add(ref counters, "sender_late_recoveries", Unsigned(previous.SenderLateRecoveries), Unsigned(current.SenderLateRecoveries));
         Add(ref counters, "skipped_packets", Unsigned(previous.SkippedPackets), Unsigned(current.SkippedPackets));
+        Add(ref counters, "timeline_gap_filled", previous.TimelineGapFilled, current.TimelineGapFilled);
+        Add(ref counters, "events_dropped", previous.EventsDropped, current.EventsDropped);
+        Add(ref counters, "input_drops", previous.InputDrops, current.InputDrops);
+        Add(ref counters, "capture_glitches", previous.CaptureGlitches, current.CaptureGlitches);
+        Add(ref counters, "underruns_active", Unsigned(previous.UnderrunsActive), Unsigned(current.UnderrunsActive));
+        Add(ref counters, "underruns_idle", Unsigned(previous.UnderrunsIdle), Unsigned(current.UnderrunsIdle));
         var members = MemberChanges(previous.Members, _transport.Members);
         return counters is null && members is null ? null
             : Append(new(receivedAt, _attempt, _sessionEpoch, "transport_metrics", counters, members));
@@ -98,6 +119,8 @@ internal sealed class PlaybackCounterHistory
             Add(ref changes, "retransmit_expired", Unsigned(before.RetransmitExpired), Unsigned(member.RetransmitExpired));
             Add(ref changes, "retransmit_missing", Unsigned(before.RetransmitMissing), Unsigned(member.RetransmitMissing));
             Add(ref changes, "retransmit_queue_drops", Unsigned(before.RetransmitQueueDrops), Unsigned(member.RetransmitQueueDrops));
+            Add(ref changes, "retransmit_send_errors", Unsigned(before.RetransmitSendErrors), Unsigned(member.RetransmitSendErrors));
+            Add(ref changes, "feedback_failures", Unsigned(before.FeedbackFailures), Unsigned(member.FeedbackFailures));
             Add(ref changes, "media_send_errors", Unsigned(before.SendErrors), Unsigned(member.SendErrors));
             Add(ref changes, "sync_send_errors", Unsigned(before.SyncErrors), Unsigned(member.SyncErrors));
             if (changes is not null) (members ??= []).Add(new(number, changes) { ObservedHost = member.Host });

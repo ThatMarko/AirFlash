@@ -1487,7 +1487,7 @@ public sealed class SessionTests
         }
     }
     [Fact]
-    public async Task CaptureMetricsExposeTheChainAndLogItOncePerFormat()
+    public async Task CaptureMetricsExposeTheChainAndLogItOncePerFormatAndRatePath()
     {
         var process = new FakeConnection(); var logs = new ConcurrentQueue<string>();
         await using var controller = TestSessionController.Create(new FakeFactory(process), new FakeAudio(), logs.Enqueue, Fast);
@@ -1497,10 +1497,22 @@ public sealed class SessionTests
         var metrics = controller.Snapshot.Metrics!;
         Assert.True(metrics.BitExact); Assert.Equal(2, metrics.Slips);
         Assert.Equal(353UL, metrics.PaddedFrames); Assert.Equal(1UL, metrics.FullyPaddedPackets);
-        Assert.Contains(logs, line => line.StartsWith("Audio chain:") && line.Contains("pcm16/44100/2ch") && line.Contains("bit-exact"));
+        var direct = Assert.Single(logs, line => line.StartsWith("Audio chain:"));
+        Assert.Contains("pcm16/44100/2ch -> no resampling", direct);
+        Assert.DoesNotContain("bit-exact", direct);
+        Assert.DoesNotContain("dither", direct);
         process.EmitData(new { @event = "capture_metrics", metrics = new { input_rate = 44100, input_format = "pcm16/44100/2ch", bit_exact = true, slips = 3 } });
         await Until(() => controller.Snapshot.Metrics?.Slips == 3);
         Assert.Single(logs, line => line.StartsWith("Audio chain:"));
+        process.EmitData(new { @event = "capture_metrics", metrics = new { input_rate = 44100, input_format = "pcm16/44100/2ch", bit_exact = false } });
+        await Until(() => controller.Snapshot.Metrics?.BitExact == false);
+        process.EmitData(new { @event = "capture_metrics", metrics = new { input_rate = 44100, input_format = "pcm16/44100/2ch" } });
+        await Until(() => controller.Snapshot.Metrics?.BitExact == null);
+        var lines = logs.Where(line => line.StartsWith("Audio chain:")).ToArray();
+        Assert.Equal(3, lines.Length);
+        Assert.Contains("resampled", lines[1]);
+        Assert.Contains("rate path unknown", lines[2]);
+        Assert.DoesNotContain("slips 0", lines[2]);
     }
     [Fact]
     public async Task RememberedVolumeIsSentWhenTheEngineSupportsRestoration()

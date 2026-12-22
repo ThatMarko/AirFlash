@@ -9,6 +9,78 @@ public sealed class PlaybackCounterHistoryTests
     private static readonly DateTimeOffset Receipt = DateTimeOffset.Parse("2026-01-01T00:00:00Z");
 
     [Fact]
+    public void SplitRequiresConsistentReadingsAndDoesNotTurnResetsIntoDrops()
+    {
+        static StreamMetrics Report(long? total, long? live) => StreamMetrics.Parse(JsonSerializer.SerializeToElement(new
+        {
+            dropped_frames = total, playback_dropped_frames = live, input_rate = 0
+        }));
+        foreach (var sample in new[] { Report(null, 1), Report(3, null), Report(3, 4), Report(3, -1), Report(-1, 0) })
+        {
+            Assert.Null(sample.PlaybackDroppedFrames);
+            Assert.Null(sample.OutsidePlaybackDroppedFrames);
+            Assert.Null(sample.InputRate);
+        }
+        var history = new PlaybackCounterHistory();
+        history.Begin(1, 1);
+        Assert.Null(history.ObserveCapture(Receipt, Report(100, 50)));
+        Assert.Null(history.ObserveCapture(Receipt, Report(90, 0)));
+        Assert.Null(history.ObserveCapture(Receipt, Report(90, null)));
+        Assert.Null(history.ObserveCapture(Receipt, Report(90, 5)));
+        var split = Assert.Single(history.ObserveCapture(Receipt, Report(98, 8))!).Counters!;
+        Assert.Equal(8UL, split["dropped_frames"]);
+        Assert.Equal(3UL, split["playback_dropped_frames"]);
+        Assert.Equal(5UL, split["outside_playback_dropped_frames"]);
+    }
+
+    [Fact]
+    public void ExportIncludesCaptureAndResendEvidenceWithoutCopyingRawFormatOrHost()
+    {
+        static StreamMetrics Capture(int count) => StreamMetrics.Parse(JsonSerializer.SerializeToElement(new
+        {
+            input_format = "synthetic-private-format", input_rate = 48000, bit_exact = false,
+            dropped_frames = 70000 + count, playback_dropped_frames = count, overflow_events = count,
+            discontinuities = count, discontinuities_ignored = count, scheduled_silence_frames = count,
+            rebinds = count, slips = count, silent_probes = count, rebind_storms = count
+        }));
+        static TransportMetrics Report(int? failed) => TransportMetrics.Parse(JsonSerializer.SerializeToElement(new
+        {
+            session_epoch = 1, members = new[] { new { host = "synthetic-private-host",
+                media = new { retransmit_send_errors = failed }, health = new { feedback_degraded = true, feedback_rtt_ms = 11 } } }
+        }));
+        var history = new PlaybackCounterHistory();
+        history.Begin(1, 1);
+        Assert.Null(history.ObserveCapture(Receipt, Capture(0)));
+        var capture = Capture(3);
+        var changed = Assert.Single(history.ObserveCapture(Receipt, capture)!);
+        Assert.Null(history.ObserveTransport(Receipt, Report(null)));
+        Assert.Null(history.ObserveTransport(Receipt, Report(0)));
+        var latest = Report(1);
+        Assert.True(Assert.Single(latest.Members).FeedbackDegraded);
+        var entries = history.ObserveTransport(Receipt, latest)!;
+        Assert.Equal(1UL, Assert.Single(entries[^1].Members!).Counters["retransmit_send_errors"]);
+        Assert.Null(history.ObserveTransport(Receipt, latest));
+        Assert.Null(history.ObserveTransport(Receipt, Report(null)));
+        var diagnostics = new PlaybackDiagnostics
+        {
+            Capture = capture, WarningHistory = [new("clock_frozen", "synthetic-private-host", "clock", "") { ReceivedAt = Receipt }]
+        };
+        var json = DiagnosticExport.Compose("test", "test", null, entries, null, diagnostics);
+        Assert.DoesNotContain("synthetic-private", json);
+        using var doc = JsonDocument.Parse(json);
+        var playback = doc.RootElement.GetProperty("playback_diagnostics");
+        var exported = playback.GetProperty("capture");
+        Assert.True(exported.Boolean("resampled"));
+        Assert.Equal(70000, exported.Integer("outside_playback_dropped_frames"));
+        Assert.Equal(Receipt, playback.GetProperty("warnings")[0].GetProperty("received_at").GetDateTimeOffset());
+        var saved = doc.RootElement.GetProperty("counter_delta_history");
+        Assert.Equal(10, changed.Counters!.Count);
+        foreach (var pair in changed.Counters)
+            Assert.Equal(pair.Value, saved[0].GetProperty("counters").Unsigned(pair.Key));
+        Assert.Equal(1, saved[1].GetProperty("members")[0].GetProperty("counters").Integer("retransmit_send_errors"));
+    }
+
+    [Fact]
     public void CaptureDeltasRequireConsecutiveAvailableNondecreasingCounters()
     {
         var history = new PlaybackCounterHistory();

@@ -10,6 +10,7 @@ public sealed record MemberTransportMetrics(string Host, long? PacketsSent, long
     /// <summary>Anonymous identifier used by this playback's retained counter changes.</summary>
     public long? HistoryMemberId { get; init; }
     public long? FeedbackSuccesses { get; init; }
+    public bool? FeedbackDegraded { get; init; }
     public bool? PtpReady { get; init; }
     public bool? PtpRequired { get; init; }
     /// Receiver-to-local PTP offset. Logged every minute so a drifting or
@@ -27,7 +28,8 @@ public sealed record MemberTransportMetrics(string Host, long? PacketsSent, long
             media.Integer("retransmit_queue_drops"), media.Integer("retransmit_send_errors"), health.Number("feedback_rtt_ms"), health.Integer("feedback_failures"),
             health.Boolean("feedback_delayed"), health.Integer("event_messages"), media.Number("receiver_latency_ms"), media.Boolean("receiver_latency_estimated"))
             {
-                FeedbackSuccesses = health.Integer("feedback_successes"), PtpReady = member.Boolean("ptp_ready"), PtpRequired = member.Boolean("ptp_required"),
+                FeedbackSuccesses = health.Integer("feedback_successes"), FeedbackDegraded = health.Boolean("feedback_degraded"),
+                PtpReady = member.Boolean("ptp_ready"), PtpRequired = member.Boolean("ptp_required"),
                 PtpOffsetNs = member.Number("ptp_offset_ns"), PtpRoundTripUs = member.Number("ptp_round_trip_us"),
                 PtpJitterUs = member.Number("ptp_jitter_us"), PtpLastExchangeAgeMs = member.Integer("ptp_last_exchange_age_ms")
             };
@@ -36,6 +38,11 @@ public sealed record MemberTransportMetrics(string Host, long? PacketsSent, long
 public sealed record TransportMetrics(double? SessionUptimeMs, long? SenderLateRecoveries, long? SkippedPackets, double? MaxSendLatenessUs, IReadOnlyList<MemberTransportMetrics> Members, double? LatenessP50Ms = null, double? LatenessP99Ms = null, double? IntervalLatenessP99Ms = null,
     long? SessionEpoch = null, long? UnderrunsActive = null, long? UnderrunsIdle = null, LatencyRuntime? Latency = null)
 {
+    public ulong? TimelineGapFilled { get; init; }
+    public ulong? EventsDropped { get; init; }
+    public ulong? InputDrops { get; init; }
+    public ulong? CaptureGlitches { get; init; }
+
     public static TransportMetrics Parse(JsonElement item)
     {
         var lateness = item.TryGetProperty("lateness", out var histogram) && histogram.ValueKind == JsonValueKind.Object ? histogram : default;
@@ -44,11 +51,18 @@ public sealed record TransportMetrics(double? SessionUptimeMs, long? SenderLateR
             lateness.ValueKind == JsonValueKind.Object ? lateness.Number("p50_ms") : null,
             lateness.ValueKind == JsonValueKind.Object ? lateness.Number("p99_ms") : null,
             item.TryGetProperty("lateness_interval", out var interval) && interval.ValueKind == JsonValueKind.Object ? interval.Number("p99_ms") : null,
-            item.Integer("session_epoch"), item.Integer("underruns_active"), item.Integer("underruns_idle"), LatencyRuntime.Parse(item));
+            item.Integer("session_epoch"), item.Integer("underruns_active"), item.Integer("underruns_idle"), LatencyRuntime.Parse(item))
+        {
+            TimelineGapFilled = item.Unsigned("timeline_gap_filled"),
+            EventsDropped = item.Unsigned("events_dropped"),
+            InputDrops = item.Unsigned("input_drops"),
+            CaptureGlitches = item.Unsigned("capture_glitches")
+        };
     }
 }
 public sealed record EngineNotice(string Code, string Host, string Channel, string Message, bool? Retryable = null, string? Reason = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public DateTimeOffset? ReceivedAt { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public bool? Recovered { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public ulong? StatusFlags { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public string? StatusFlagsState { get; init; }
@@ -106,6 +120,7 @@ public sealed record PlaybackDiagnostics(long ReconnectCount = 0, EngineNotice? 
     TransportMetrics? TransportBeforeFault = null, TransportMetrics? Transport = null, IReadOnlyList<EngineNotice>? Warnings = null,
     IReadOnlyList<JsonElement>? Negotiated = null, JsonElement? ClockStatus = null, JsonElement? SchedulerStatus = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public StreamMetrics? Capture { get; init; }
     public IReadOnlyList<PlaybackCounterDelta>? CounterDeltaHistory { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<EngineNotice>? WarningHistory { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] public IReadOnlyList<JsonElement>? PeerInfo { get; init; }

@@ -15,6 +15,7 @@ namespace AirFlash.Core;
 /// </remarks>
 public static class DiagnosticExport
 {
+    private static readonly JsonSerializerOptions CaptureOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
     private static readonly Regex MacPair = new(@"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex MacBare = new(@"\b[0-9A-Fa-f]{12}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex Ipv4Mapped = new(@"(?i)(?<![0-9A-Fa-f:])::ffff:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b", RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -128,14 +129,17 @@ public static class DiagnosticExport
                 {
                     if (report.Source is not ("capture_metrics" or "transport_metrics")) continue;
                     var counters = SelectCounters(report.Counters, report.Source == "capture_metrics"
-                        ? ["underrun_packets", "padded_frames", "fully_padded_packets", "dropped_frames"]
-                        : ["sender_late_recoveries", "skipped_packets"]);
+                        ? ["underrun_packets", "padded_frames", "fully_padded_packets", "dropped_frames", "playback_dropped_frames",
+                            "outside_playback_dropped_frames", "overflow_events", "discontinuities", "discontinuities_ignored",
+                            "scheduled_silence_frames", "slips", "rebinds", "silent_probes", "rebind_storms"]
+                        : ["sender_late_recoveries", "skipped_packets", "timeline_gap_filled", "events_dropped", "input_drops",
+                            "capture_glitches", "underruns_active", "underruns_idle"]);
                     // IDs can increase as members leave and rejoin. Bound the number in each report.
                     var members = report.Source == "transport_metrics" ? report.Members?
                         .Where(member => member.Member > 0)
                         .Select(member => new { member = member.Member, counters = SelectCounters(member.Counters,
                             ["retransmit_requests", "retransmits_sent", "retransmit_expired", "retransmit_missing",
-                                "retransmit_queue_drops", "media_send_errors", "sync_send_errors"]) })
+                                "retransmit_queue_drops", "retransmit_send_errors", "feedback_failures", "media_send_errors", "sync_send_errors"]) })
                         .Where(entry => entry.counters.Count > 0)
                         .DistinctBy(entry => entry.member).Take(PlaybackCounterHistory.MemberCapacity).ToArray() : null;
                     if (counters.Count == 0 && (members is null || members.Length == 0)) continue;
@@ -257,6 +261,20 @@ public static class DiagnosticExport
         }
 
         writer.WriteStartObject();
+        // Project typed measurements only. InputFormat is arbitrary engine text.
+        if (diagnostics.Capture is { } capture)
+        {
+            writer.WritePropertyName("capture");
+            JsonSerializer.Serialize(writer, new
+            {
+                capture.InputRate, capture.CaptureToSendP95, capture.MaxQueueAge, capture.Underruns,
+                capture.PaddedFrames, capture.FullyPaddedPackets, capture.DroppedFrames,
+                capture.PlaybackDroppedFrames, capture.OutsidePlaybackDroppedFrames,
+                capture.OverflowEvents, capture.Discontinuities, capture.DiscontinuitiesIgnored,
+                capture.ScheduledSilenceFrames, capture.Slips, capture.SlipInterval, capture.Rebinds,
+                capture.SilentProbes, capture.RebindStorms, Resampled = !capture.BitExact
+            }, CaptureOptions);
+        }
         writer.WritePropertyName("last_fault");
         if (diagnostics.LastFault is { } lastFault) WriteNotice(writer, lastFault, tokens);
         else writer.WriteNullValue();
@@ -282,6 +300,7 @@ public static class DiagnosticExport
     private static void WriteNotice(Utf8JsonWriter writer, EngineNotice notice, IdentityTokens tokens)
     {
         writer.WriteStartObject();
+        if (notice.ReceivedAt is { } receivedAt) writer.WriteString("received_at", receivedAt);
         WriteSafeString(writer, "code", notice.Code, tokens);
         WriteSafeString(writer, "channel", notice.Channel, tokens);
         WriteNullableBool(writer, "retryable", notice.Retryable);

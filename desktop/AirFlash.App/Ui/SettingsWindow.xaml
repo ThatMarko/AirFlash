@@ -354,8 +354,20 @@
           </Border>
           <Border Style="{StaticResource Card}" Margin="0,0,10,12">
             <StackPanel>
-              <TextBlock Text="{loc:Text 'Local dropped frames'}" Style="{StaticResource Hint}"/>
-              <TextBlock Text="{Binding App.MonitorDrops}" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
+              <TextBlock Text="{loc:Text 'Frames dropped during playback'}" Style="{StaticResource Hint}" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding App.MonitorPlaybackDrops}" TextWrapping="Wrap" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}" Margin="0,0,10,12">
+            <StackPanel>
+              <TextBlock Text="{loc:Text 'Frames dropped outside playback'}" Style="{StaticResource Hint}" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding App.MonitorOutsidePlaybackDrops}" TextWrapping="Wrap" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
+            </StackPanel>
+          </Border>
+          <Border Style="{StaticResource Card}" Margin="0,0,10,12">
+            <StackPanel>
+              <TextBlock Text="{loc:Text 'Total local dropped frames'}" Style="{StaticResource Hint}" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding App.MonitorDrops}" TextWrapping="Wrap" FontSize="25" FontWeight="SemiBold" Margin="0,10,0,0"/>
             </StackPanel>
           </Border>
           <Border Style="{StaticResource Card}" Margin="0,0,10,12">
@@ -387,15 +399,17 @@
           <StackPanel>
             <DockPanel Margin="0,0,0,12">
               <TextBlock Text="{loc:Text 'Input sample rate'}" Style="{StaticResource Hint}"/>
-              <TextBlock Text="{Binding App.MonitorRate}" HorizontalAlignment="Right"/>
+              <TextBlock Text="{Binding App.MonitorRate}" TextWrapping="Wrap" TextAlignment="Right" Margin="10,0,0,0"/>
             </DockPanel>
             <DockPanel Margin="0,0,0,12">
               <TextBlock Text="{loc:Text 'Stream sample rate'}" Style="{StaticResource Hint}"/>
-              <TextBlock Text="{Binding App.MonitorStreamRate}" HorizontalAlignment="Right"/>
+              <TextBlock Text="{Binding App.MonitorStreamRate}" TextWrapping="Wrap" TextAlignment="Right" Margin="10,0,0,0"/>
             </DockPanel>
+            <TextBlock Text="{loc:Text 'Audio chain'}" Style="{StaticResource Hint}"/>
+            <TextBlock Text="{Binding App.MonitorChain}" TextWrapping="Wrap" Margin="0,6,0,12"/>
             <DockPanel Margin="0,0,0,12">
-              <TextBlock Text="{loc:Text 'Audio chain'}" Style="{StaticResource Hint}"/>
-              <TextBlock Text="{Binding App.MonitorChain}" HorizontalAlignment="Right"/>
+              <TextBlock Text="{loc:Text 'One-frame corrections'}" Style="{StaticResource Hint}"/>
+              <TextBlock Text="{Binding App.MonitorCorrections}" TextWrapping="Wrap" TextAlignment="Right" Margin="10,0,0,0"/>
             </DockPanel>
             <DockPanel>
               <TextBlock Text="{loc:Text 'End-to-end acoustic latency'}" Style="{StaticResource Hint}"/>

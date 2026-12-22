@@ -53,7 +53,30 @@ internal static class UiDiagnostics
             Check(Values(window) == ("—", "—") && app.Snapshot.Metrics is { PaddedFrames: null, FullyPaddedPackets: null },
                 "older capture events retain underruns and leave both new Monitor counters unavailable", checks);
             await CopyAsync(window, app, writer, store, factory, audio, checks, "Streaming with old producer");
+            Check(DropValues(window) == ("—", "—", "4") && ReportsDrops(writer.Last, "—", "—", "4"),
+                "legacy capture reports the raw total while both drop categories stay unavailable on screen and in Copy", checks);
             await VerifyMonitorChainAsync(window, app, factory, checks);
+            await VerifyFeedbackAsync(window, app, factory, checks);
+
+            await MetricsAsync(app, factory, 710, ("dropped_frames", 70_000L), ("playback_dropped_frames", 0UL),
+                ("input_format", "f32/48000/2ch"), ("bit_exact", false), ("slips", 0L));
+            await Pump();
+            await CopyAsync(window, app, writer, store, factory, audio, checks, "Streaming after setup");
+            Check(DropValues(window) == ("0", "70000", "70000") && ReportsDrops(writer.Last, "0", "70000", "70000"),
+                "setup and standby can account for the entire raw total while playback has zero drops", checks);
+            var input = $"{48_000:N0} Hz";
+            var stream = $"{44_100:N0} Hz · 16-bit";
+            var chain = $"f32/48000/2ch → {L.Get("resampled")} → {stream}";
+            Check(Metric(window, nameof(app.MonitorRate)).Text == input && Metric(window, nameof(app.MonitorStreamRate)).Text == stream
+                && Metric(window, nameof(app.MonitorChain)).Text == chain && Metric(window, nameof(app.MonitorCorrections)).Text == "0"
+                && writer.Last.Contains(L.Get("Input sample rate") + " · " + input, StringComparison.Ordinal)
+                && writer.Last.Contains(L.Get("Stream sample rate") + " · " + stream, StringComparison.Ordinal)
+                && writer.Last.Contains(L.Get("Audio chain") + " · " + chain, StringComparison.Ordinal)
+                && writer.Last.Contains(L.Get("One-frame corrections") + " · 0", StringComparison.Ordinal),
+                "Monitor and Copy distinguish float input, resampling, stream format and measured zero corrections", checks);
+            await MetricsAsync(app, factory, 711, ("dropped_frames", 70_005L), ("playback_dropped_frames", 5UL)); await Pump();
+            Check(DropValues(window) == ("5", "70000", "70005") && ReportsDrops(app.Diagnostics(), "5", "70000", "70005"),
+                "new playback drops update live and copied totals without changing the setup and standby count", checks);
 
             await MetricsAsync(app, factory, 8, ("padded_frames", 353UL)); await Pump();
             Check(Values(window) == ("353", "—"), "live Monitor independently updates padded output frames when whole-pull count is absent", checks);
@@ -84,7 +107,8 @@ internal static class UiDiagnostics
             Check(Values(window) == ("—", "—") && app.Snapshot.Metrics is { Underruns: 11 },
                 "invalid optional padding fields display unavailable while existing metrics remain usable", checks);
             window.Close(); window = null;
-            await MetricsAsync(app, factory, 12, ("padded_frames", 705UL), ("fully_padded_packets", 2UL));
+            await MetricsAsync(app, factory, 12, ("padded_frames", 705UL), ("fully_padded_packets", 2UL),
+                ("dropped_frames", 70_009L), ("playback_dropped_frames", 9UL));
             var error = Snapshot(app.Session, item => item.State == PlaybackState.Error);
             cleanupGate = new(); audio.TerminalRestore = cleanupGate;
             audio.ShouldPauseRestore = () => app.Session.Snapshot.State == PlaybackState.Error;
@@ -106,6 +130,8 @@ internal static class UiDiagnostics
             Check(app.Snapshot.Diagnostics?.CaptureBeforeFault is { PaddedFrames: 705, FullyPaddedPackets: 2 }
                 && before.Text == app.MonitorBeforeFault && before.Text.Contains("705", StringComparison.Ordinal),
                 "actual pre-fault Monitor text retains its own capture-padding snapshot", checks);
+            Check(DropValues(window) == ("9", "70000", "70009") && ReportsDrops(before.Text, "9", "70000", "70009"),
+                "reopened Monitor and the pre-fault summary retain live, setup and total drop counts", checks);
             await CopyAsync(window, app, writer, store, factory, audio, checks, "Error");
             Check(writer.Last.Contains("synthetic receiver fault", StringComparison.Ordinal) && writer.Last.Contains("705", StringComparison.Ordinal),
                 "Error diagnostics include the original failure and retained padding metrics", checks);
@@ -114,7 +140,7 @@ internal static class UiDiagnostics
 
             streaming = Snapshot(app.Session, item => item.State == PlaybackState.Streaming && item.Metrics is null);
             await app.ToggleAsync(receiver); await streaming; await Pump();
-            Check(Values(window) == ("—", "—") && app.MonitorBeforeFault == "—",
+            Check(Values(window) == ("—", "—") && DropValues(window) == ("—", "—", "—") && app.MonitorBeforeFault == "—",
                 "new playback attempt clears live and previous-session padding displays", checks);
             await MetricsAsync(app, factory, 1, ("padded_frames", 0UL), ("fully_padded_packets", 0UL)); await Pump();
             Check(Values(window) == ("0", "0"), "fresh worker zero counters display as measured zeros rather than unavailable", checks);
@@ -162,10 +188,41 @@ internal static class UiDiagnostics
             blocks.Single(block => block.Name == "MonitorFullyPaddedPacketsValue").Text);
     }
 
+    private static TextBlock Metric(SettingsWindow window, string property) => Descendants(window).OfType<TextBlock>().Single(block =>
+        System.Windows.Data.BindingOperations.GetBinding(block, TextBlock.TextProperty)?.Path?.Path == "App." + property);
+    private static (string Playback, string Outside, string Total) DropValues(SettingsWindow window) =>
+        (Metric(window, nameof(AppViewModel.MonitorPlaybackDrops)).Text, Metric(window, nameof(AppViewModel.MonitorOutsidePlaybackDrops)).Text,
+            Metric(window, nameof(AppViewModel.MonitorDrops)).Text);
+    private static bool ReportsDrops(string text, string playback, string outside, string total)
+    {
+        var lines = text.Split('\n');
+        return lines.Contains(L.Get("Frames dropped during playback") + " · " + playback)
+            && lines.Contains(L.Get("Frames dropped outside playback") + " · " + outside)
+            && lines.Contains(L.Get("Total local dropped frames") + " · " + total);
+    }
+
+    private static async Task VerifyFeedbackAsync(SettingsWindow window, AppViewModel app, Factory factory, List<string> checks)
+    {
+        // Keep the previous successful RTT and error count fixed across the failure and recovery.
+        foreach (var (uptime, degraded) in new[] { (1000, false), (2000, true), (3000, false) })
+        {
+            var received = Snapshot(app.Session, item => item.Diagnostics?.Transport?.SessionUptimeMs == uptime);
+            var health = new { feedback_degraded = degraded, feedback_delayed = false, feedback_rtt_ms = 12.5, feedback_failures = 1 };
+            factory.Latest.Emit(new { @event = "transport_metrics", session_uptime_ms = uptime, members = new[] { new { host = "192.0.2.30", health } } });
+            await received; await Pump();
+            var status = degraded ? L.Get("Delayed") : L.Get("Responding");
+            var expected = L.Format("Feedback: {0}; last successful response: {1}; failures: {2}", status, $"{12.5:F1} ms", "1");
+            var summary = Descendants(window).OfType<TextBlock>().Single(block => block.DataContext is TransportMemberViewModel
+                && System.Windows.Data.BindingOperations.GetBinding(block, TextBlock.TextProperty)?.Path?.Path == "Summary");
+            Check(summary.Text.Contains(expected, StringComparison.Ordinal),
+                $"at {uptime} ms the feedback status follows current health even with a retained successful response time", checks);
+        }
+    }
+
     private static async Task VerifyMonitorChainAsync(SettingsWindow window, AppViewModel app, Factory factory, List<string> checks)
     {
-        var value = Descendants(window).OfType<TextBlock>().Single(block =>
-            System.Windows.Data.BindingOperations.GetBinding(block, TextBlock.TextProperty)?.Path?.Path == "App.MonitorChain");
+        var value = Metric(window, nameof(app.MonitorChain));
+        var corrections = Metric(window, nameof(app.MonitorCorrections));
         var notifications = 0;
         void Changed(object? sender, System.ComponentModel.PropertyChangedEventArgs args)
         {
@@ -175,24 +232,31 @@ internal static class UiDiagnostics
         try
         {
             var rate = app.Snapshot.StreamRate;
-            var first = $"pcm16/{rate}/2ch";
-            await MetricsAsync(app, factory, 701, ("input_rate", rate), ("input_format", first), ("bit_exact", true), ("slips", 0L));
+            var pcm = $"pcm16/{rate}/2ch";
+            await MetricsAsync(app, factory, 700, ("input_rate", rate), ("input_format", pcm), ("bit_exact", true), ("slips", 0L));
             await Pump();
-            Check(value.Text == app.MonitorChain && value.Text.Contains(first, StringComparison.Ordinal)
-                && value.Text.Contains(L.Get("bit-exact"), StringComparison.Ordinal),
+            Check(value.Text == $"{pcm} → {L.Get("no resampling")} → {app.MonitorStreamRate}" && corrections.Text == "0",
                 "open Monitor updates its actual audio-chain binding for the first capture format", checks);
+            var floating = $"f32/{rate}/2ch";
+            await MetricsAsync(app, factory, 701, ("input_rate", rate), ("input_format", floating), ("bit_exact", true), ("slips", 0L));
+            await Pump();
+            Check(value.Text == $"{floating} → {L.Get("no resampling")} → {app.MonitorStreamRate}",
+                "the direct path label stays accurate when the input changes from PCM16 to float", checks);
             var previous = value.Text;
-            var next = $"float32/{rate}/2ch";
-            await MetricsAsync(app, factory, 702, ("input_rate", rate), ("input_format", next), ("bit_exact", false), ("slips", 2L));
+            await MetricsAsync(app, factory, 702, ("input_rate", rate), ("input_format", floating), ("bit_exact", false), ("slips", 0L));
             await Pump();
-            Check(value.Text == app.MonitorChain && value.Text != previous && value.Text.Contains(next, StringComparison.Ordinal)
+            Check(value.Text == app.MonitorChain && value.Text != previous && value.Text.Contains(floating, StringComparison.Ordinal)
                 && value.Text.Contains(L.Get("resampled"), StringComparison.Ordinal),
-                "open Monitor refreshes the audio-chain binding when the capture format and path change", checks);
-            await MetricsAsync(app, factory, 703, ("input_rate", rate), ("input_format", next), ("bit_exact", false), ("slips", 3L));
+                "open Monitor refreshes when fallback enables resampling without a format change", checks);
+            await MetricsAsync(app, factory, 703, ("input_rate", rate), ("input_format", floating), ("bit_exact", false), ("slips", 3L));
             await Pump();
-            Check(notifications == 3 && value.Text == app.MonitorChain
-                && value.Text.Contains(L.Format("{0} one-frame corrections", 3), StringComparison.Ordinal),
-                "audio-chain notifications also refresh correction counts without a format change", checks);
+            Check(notifications == 3 && corrections.Text == "3" && app.Diagnostics().Contains(L.Get("One-frame corrections") + " · 3", StringComparison.Ordinal),
+                "correction counts update independently of the audio path", checks);
+            await MetricsAsync(app, factory, 704, ("input_rate", rate), ("input_format", floating));
+            await Pump();
+            Check(notifications == 4 && value.Text == $"{floating} → {L.Get("Unknown")} → {app.MonitorStreamRate}"
+                && corrections.Text == "—" && app.Diagnostics().Contains(value.Text, StringComparison.Ordinal),
+                "an older producer with no rate-path flag or corrections supplies neither measurement", checks);
         }
         finally { app.PropertyChanged -= Changed; }
     }
@@ -323,7 +387,7 @@ internal static class UiDiagnostics
         var userPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "AirFlashSynthetic", "config.json");
         var connection = factory.Latest;
         connection.Emit(new { @event = "peer_info", host, model = "SyntheticModel2,1", source_version = "354.54.6" });
-        connection.Emit(new { @event = "negotiated", receiver_id = "synthetic-receiver-id", host, port = 7000, codec = "alac", transport = "realtime", timing = "ptp", clock_role = "sender", sample_rate = 48000, effective_latency_ms = 200, requested_latency_ms = 200 });
+        connection.Emit(new { @event = "negotiated", receiver_id = "synthetic-receiver-id", host, port = 7000, codec = "alac", transport = "realtime", timing = "ptp", clock_role = "sender", sample_rate = app.Snapshot.StreamRate, effective_latency_ms = 200, requested_latency_ms = 200 });
         connection.Emit(new { @event = "clock_status", phase = "ready", engine_path = "C:/Synthetic/engine/airflash-engine.exe", network = new { last_receive_error = new { kind = "timeout", os_code = 110 } }, members = new[] { new { host, local_address = "192.0.2.44", mode = "sender", ready = true, exchanges = 2, offset_ns = 1000 } } });
         connection.Emit(new { @event = "warning", code = "automatic_start_probe", channel = "preemption", host, status_flags = 131072UL, status_flags_state = "not_read", round = 1, outcome = "Free", probe_error = $"Synthetic probe error host {host} at {redactedAddress} path {userPath}", recovered = false, message = $"Synthetic probe host {host} at {redactedAddress} path {userPath}" });
         await Snapshot(app.Session, snapshot => snapshot.Diagnostics is
@@ -338,7 +402,7 @@ internal static class UiDiagnostics
         Check(root.TryGetProperty("playback_diagnostics", out var playback), "saved diagnostics include desktop playback diagnostics", checks);
         var negotiated = playback.GetProperty("negotiated").EnumerateArray().Single(item => item.Text("codec") == "alac");
         Check(negotiated.Text("transport") == "realtime" && negotiated.Text("timing") == "ptp"
-            && negotiated.Integer("sample_rate") == 48000 && negotiated.Integer("effective_latency_ms") == 200
+            && negotiated.Integer("sample_rate") == 44100 && negotiated.Integer("effective_latency_ms") == 200
             && !negotiated.TryGetProperty("host", out _),
             "saved diagnostics keep the negotiated allowlist without raw host fields", checks);
         var warning = playback.GetProperty("warnings").EnumerateArray().Single(item => item.Text("code") == "automatic_start_probe");
